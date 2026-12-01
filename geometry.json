@@ -1,0 +1,14 @@
+{
+  "wheel_radius_m": 0.0855,
+  "wheel_track_m": 0.508,
+  "body_length_m": 0.62,
+  "body_width_m": 0.50,
+  "lidar": {"x": 0.0, "y": 0.0, "z": 0.22, "yaw_deg": 0},
+  "ultrasonic": [
+    {"channel": 0, "name": "Front left", "x": 0.25, "y": 0.19, "yaw_deg": 0},
+    {"channel": 1, "name": "Front center", "x": 0.31, "y": 0.0, "yaw_deg": 0},
+    {"channel": 2, "name": "Front right", "x": 0.25, "y": -0.19, "yaw_deg": 0},
+    {"channel": 3, "name": "Rear left", "x": -0.27, "y": 0.19, "yaw_deg": 135},
+    {"channel": 4, "name": "Rear right", "x": -0.27, "y": -0.19, "yaw_deg": -135}
+  ]
+}

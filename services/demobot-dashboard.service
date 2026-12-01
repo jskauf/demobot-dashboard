@@ -1,0 +1,16 @@
+[Unit]
+Description=DemoBot dashboard and sensor capture
+Wants=tailscaled.service
+After=tailscaled.service botdrive.service
+
+[Service]
+User=demobot
+Group=demobot
+WorkingDirectory=/home/demobot/demobot-dashboard
+ExecStart=/usr/bin/python3 -u dashboard.py --listen 0.0.0.0 --network 127.0.0.0/8 --network 100.64.0.0/10 --network 172.20.10.0/28 --origin http://botbox.local:8090 --origin http://swope-bot.tail00e917.ts.net:8090
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

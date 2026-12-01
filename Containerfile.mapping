@@ -1,0 +1,2 @@
+FROM docker.io/library/ros:jazzy-ros-core
+RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-slam-toolbox ros-jazzy-tf2-ros-py ros-jazzy-nav-msgs && rm -rf /var/lib/apt/lists/*

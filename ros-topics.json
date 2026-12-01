@@ -1,0 +1,11 @@
+{
+  "camera": "/demobot/camera/image_raw/compressed",
+  "lidar": "/demobot/scan",
+  "ultrasonic_0": "/demobot/ultrasonic/channel_0",
+  "ultrasonic_1": "/demobot/ultrasonic/channel_1",
+  "ultrasonic_2": "/demobot/ultrasonic/channel_2",
+  "ultrasonic_3": "/demobot/ultrasonic/channel_3",
+  "ultrasonic_4": "/demobot/ultrasonic/channel_4",
+  "cpu": "/demobot/temperature/pi_cpu",
+  "imu": "/demobot/temperature/imu_die"
+}

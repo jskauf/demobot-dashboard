@@ -1,0 +1,14 @@
+[Unit]
+Description=DemoBot ROS 2 Jazzy sensor publishers
+Requires=demobot-dashboard.service
+After=demobot-dashboard.service
+
+[Service]
+ExecStart=/usr/bin/podman run --rm --replace --name demobot-ros --pull=never --network=host --user=1000:1000 --cap-drop=all --security-opt=no-new-privileges --read-only --env ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST --env HOME=/tmp --volume /home/demobot/demobot-dashboard:/app:ro docker.io/library/ros:jazzy-ros-core python3 -B -u /app/sensor_ros.py
+ExecStop=/usr/bin/podman stop --ignore -t 5 demobot-ros
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

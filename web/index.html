@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DemoBot Dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/map.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="masthead">
+      <div class="brand">
+        <div class="wordmark" aria-hidden="true"><i></i><i></i></div>
+        <div><p class="eyebrow">BotBox</p><h1>DemoBot</h1></div>
+      </div>
+      <div class="statusbar">
+        <span class="pill" id="connection" data-state="waiting"><i></i>Connecting</span>
+        <span class="pill" id="rosStatus" data-state="waiting"><i></i>ROS 2 waiting</span>
+        <span class="battery" id="battery">— V</span>
+      </div>
+    </header>
+
+    <div class="main-grid">
+      <section class="card camera-card" aria-labelledby="camera-title">
+        <div class="card-head">
+          <h2 id="camera-title">Camera</h2>
+          <span class="tag" id="cameraState" data-state="waiting">Waiting</span>
+        </div>
+        <div class="camera-view" id="cameraView">
+          <div class="camera-empty" id="cameraEmpty">Waiting for camera frames</div>
+          <img id="cameraImage" alt="Live view from the DemoBot camera" hidden>
+        </div>
+        <div class="card-foot"><span>Arducam</span><span id="cameraResolution">—</span></div>
+      </section>
+
+      <section class="card drive-card" aria-labelledby="drive-title">
+        <div class="card-head"><h2 id="drive-title">Drive</h2><span class="tag" id="driveState" data-state="waiting">Waiting</span></div>
+        <div class="drive-content">
+          <div class="drive-intro"><p id="driveHint">Arm web controls, then hold an arrow to drive.</p><div id="driveFeedback" role="status"></div></div>
+          <div class="dpad" aria-label="Direction controls">
+            <button class="direction up" type="button" data-dir="ArrowUp" aria-label="Forward" disabled>↑</button>
+            <button class="direction left" type="button" data-dir="ArrowLeft" aria-label="Turn left" disabled>←</button>
+            <button class="direction down" type="button" data-dir="ArrowDown" aria-label="Reverse" disabled>↓</button>
+            <button class="direction right" type="button" data-dir="ArrowRight" aria-label="Turn right" disabled>→</button>
+          </div>
+          <div class="speed-row" id="speedRow" aria-label="Speed"></div>
+          <div class="drive-actions">
+            <button type="button" id="arm" disabled>Arm web controls</button>
+            <button type="button" id="stop" class="stop" disabled>Stop</button>
+          </div>
+          <div class="drive-bottom"><span>Hold a button or arrow key</span><span id="wheelSpeed">— RPM</span></div>
+        </div>
+      </section>
+    </div>
+
+    <section class="card map-card" aria-labelledby="map-title">
+      <div class="card-head">
+        <div class="map-heading"><h2 id="map-title">LiDAR map</h2><span class="tag" id="mapStatus" data-state="waiting">Waiting for SLAM</span></div>
+        <div class="map-controls" aria-label="Map controls">
+          <button type="button" id="mapZoomOut" aria-label="Zoom out">−</button>
+          <button type="button" id="mapZoomIn" aria-label="Zoom in">+</button>
+          <button type="button" id="mapFit">Fit</button>
+          <button type="button" id="mapFollow" aria-pressed="true">Follow robot</button>
+        </div>
+      </div>
+      <div class="map-view"><canvas id="slamMap" aria-label="SLAM area map with DemoBot pose and ultrasonic range overlays"></canvas></div>
+      <div class="card-foot map-foot">
+        <div class="map-legend"><span><i class="legend-free"></i>Explored</span><span><i class="legend-wall"></i>Obstacle</span><span><i class="legend-scan"></i>LiDAR</span><span><i class="legend-sonar"></i>Ultrasonic</span></div>
+        <span id="mapDetail">Waiting for map data</span>
+      </div>
+    </section>
+
+    <div class="sensor-grid">
+      <section class="card lidar-card" aria-labelledby="lidar-title">
+        <div class="card-head">
+          <h2 id="lidar-title">LiDAR</h2>
+          <label class="scale">Range
+            <select id="lidarScale" aria-label="LiDAR plot range">
+              <option value="2">2 m</option><option value="4" selected>4 m</option><option value="8">8 m</option><option value="12">12 m</option>
+            </select>
+          </label>
+        </div>
+        <div class="lidar-view"><canvas id="lidarPlot" aria-label="Top-down LiDAR scan"></canvas></div>
+        <div class="card-foot"><span id="lidarState">Waiting for scan</span><span id="lidarNearest">— nearest</span></div>
+      </section>
+      <section class="card" aria-labelledby="ultrasonic-title">
+        <div class="card-head"><h2 id="ultrasonic-title">Ultrasonic</h2><span class="tag" id="rangeStatus" data-state="waiting">Waiting</span></div>
+        <div class="range-list" id="rangeList"></div>
+        <div class="card-foot"><span>I²C mux channels</span></div>
+      </section>
+      <section class="card thermal-card" aria-labelledby="thermal-title">
+        <div class="card-head"><h2 id="thermal-title">Thermal</h2><span class="tag" id="thermalState" data-state="waiting">Checking</span></div>
+        <div class="thermal-content">
+          <div class="thermal-reading"><div class="temperature"><span id="imuTemp">—</span><span>°C</span></div><p>ICM-20600 IMU die</p></div>
+          <div class="thermal-reading"><div class="temperature"><span id="cpuTemp">—</span><span>°C</span></div><p>Raspberry Pi CPU</p></div>
+        </div>
+      </section>
+    </div>
+
+    <details class="ros card">
+      <summary>ROS 2 topics <span id="topicCount"></span></summary>
+      <div id="topics"></div>
+    </details>
+  </main>
+</body>
+</html>
