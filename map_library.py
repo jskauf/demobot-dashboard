@@ -1,7 +1,6 @@
 """Saved SLAM pose graphs and parked scan-based relocalization."""
 import json
 import math
-from numbers import Real
 from pathlib import Path
 import re
 import shutil
@@ -22,7 +21,7 @@ def map_id(value):
 
 def valid_pose(pose):
     return (isinstance(pose, (list, tuple)) and len(pose) == 3 and
-            all(isinstance(x, Real) and not isinstance(x, bool) and math.isfinite(x) and abs(x) <= 10000 for x in pose))
+            all(type(x) in (int, float) and math.isfinite(x) and abs(x) <= 10000 for x in pose))
 
 
 def nearby(a, b, distance=.12, angle=.14):
@@ -220,16 +219,13 @@ class MapLibrary:
         from map_matching import match_scan
         _, _, scan, geometry = self.fresh_scan()
         found = match_scan(prepared, scan, geometry, seed=seed)
-        if found['status'] != 'matched':
+        if found['status'] != 'matched' or not valid_pose(found.get('pose')):
             raise NeedsSeed(found['reason'])
-        if not valid_pose(found.get('pose')):
-            raise RuntimeError('Scan matcher returned an invalid pose')
-        candidate = [float(value) for value in found['pose']]
         _, _, check, geometry = self.fresh_scan(scan['id'])
-        confirmation = match_scan(prepared, check, geometry, seed=candidate, verify=True)
+        confirmation = match_scan(prepared, check, geometry, seed=found['pose'], verify=True)
         if confirmation['status'] != 'matched':
             raise NeedsSeed(confirmation['reason'])
-        return candidate
+        return found['pose']
 
     def restore(self, path, prepared, candidate):
         from map_matching import match_scan
