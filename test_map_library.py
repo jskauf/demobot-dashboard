@@ -1,0 +1,145 @@
+"""Persistent graph and relocalization orchestration, with synthetic ROS acks."""
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from map_library import MapLibrary, NeedsSeed
+
+
+class LibraryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)/'library'
+        self.snapshot = Mock(return_value=({'png': 'grid'}, {'pose': [0, 0, 0]}, {'id': 1}, {}))
+        self.parked = Mock(return_value='')
+        self.invalidate = Mock()
+        self.library = self.open()
+        self.calls = []
+        def ros(action, path, pose=None):
+            self.calls.append((action, path, pose))
+            if action == 'save':
+                for ext in ('data', 'posegraph'):
+                    (path/('graph.'+ext)).write_bytes(b'graph')
+            return {'ok':True}
+        self.library.ros = Mock(side_effect=ros)
+
+    def open(self):
+        return MapLibrary(self.root, threading.RLock(), self.snapshot, self.parked, self.invalidate)
+
+    def start(self, action, data):
+        code, _ = self.library.begin(action, data)
+        self.assertEqual(code, 202)
+        with self.library.condition:
+            self.assertTrue(self.library.condition.wait_for(lambda: self.library.operation['state'] != 'working', 3))
+        return self.library.operation.copy()
+
+    def test_save_is_durable_selected_and_does_not_overwrite(self):
+        record = self.start('save', {'name':'Main floor'})
+        self.assertEqual(record['state'],'done',record)
+        identity = record['id']
+        self.assertEqual(self.library.preview(identity), {'png':'grid'})
+        self.assertTrue((self.root/identity/'graph.data').is_file())
+        self.assertEqual(self.library.begin('save', {'name':'main floor'})[0],409)
+        new = self.open()
+        self.assertEqual(new.selected_id, identity)
+        self.assertTrue(new.blocked)
+        self.assertEqual(new.rows()[0]['name'], 'Main floor')
+
+    def test_unsaved_partial_graph_is_never_listed(self):
+        self.library.ros = Mock(return_value={'ok':True})
+        self.assertEqual(self.start('save',{'name':'Floor'})['state'],'error')
+        self.assertEqual(list(self.root.iterdir()),[])
+
+    def test_reject_unsafe_paths_seed_and_motion(self):
+        for name in ('../x', 'a/b', '', 'bad\x00'):
+            with self.assertRaises(ValueError):
+                self.library.begin('save',{'name':name})
+        with self.assertRaises(ValueError):
+            self.library.begin('load', {'id':'../../a'})
+        target = self.start('save',{'name':'Map'})['id']
+        with self.assertRaises(ValueError):
+            self.library.begin('load',{'id':target,'seed':[0,float('nan'),1]})
+        self.parked.return_value = 'Press Stop'
+        self.assertEqual(self.library.begin('load', {'id':target})[0],409)
+
+    def test_ambiguous_preflight_does_not_replace_live_graph(self):
+        identity = self.start('save',{'name':'Target'})['id']
+        with patch('map_matching.prepare_map'), patch.object(self.library,'localize',side_effect=NeedsSeed('Two similar rooms')):
+            result = self.start('load', {'id':identity})
+        self.assertEqual(result['state'],'needs_seed')
+        self.assertEqual([op for op,_,_ in self.calls],['save'])
+        self.assertFalse(self.library.blocked)
+
+    def test_scan_pose_and_backup_used_before_target_then_persisted(self):
+        target = self.start('save',{'name':'Target'})['id']
+        self.library.active_id = None
+        distinct = [3, 5, .2]
+        with patch('map_matching.prepare_map'), patch.object(self.library,'localize',return_value=distinct), \
+                patch.object(self.library,'restore') as restore:
+            out = self.start('load', {'id':target})
+        self.assertEqual(out['state'],'done',out)
+        self.assertEqual(restore.call_args.args[0].name,target)
+        self.assertEqual(restore.call_args.args[2],distinct)
+        self.assertEqual(sum(x['backup'] for x in self.library.rows()),1)
+        self.assertEqual(self.open().selected_id,target)
+        self.assertFalse(self.library.blocked)
+
+    def test_failed_rollback_remains_blocked_across_process_restart(self):
+        target = self.start('save',{'name':'Target'})['id']
+        with patch('map_matching.prepare_map'), patch.object(self.library,'localize',return_value=[0,0,0]), \
+                patch.object(self.library,'restore',side_effect=RuntimeError('No fresh transform')):
+            out=self.start('load',{'id':target})
+        self.assertEqual(out['state'],'error')
+        self.assertTrue(self.library.blocked)
+        self.assertTrue(self.open().blocked)
+        self.assertIn('Recovery needs localization',out['message'])
+        self.library.reset_done()
+        self.assertFalse(self.open().blocked)
+
+    def test_bridge_requests_match_only_the_current_id(self):
+        name = self.start('save',{'name':'Once'})['id']
+        fresh = self.open()
+        result = []
+        job = threading.Thread(target=lambda: result.append(fresh.ros('save', self.root/name)))
+        job.start()
+        deadline=time.monotonic()+1
+        while not fresh.request and time.monotonic()<deadline:
+            time.sleep(.005)
+        command = fresh.bridge({'id':'other','ok':True})
+        self.assertEqual(command['base'],'/maps/library/'+name+'/graph')
+        self.assertIsNone(fresh.bridge({'id':command['id'],'ok':True}))
+        job.join(1)
+        self.assertEqual(result[0]['id'],command['id'])
+
+    def test_restarted_mapper_waits_then_relocalizes_without_motion(self):
+        self.start('save',{'name':'Once'})
+        fresh = self.open()
+        identity = fresh.selected_id
+        self.parked.return_value='Waiting for fresh wheel speeds'
+        fresh.bridge(None,'a'*32)
+        self.assertTrue(fresh.awaiting_restore)
+        self.assertTrue(fresh.blocked)
+        self.parked.return_value=''
+        fresh.next_attempt=0
+        with patch.object(fresh,'run') as run:
+            fresh.bridge(None,'a'*32)
+            for _ in range(100):
+                if run.called: break
+                time.sleep(.002)
+            run.assert_called_once_with('load',identity,None,None)
+        fresh.operation_update(state='done')
+        fresh.unverified=False
+        fresh.map_restarted=Mock()
+        fresh.next_attempt=time.monotonic()+1
+        fresh.bridge(None,'b'*32)
+        fresh.map_restarted.assert_called_once()
+        self.assertTrue(fresh.blocked)
+
+
+if __name__=='__main__':
+    unittest.main()

@@ -8,19 +8,39 @@ const heldKeys = new Set();
 const pointers = new Map();
 const directionsByActivationKey = new Map();
 let drive = null;
+let driveReceived = 0;
+let driveStale = false;
+let driveSocket = null;
+let driveOffset = null;
+let driveOffsets = [];
 let enabledHere = false;
+let webArmSession = null;
 let actionPending = false;
 let lastRequest = Promise.resolve();
 let commandPending = false;
+let ultrasonicStop = '';
 let sentMotion = false;
 let stopPending = false;
 let pin = '';
 let lidarPoints = [];
 let cameraFrame = 0;
 let cameraReceived = 0;
-let fullCamera = false;
-let fastCameraResponses = 0;
+let cameraStream = null;
+let cameraStreamActivity = 0;
+let cameraVisible = false;
+let cameraPreview = false;
+let drivingStream = false;
+let cameraBackoffUntil = 0;
+let parkedHD = false;
+let parkedCameraBackoffUntil = 0;
+let telemetryStream = null;
+let telemetryConnecting = 0;
+let lastScanCount = 0;
 let telemetryReceived = 0;
+let telemetryStamp = 0;
+let snapshotClocks = [];
+let lastQuickSnapshot = -Infinity;
+let snapshotPending = false;
 let cameraPixels = '';
 let seenTopics = '';
 
@@ -35,7 +55,7 @@ function display(id, text, state) {
 }
 
 async function getJSON(path, timeout = 1100) {
-  const response = await fetch(path, {cache: 'no-store', signal: AbortSignal.timeout(timeout)});
+  const response = await fetch(path, {cache: 'no-store', priority: 'high', signal: AbortSignal.timeout(timeout)});
   if (!response.ok) throw new Error('Connection unavailable');
   return response.json();
 }
@@ -44,20 +64,431 @@ async function driveRequest(action, params = {}) {
   const response = await fetch('/api/drive/' + action, {
     method: 'POST',
     headers: {'Content-Type': 'application/json', 'X-DemoBot-Drive': '1'},
-    body: JSON.stringify({id: controllerId, pin, ...params}),
-    signal: AbortSignal.timeout(650),
+    body: JSON.stringify({id: controllerId, pin, time_ms: Math.round(Date.now() + (driveOffset || 0)), ...params}),
+    signal: AbortSignal.timeout(action === 'cmd' ? 650 : 2200),
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || 'Drive command failed');
+  driveReceived = performance.now();
+  driveStale = false;
   return result;
 }
+
+// The Pi owns an accepted waypoint route. Page lifecycle events only release manual inputs.
+let routeRevision = 0;
+let routeLink = null;
+function setRouteLink(available) {
+  if (routeLink === available) return;
+  routeLink = available;
+  window.dispatchEvent(new CustomEvent('demobot-route-link', {detail: {available}}));
+}
+
+async function routeRequest(action, options) {
+  const revision = ++routeRevision;
+  const response = await fetch('/api/route/' + action, options ? {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-DemoBot-Drive': '1'},
+    body: JSON.stringify(options),
+    signal: AbortSignal.timeout(4000),
+  } : {cache: 'no-store', signal: AbortSignal.timeout(1500)});
+  const state = await response.json();
+  if (!response.ok) throw new Error(state.error || 'Waypoint service unavailable');
+  if (revision === routeRevision) {
+    setRouteLink(true);
+    window.dispatchEvent(new CustomEvent('demobot-route', {detail: state}));
+  }
+  return state;
+}
+
+let routeActions = 0;
+async function changeRoute(action, options) {
+  routeActions++;
+  try {
+    return await routeRequest(action, options);
+  } finally {
+    routeActions--;
+  }
+}
+window.robotRoute = {
+  start: options => changeRoute('start', {...options, id: controllerId, pin}),
+  stop: () => changeRoute('stop', {}),
+};
+async function pollRoute() {
+  if (!document.hidden && !routeActions) {
+    const revision = routeRevision + 1;
+    try { await routeRequest('status'); }
+    catch { if (revision === routeRevision) setRouteLink(false); }
+  }
+  setTimeout(pollRoute, 350);
+}
+
+// Listening follows the drive armed by this tab and the operator’s current waypoint selection.
+let voiceSession = null;
+let voiceStatus = null;
+let voiceBusy = false;
+let voiceConnected = false;
+let voiceError = '';
+let voicePollEpoch = 0;
+let voicePollTimer = 0;
+let voicePollPending = false;
+let voiceWanted = false;
+let voiceNeedsBinding = false;
+let voiceOperatorEpoch = 0;
+
+const voiceStorageKey = 'demobot.onboardVoice.v1';
+
+function readOnboardVoice() {
+  try {
+    const value = JSON.parse(window.localStorage.getItem(voiceStorageKey));
+    if (value && /^[a-z0-9]{8,12}$/.test(value.owner) && /^[a-f0-9]{16,64}$/.test(value.draftId) &&
+        /^[a-f0-9]{48}$/.test(value.lease) && ['control', 'test'].includes(value.mode)) return value;
+  } catch { /* Site storage can be unavailable in private browsing. */ }
+  return null;
+}
+
+function clearOnboardVoice(session) {
+  if (readOnboardVoice()?.draftId !== session.draftId) return;
+  try { window.localStorage.removeItem(voiceStorageKey); } catch {}
+}
+
+function recoverOnboardVoice() {
+  if (voiceBusy || voiceSession) return;
+  const saved = readOnboardVoice();
+  if (!saved) return;
+  voiceWanted = saved.mode;
+  voiceNeedsBinding = false;
+  voiceSession = {...saved, onboard: true, restored: true, authorized: false, cancelling: saved.disablePending === true};
+}
+
+function authFields(session) {
+  return {id: session.owner, draftId: session.draftId, lease: session.lease};
+}
+
+async function voiceRequest(action, body, keepalive = false, timeout = action === 'enable' ? 5000 : 1200) {
+  const opts = {cache: 'no-store', signal: AbortSignal.timeout(timeout)};
+  if (body) Object.assign(opts, {method: 'POST', keepalive,
+    headers: {'Content-Type': 'application/json', 'X-DemoBot-Drive': '1'}, body: JSON.stringify(body)});
+  const response = await fetch('/api/voice/' + action, opts);
+  const state = await response.json();
+  if (!response.ok) {
+    const error = new Error(state.error || state.reason || 'Voice service unavailable');
+    error.status = response.status;
+    throw error;
+  }
+  return state;
+}
+
+function voiceCanMove() {
+  return canDrive() && !window.savedMaps?.navigationBlocked && !window.waypointNavigation?.isRunning() && [0, 1].includes(drive?.level) &&
+    drive.rpm?.length === 2 && drive.rpm.every(rpm => rpm === 0) && (!drive.driver || drive.driver === 'web:' + controllerId) &&
+    !heldDirections().size && !sentMotion && !document.hidden;
+}
+
+function voiceSelectionChanged() {
+  if (voiceWanted === 'control' && !voiceSession?.restored) voiceNeedsBinding = true;
+}
+
+function voiceBindingKey(selection) {
+  if (!selection) return JSON.stringify([drive.level]);
+  const {goals, first, level, loopToStart, mapTicket, startPose} = selection;
+  return JSON.stringify([level, goals, first, loopToStart, mapTicket, first ? startPose : null]);
+}
+
+function renderVoice() {
+  const toggle = element('voiceToggle');
+  if (!toggle) return;
+  const state = voiceStatus || {};
+  const on = Boolean(state.enabled);
+  const activeHere = Boolean(voiceSession);
+  const otherPage = on && !activeHere;
+  const label = {off: 'Off', starting: 'Starting microphone', listening: 'Listening', awake: 'Awake', error: 'Microphone error'};
+  display('voiceState', voiceConnected ? label[state.state] || (on ? 'Listening' : 'Off') : 'Unavailable',
+    !voiceConnected || state.state === 'error' ? 'fault' : on ? 'live' : 'idle');
+  const testing = activeHere && voiceSession.mode === 'test';
+  toggle.disabled = voiceBusy || (!voiceConnected && !activeHere) || otherPage;
+  toggle.textContent = activeHere && !testing ? 'Disable voice control' : otherPage ? 'Enabled on another page' : 'Enable voice control';
+  toggle.setAttribute('aria-pressed', String(activeHere && !testing));
+  const test = element('voiceMicTest');
+  if (test) {
+    test.hidden = activeHere && !testing || otherPage;
+    test.disabled = voiceBusy || !voiceConnected;
+    test.textContent = testing ? 'End mic test' : 'Mic test only';
+    test.setAttribute('aria-pressed', String(testing));
+  }
+  const selected = window.waypointNavigation?.voiceSelection?.();
+  const count = selected?.count || 0;
+  const canAuthorize = voiceCanMove();
+  const route = count === 1 ? '1 waypoint' : count + ' waypoints';
+  const selection = count ? route + (selected.loopToStart ? ' · loop to start' : '') : 'No waypoints selected';
+  const enrolled = voiceSession?.count;
+  const savedSelection = enrolled ? enrolled + (enrolled === 1 ? ' waypoint' : ' waypoints') + (voiceSession.loop ? ' · loop to start' : '') : 'Route';
+  const routeLabel = state.routeSelected ? (otherPage ? 'Route selected on another page' : savedSelection + ' on BotBox') : selection;
+  let detail = !on ? 'Microphones on BotBox' : 'Listening only';
+  if (!on) detail = canDrive() ? 'Voice control uses this tab’s armed drive' : 'Voice control arms the parked drive';
+  if (on && activeHere && voiceNeedsBinding && canAuthorize) detail = 'Updating voice selection';
+  if (state.driveAuthorized) detail = 'Wake wiggle enabled when clear';
+  display('voiceRoute', routeLabel + ' · ' + detail);
+  display('voiceFeedback', voiceError);
+  for (const [i, name] of ['Left', 'Right'].entries()) {
+    const db = voiceConnected && on ? state.levels?.[i] : null;
+    const available = Number.isFinite(db);
+    element('voice' + name).value = available ? Math.max(-96, Math.min(0, db)) : -96;
+    display('voice' + name + 'Value', available ? Math.round(db) + ' dBFS' : '—');
+  }
+  display('voicePhrase', on ? (state.phrase || 'Waiting for speech…') : '—');
+  const continuity = element('voiceContinuity');
+  if (continuity) continuity.textContent = state.persistent || state.supportsOnboardVoice
+    ? 'BotBox keeps listening when you close this page. Disable voice control or press Stop to end it.'
+    : 'Keep this tab visible while speaking. Once started, the route runs on BotBox.';
+  const event = typeof state.lastEvent === 'string' ? state.lastEvent : state.lastEvent?.message;
+  display('voiceEvent', [event, state.reason].filter((item, i, items) => item && items.indexOf(item) === i).join(' · '));
+}
+
+async function beginVoice(authorizeMotion) {
+  if (!voiceWanted || document.hidden) return;
+  const authorized = authorizeMotion && voiceWanted === 'control';
+  if (authorized && !voiceCanMove()) throw new Error('Voice activation cancelled · drive unavailable');
+  const selected = window.waypointNavigation?.voiceSelection?.();
+  const route = authorized ? selected?.options : null;
+  const session = {draftId: Array.from(crypto.getRandomValues(new Uint8Array(12)), n => n.toString(16).padStart(2, '0')).join(''),
+    owner: controllerId, mode: voiceWanted, count: route?.goals.length || 0, loop: Boolean(route?.loopToStart),
+    wantsOnboard: Boolean(voiceStatus?.supportsOnboardVoice), onboard: false, lease: null, authorized, binding: authorized ? voiceBindingKey(route) : null, cancelling: false};
+  voiceSession = session;
+  const body = {id: controllerId, draftId: session.draftId, driveAuthorized: session.authorized};
+  if (session.wantsOnboard) body.persistent = true;
+  if (session.authorized) Object.assign(body, {pin, level: drive.level}, route || {});
+  session.leaseUntil = performance.now() + 1800;
+  const result = await voiceRequest('enable', body);
+  if (voiceSession !== session || session.cancelling) return;
+  session.lease = result.lease;
+  if (authorized && !voiceCanMove()) {
+    await endVoice();
+    throw new Error('Voice activation cancelled · drive unavailable');
+  }
+  if (session.wantsOnboard) {
+    // Save before confirming so a reply lost after the onboard commit is recoverable.
+    const {owner, draftId, lease, mode, count, loop} = session;
+    try { window.localStorage.setItem(voiceStorageKey, JSON.stringify({owner, draftId, lease, mode, count, loop})); }
+    catch { await endVoice(); throw new Error('Allow site storage to keep and manage onboard voice'); }
+  }
+  let confirmed;
+  try { confirmed = await renewVoice(session); }
+  catch (error) {
+    if (!session.wantsOnboard || (error.status >= 400 && error.status < 500)) throw error;
+    session.onboard = true;
+    voiceConnected = false;
+    voiceError = 'Checking whether BotBox received the voice confirmation…';
+    return;
+  }
+  if (voiceSession !== session || session.cancelling) return;
+  session.onboard = Boolean(confirmed.persistent);
+  if (session.wantsOnboard && !session.onboard) clearOnboardVoice(session);
+  session.authorized = Boolean(confirmed.driveAuthorized);
+  voiceStatus = confirmed;
+  voiceConnected = true;
+  // A fresh grid may briefly leave the local planner without a preview.
+  if (authorized && !route && selected?.pending) voiceSelectionChanged();
+}
+
+async function renewVoice(session) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const sent = performance.now();
+    const remaining = Math.floor(session.leaseUntil - sent);
+    if (voiceSession !== session || session.cancelling || document.hidden || remaining < 50) throw new Error('Voice session expired');
+    try {
+      const state = await voiceRequest('refresh', authFields(session),
+        false, Math.min(550, remaining));
+      session.leaseUntil = sent + 1800;
+      return state;
+    } catch (error) {
+      if (attempt || (error.status >= 400 && error.status < 500)) throw error;
+    }
+  }
+}
+
+async function endVoice(keepalive = false) {
+  const session = voiceSession;
+  if (!session) return;
+  session.cancelling = true;
+  voicePollEpoch++;
+  const saved = readOnboardVoice();
+  if (saved?.draftId === session.draftId && !saved.disablePending) {
+    try { window.localStorage.setItem(voiceStorageKey, JSON.stringify({...saved, disablePending: true})); } catch {}
+  }
+  const state = await voiceRequest('disable', authFields(session), keepalive);
+  clearOnboardVoice(session);
+  if (voiceSession === session) {
+    voiceSession = null;
+    voiceStatus = state;
+  }
+}
+
+// An edit may proceed only after the robot confirms that the previous motion grant is gone.
+async function revokeVoiceMotion() {
+  if (voiceBusy && voiceWanted) return false;
+  // A reopened page can prepare a draft without replacing the route already stored on BotBox.
+  if (voiceSession?.restored && !canDrive()) return true;
+  voiceNeedsBinding = false;
+  if (!voiceSession?.authorized) return true;
+  voiceBusy = true;
+  voicePollEpoch++;
+  renderVoice();
+  let revoked = false;
+  try {
+    await endVoice();
+    revoked = true;
+    await beginVoice(false);
+    voiceError = '';
+  } catch (error) {
+    voiceError = (revoked ? 'Microphone restart failed. ' : 'Voice disable unconfirmed. ') + error.message;
+  } finally {
+    voiceBusy = false;
+    renderVoice();
+  }
+  return revoked;
+}
+
+window.robotVoice = {
+  selectionChanged: voiceSelectionChanged,
+  revokeMotion: revokeVoiceMotion,
+  discardDraft() {
+    if (voiceSession?.authorized && !voiceSession.restored) {
+      voiceWanted = false;
+      voiceNeedsBinding = false;
+      void endVoice().then(renderVoice).catch(error => {
+        voiceError = 'Voice disable unconfirmed. ' + error.message;
+        renderVoice();
+      });
+    }
+  },
+};
+async function prepareVoiceDrive(epoch) {
+  const [state, motor] = await Promise.all([getJSON('/api/route/status'), getJSON('/api/drive/status')]);
+  if (epoch !== voiceOperatorEpoch || document.hidden || stopPending) throw new Error('Voice activation cancelled');
+  if (window.savedMaps?.navigationBlocked) throw new Error('Wait for the saved map position to be verified');
+  if (state.running) throw new Error('A waypoint route is already running');
+  if (!motor?.online || motor.estop || motor.fault) throw new Error('Drive unavailable · check the Drive card');
+  if (![0, 1].includes(motor.level)) throw new Error('Select Slow or Medium for voice control');
+  if (!Array.isArray(motor.rpm) || motor.rpm.length !== 2 || motor.rpm.some(rpm => rpm !== 0) ||
+      heldDirections().size || sentMotion || actionPending) throw new Error('Park the robot before enabling voice control');
+  if (motor.driver && motor.driver !== 'web:' + controllerId) throw new Error('Another controller has the drive');
+  showDrive(motor);
+  if (!canDrive()) {
+    if (!voiceStatus?.supportsVoiceArm) throw new Error('Arm web controls in Drive first');
+    const error = await arm(true);
+    if (error) throw new Error(error);
+  }
+  if (epoch !== voiceOperatorEpoch || !voiceCanMove()) throw new Error('Voice activation cancelled · drive unavailable');
+}
+
+async function changeVoice(mode = 'control', rebind = false) {
+  if (voiceBusy) return;
+  const epoch = voiceOperatorEpoch;
+  voiceBusy = true;
+  voicePollEpoch++;
+  voiceError = '';
+  renderVoice();
+  const existingTest = voiceWanted === 'test' ? voiceSession : null;
+  try {
+    const disabling = !rebind && voiceSession && voiceSession.mode === mode;
+    if (!disabling && mode === 'control' && !rebind) await prepareVoiceDrive(epoch);
+    if (epoch !== voiceOperatorEpoch) return;
+    voiceWanted = disabling ? false : mode;
+    voiceNeedsBinding = false;
+    if (voiceSession) await endVoice();
+    if (voiceWanted && epoch === voiceOperatorEpoch) await beginVoice(mode === 'control');
+  } catch (error) {
+    voiceError = error.message;
+    if (existingTest && voiceSession === existingTest && !existingTest.cancelling &&
+        (epoch === voiceOperatorEpoch || (existingTest.onboard && voiceWanted === 'test'))) return;
+    voiceWanted = voiceNeedsBinding = false;
+    if (voiceSession) {
+      try { await endVoice(); } catch { /* Lease expiry also revokes the grant. */ }
+    }
+  } finally {
+    voiceBusy = false;
+    renderVoice();
+  }
+}
+
+async function applyVoiceSelection() {
+  if (voiceWanted !== 'control' || !voiceNeedsBinding || voiceBusy || !voiceSession?.lease || voiceSession.cancelling || !voiceCanMove()) return;
+  const selected = window.waypointNavigation?.voiceSelection?.();
+  if (selected?.pending && !selected.options) return;
+  if (voiceSession.binding === voiceBindingKey(selected?.options)) {
+    voiceNeedsBinding = false;
+    return;
+  }
+  await changeVoice('control', true);
+}
+
+async function pollVoice() {
+  if (voicePollPending) return;
+  clearTimeout(voicePollTimer);
+  voicePollPending = true;
+  const epoch = voicePollEpoch;
+  if (!document.hidden && !voiceBusy) {
+    recoverOnboardVoice();
+    const s = voiceSession;
+    try {
+      const renew = s?.lease && !s.cancelling;
+      if (s?.onboard && s.cancelling) await endVoice();
+      const state = renew ? (s.onboard ? await voiceRequest('refresh', authFields(s)) : await renewVoice(s)) : await voiceRequest('status');
+      if (epoch === voicePollEpoch) {
+        voiceConnected = true;
+        voiceStatus = state;
+        if (s?.onboard && state.persistent) {
+          s.authorized = Boolean(state.driveAuthorized);
+          voiceError = '';
+        }
+        if (!state.enabled) {
+          if (s) clearOnboardVoice(s);
+          voiceSession = null;
+          voiceWanted = voiceNeedsBinding = false;
+        }
+      }
+    } catch (error) {
+      if (epoch === voicePollEpoch) {
+        voiceConnected = false;
+        if (s?.onboard && s === voiceSession) {
+          if (error.status === 409 || error.status === 403) {
+            clearOnboardVoice(s);
+            voiceSession = null;
+            voiceWanted = voiceNeedsBinding = false;
+            voiceError = 'The onboard voice session ended';
+          } else voiceError = 'Voice status delayed · reconnecting to BotBox';
+        } else if (voiceSession) {
+          voiceWanted = voiceNeedsBinding = false;
+          // Never renew or automatically recreate a session whose grant was lost.
+          voiceSession.cancelling = true;
+          try { await endVoice(); } catch { /* Status polling confirms expiry. */ }
+        }
+      }
+    }
+    await applyVoiceSelection();
+    renderVoice();
+  }
+  voicePollPending = false;
+  voicePollTimer = setTimeout(pollVoice, voiceSession || voiceStatus?.enabled ? 420 : 1200);
+}
+element('voiceToggle')?.addEventListener('click', () => changeVoice('control'));
+element('voiceMicTest')?.addEventListener('click', () => changeVoice('test'));
+function leaveVoicePage() {
+  // Confirmed onboard listening has no page lease. Only an explicit Stop or Disable revokes it.
+  voiceOperatorEpoch++;
+  if (voiceSession?.onboard || (voiceSession?.wantsOnboard && voiceSession?.lease)) return;
+  voiceWanted = voiceNeedsBinding = false;
+  if (voiceSession) void endVoice(true).catch(() => {});
+}
+window.addEventListener('pagehide', leaveVoicePage);
+document.addEventListener('visibilitychange', () => { if (document.hidden) leaveVoicePage(); else void pollVoice(); });
 
 function heldDirections() {
   return new Set([...heldKeys, ...pointers.values(), ...directionsByActivationKey.values()]);
 }
 
 function canDrive() {
-  return enabledHere && drive?.online && drive.armed && !drive.estop && !drive.fault && !actionPending;
+  return enabledHere && !document.hidden && !driveStale && performance.now() - driveReceived < 2400 && drive?.online && drive.armed && !drive.estop && !drive.fault && !actionPending;
 }
 
 function updateButtons() {
@@ -66,14 +497,14 @@ function updateButtons() {
     button.disabled = !canDrive();
     button.dataset.held = String(held.has(button.dataset.dir) && canDrive());
   }
-  element('arm').disabled = !drive?.online || Boolean(drive.estop || drive.fault || enabledHere || actionPending);
+  element('arm').disabled = driveStale || !drive?.online || Boolean(drive.estop || drive.fault || enabledHere || actionPending);
   element('arm').textContent = enabledHere ? 'Web controls armed' : 'Arm web controls';
   element('stop').disabled = !drive || stopPending;
 }
 
 function showDrive(status) {
   drive = status;
-  if (!drive?.online || !drive.armed || drive.estop || drive.fault) {
+  if (!drive?.online || !drive.armed || drive.estop || drive.fault || (enabledHere && drive.web_arm_session !== webArmSession)) {
     enabledHere = false;
     clearDirections();
   }
@@ -94,6 +525,8 @@ function showDrive(status) {
     [state, tone, hint] = ['E-stop', 'fault', 'Release the physical E-stop before arming.'];
   } else if (status.fault) {
     [state, tone, hint] = ['Fault', 'fault', 'Motor controller fault ' + status.fault + '.'];
+  } else if (ultrasonicStop) {
+    [state, tone, hint] = ['Proximity stop', 'waiting', ultrasonicStop];
   } else if (enabledHere) {
     [state, tone, hint] = ['Armed', 'live', 'Hold an arrow to drive. Release to stop moving.'];
   } else if (status.armed) {
@@ -115,7 +548,7 @@ function showDrive(status) {
     }));
   }
   Array.from(row.children).forEach((button, level) => {
-    button.disabled = !status.online || !enabledHere || actionPending;
+    button.disabled = !canDrive();
     button.setAttribute('aria-pressed', String(level === status.level));
   });
   updateButtons();
@@ -126,6 +559,55 @@ function clearDirections() {
   pointers.clear();
   directionsByActivationKey.clear();
   updateButtons();
+}
+
+function observeClock(clock) {
+  if (!Number.isFinite(clock)) return;
+  const now = Date.now();
+  driveOffsets = driveOffsets.filter(sample => now - sample[0] < 8000);
+  driveOffsets.push([now, clock - now]);
+  driveOffset = Math.max(...driveOffsets.map(sample => sample[1]));
+}
+
+function connectDrive() {
+  if (document.hidden || driveSocket) return;
+  let socket;
+  try {
+    socket = new WebSocket('ws://' + location.hostname + ':8092/drive');
+  } catch {
+    return;
+  }
+  driveSocket = socket;
+  let opened = false;
+  socket.onopen = () => { opened = true; };
+  socket.onmessage = event => {
+    const packet = JSON.parse(event.data);
+    observeClock(packet.clock_ms);
+    if (packet.error) {
+      if (packet.error.startsWith('Ultrasonic stop')) clearDirections();
+      display('driveFeedback', packet.error);
+      return;
+    }
+    if (!packet.status) return;
+    driveReceived = performance.now();
+    driveStale = false;
+    if (!actionPending && !stopPending) showDrive(packet.status);
+    if (packet.status.mine === false && sentMotion) {
+      display('driveFeedback', 'Another controller currently has the drive.');
+    } else if (enabledHere) {
+      display('driveFeedback', '');
+    }
+  };
+  socket.onclose = () => {
+    driveSocket = null;
+    if (opened && sentMotion) {
+      driveStale = true;
+      sentMotion = false;
+      clearDirections();
+      display('driveFeedback', 'Drive link disconnected. Waiting for fresh motor status.');
+    }
+    if (!document.hidden) setTimeout(connectDrive, 500);
+  };
 }
 
 function tickDrive() {
@@ -142,6 +624,12 @@ function tickDrive() {
   }
   const moving = Boolean(v || w);
   if (!moving && !sentMotion) return;
+  if (driveSocket?.readyState === WebSocket.OPEN && driveOffset !== null) {
+    if (moving && driveSocket.bufferedAmount) return;
+    sentMotion = moving;
+    driveSocket.send(JSON.stringify({id: controllerId, pin, v, w, time_ms: Math.round(Date.now() + driveOffset)}));
+    return;
+  }
   sentMotion = moving;
   commandPending = true;
   lastRequest = driveRequest('cmd', {v, w}).then(status => {
@@ -152,20 +640,22 @@ function tickDrive() {
     }
     showDrive(status);
   }).catch(error => {
-    enabledHere = false;
+    if (!error.message.startsWith('Ultrasonic stop')) driveStale = true;
     clearDirections();
-    display('driveFeedback', error.message);
+    display('driveFeedback', error.name === 'TimeoutError' ? 'Drive link paused. Waiting for fresh motor status.' : error.message);
   }).finally(() => {
     commandPending = false;
     if (sentMotion && (!canDrive() || !heldDirections().size)) tickDrive();
   });
 }
 
-async function arm() {
-  if (element('arm').disabled) return;
+async function arm(forVoice = false) {
+  const epoch = voiceOperatorEpoch;
+  const interrupted = () => stopPending || (forVoice === true && (epoch !== voiceOperatorEpoch || document.hidden));
+  if (element('arm').disabled) return 'Drive cannot be armed from this page';
   if (drive.pin && !pin) {
     pin = window.prompt('Enter the DemoBot drive PIN') || '';
-    if (!pin) return;
+    if (!pin) return 'Drive PIN is required';
   }
   actionPending = true;
   const stateBefore = drive;
@@ -176,24 +666,28 @@ async function arm() {
   showDrive(drive);
   try {
     await lastRequest;
-    if (stopPending) return;
-    const arming = driveRequest('arm');
+    if (interrupted()) return 'Drive was stopped';
+    const arming = driveRequest('arm', forVoice === true ? {voice: true} : {});
     lastRequest = arming.catch(() => {});
     let status = await arming;
-    if (stopPending) return;
-    for (let attempt = 0; !status.armed && attempt < 8; attempt++) {
+    if (interrupted()) return 'Drive was stopped';
+    const session = status.web_arm_session;
+    for (let attempt = 0; (!status.armed || status.web_arm_session !== session) && attempt < 8; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 100));
-      if (stopPending) return;
+      if (interrupted()) return 'Drive was stopped';
       status = await getJSON('/api/drive/status');
     }
-    if (stopPending) return;
-    if (!status.armed || status.estop || status.fault) throw new Error(status.message || 'Motor controller did not arm');
+    if (interrupted()) return 'Drive was stopped';
+    if (!session || status.web_arm_session !== session || !status.armed || status.estop || status.fault) throw new Error(status.message || 'Motor controller did not arm');
+    webArmSession = session;
     enabledHere = true;
+    voiceSelectionChanged();
     display('driveFeedback', '');
     showDrive(status);
   } catch (error) {
     if (error.message === 'Incorrect drive PIN') pin = '';
     display('driveFeedback', error.message);
+    return error.message;
   } finally {
     actionPending = false;
     showDrive(drive);
@@ -201,7 +695,7 @@ async function arm() {
 }
 
 async function changeSpeed(level) {
-  if (!enabledHere || actionPending || stopPending) return;
+  if (!canDrive() || stopPending || !await revokeVoiceMotion()) return;
   actionPending = true;
   clearDirections();
   const request = lastRequest.then(async () => {
@@ -209,7 +703,10 @@ async function changeSpeed(level) {
       sentMotion = false;
       await driveRequest('cmd', {v: 0, w: 0});
     }
-    if (!stopPending) showDrive(await driveRequest('speed', {level}));
+    if (!stopPending) {
+      showDrive(await driveRequest('speed', {level}));
+      voiceSelectionChanged();
+    }
   });
   lastRequest = request.catch(error => display('driveFeedback', error.message));
   await lastRequest;
@@ -220,6 +717,9 @@ async function changeSpeed(level) {
 async function stop() {
   if (stopPending) return;
   stopPending = true;
+  voiceOperatorEpoch++;
+  voiceWanted = voiceNeedsBinding = false;
+  if (voiceSession) void endVoice().catch(() => {});
   enabledHere = false;
   sentMotion = false;
   clearDirections();
@@ -302,7 +802,8 @@ const rangeRows = Array.from({length: 5}, (_, channel) => {
   const row = document.createElement('div');
   row.className = 'range-row';
   const name = document.createElement('span');
-  name.textContent = 'Channel ' + channel;
+  name.dataset.channel = channel;
+  name.textContent = 'Sensor ' + (channel + 1);
   const value = document.createElement('span');
   value.className = 'range-value';
   value.textContent = '—';
@@ -316,9 +817,10 @@ function drawLidar() {
   const ctx = canvas.getContext('2d');
   const {width, height} = canvas.getBoundingClientRect();
   const ratio = window.devicePixelRatio || 1;
-  canvas.width = Math.round(width * ratio);
-  canvas.height = Math.round(height * ratio);
+  if (canvas.width !== Math.round(width * ratio)) canvas.width = Math.round(width * ratio);
+  if (canvas.height !== Math.round(height * ratio)) canvas.height = Math.round(height * ratio);
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, width, height);
   const cx = width / 2;
   const cy = height / 2 + 8;
   const radius = Math.min(width, height) / 2 - 24;
@@ -359,6 +861,15 @@ function drawLidar() {
 new ResizeObserver(drawLidar).observe(element('lidarPlot'));
 element('lidarScale').addEventListener('change', drawLidar);
 
+window.addEventListener('demobot-lidar-view', ({ detail: points }) => {
+  lidarPoints = points;
+  lastScanCount = points.length;
+  drawLidar();
+  display('lidarState', points.length + ' external returns');
+  const nearest = points.reduce((best, point) => Math.min(best, point[1]), Infinity);
+  display('lidarNearest', Number.isFinite(nearest) ? nearest.toFixed(2) + ' m nearest' : '— nearest');
+});
+
 function showThermal(thermal) {
   display('cpuTemp', Number.isFinite(thermal?.cpu_c) ? thermal.cpu_c.toFixed(1) : '—');
   display('imuTemp', Number.isFinite(thermal?.imu_c) ? thermal.imu_c.toFixed(1) : '—');
@@ -367,29 +878,38 @@ function showThermal(thermal) {
 }
 
 function showTelemetry(data) {
+  const received = performance.now();
+  if (data.clock_ms <= telemetryStamp && received - telemetryReceived < 5000) return;
+  // Check the previous gap before a buffered burst resets the receipt time.
+  if (telemetryReceived) checkParkedCamera(received);
+  telemetryStamp = data.clock_ms;
+  telemetryReceived = received;
+  observeClock(data.clock_ms);
+  ultrasonicStop = data.ultrasonic_stop || '';
+  if (data.drive) {
+    driveReceived = performance.now();
+    driveStale = false;
+    if (!actionPending && !commandPending && !stopPending) showDrive(data.drive);
+  }
   window.dispatchEvent(new CustomEvent('demobot-telemetry', {detail: data}));
   display('connection', data ? 'Bot connected' : 'Bot offline', data ? 'live' : 'fault');
   display('rosStatus', data?.ros.online ? 'ROS 2 online' : 'ROS 2 waiting', data?.ros.online ? 'live' : 'waiting');
-  if (data.lidar.id) {
-    lidarPoints = data.lidar.points;
-    drawLidar();
-    display('lidarState', lidarPoints.length + ' points');
-    const nearest = Math.min(...lidarPoints.map(point => point[1]));
-    display('lidarNearest', Number.isFinite(nearest) ? nearest.toFixed(2) + ' m nearest' : '— nearest');
-  } else {
-    display('lidarState', lidarPoints.length ? 'Last scan · ' + lidarPoints.length + ' points' : 'Waiting for scan');
-  }
-
   let responding = 0;
+  let echoes = 0;
+  let busErrors = 0;
   rangeRows.forEach((node, channel) => {
     const reading = data?.ultrasonic[String(channel)];
     if (reading?.id && reading.state !== 'unavailable') responding++;
+    if (reading?.state === 'live') echoes++;
+    if (reading?.reason === 'i2c') busErrors++;
     node.textContent = reading?.state === 'live' ? reading.meters.toFixed(2) + ' m'
       : reading?.state === 'no_echo' ? 'No echo'
-      : reading?.state === 'out_of_range' ? 'Out of range' : '—';
+      : reading?.state === 'out_of_range' ? 'Out of range'
+      : reading?.reason === 'i2c' ? 'I²C error' : '—';
     node.dataset.state = reading?.state === 'live' ? 'live' : 'idle';
   });
-  display('rangeStatus', responding ? responding + ' responding' : 'Waiting', responding ? 'live' : 'waiting');
+  const rangeStatus = responding ? echoes + ' of 5 measuring distance' : busErrors ? 'I²C error' : 'Waiting';
+  display('rangeStatus', rangeStatus, echoes ? 'live' : busErrors ? 'fault' : 'waiting');
   showThermal(data?.thermal);
 
   const names = data?.ros.topics || [];
@@ -405,88 +925,235 @@ function showTelemetry(data) {
   }
 }
 
-async function loadCamera() {
+async function showCameraFrame(frame, jpeg) {
+  const newPixels = URL.createObjectURL(new Blob([jpeg], {type: 'image/jpeg'}));
+  const candidate = new Image();
+  candidate.src = newPixels;
   try {
-    if (document.hidden) return;
-    const start = performance.now();
-    const full = fullCamera;
-    const path = full ? '/api/camera.jpg' : '/api/camera-preview.jpg';
-    const response = await fetch(path + '?after=' + cameraFrame, {cache: 'no-store', signal: AbortSignal.timeout(12000)});
-    if (!response.ok) throw new Error('Waiting');
-    if (response.status === 204) return;
-    const frame = Number(response.headers.get('X-Frame-Id'));
-    const newPixels = URL.createObjectURL(await response.blob());
-    const candidate = new Image();
-    candidate.src = newPixels;
-    try {
-      await candidate.decode();
-    } catch (error) {
-      URL.revokeObjectURL(newPixels);
-      throw error;
+    await candidate.decode();
+  } catch {
+    URL.revokeObjectURL(newPixels);
+    return;
+  }
+  const img = element('cameraImage');
+  img.src = newPixels;
+  if (cameraPixels) URL.revokeObjectURL(cameraPixels);
+  cameraPixels = newPixels;
+  cameraFrame = frame;
+  cameraReceived = performance.now();
+  img.hidden = false;
+  element('cameraEmpty').hidden = true;
+  display('cameraState', 'Live', 'live');
+  display('cameraResolution', candidate.naturalWidth + ' × ' + candidate.naturalHeight);
+}
+
+async function connectCamera() {
+  if (document.hidden || !cameraVisible || cameraStream) return;
+  const controller = new AbortController();
+  cameraStream = controller;
+  cameraStreamActivity = performance.now();
+  const started = cameraStreamActivity;
+  let retryDelay = 550;
+  let snapshot = false;
+  try {
+    cameraPreview = enabledHere || Boolean(window.waypointNavigation?.isRunning());
+    drivingStream = cameraPreview && started >= cameraBackoffUntil && started - telemetryReceived < 500;
+    snapshot = cameraPreview ? !drivingStream : started < parkedCameraBackoffUntil;
+    if (snapshot) {
+      const response = await fetch('/api/camera-preview.jpg?after=' + cameraFrame, {
+        cache: 'no-store', priority: 'low', signal: controller.signal,
+      });
+      if (response.ok && response.status !== 204) {
+        await showCameraFrame(Number(response.headers.get('X-Frame-Id')), await response.arrayBuffer());
+      }
+      // One low-priority frame in flight. Leave bandwidth for drive and telemetry
+      // when the last frame took a long time or sensor packets have gone quiet.
+      const finished = performance.now();
+      const elapsed = finished - started;
+      if (response.ok && finished - telemetryReceived < 200 && elapsed < 200) {
+        const period = cameraPreview ? 125 : 250;
+        retryDelay = Math.max(15, period - elapsed, 2 * elapsed);
+      }
+      return;
     }
-    const img = element('cameraImage');
-    img.src = newPixels;
-    if (cameraPixels) URL.revokeObjectURL(cameraPixels);
-    cameraPixels = newPixels;
-    cameraFrame = frame;
-    cameraReceived = performance.now();
-    img.hidden = false;
-    element('cameraEmpty').hidden = true;
-    display('cameraState', 'Live', 'live');
-    display('cameraResolution', full ? '640 × 360' : '320 × 180');
-    const elapsed = cameraReceived - start;
-    if (full && elapsed > 900) {
-      fullCamera = false;
-      fastCameraResponses = 0;
-    } else if (!full) {
-      fastCameraResponses = elapsed < 300 ? fastCameraResponses + 1 : 0;
-      fullCamera = fastCameraResponses >= 4;
+    parkedHD = !cameraPreview;
+    const path = drivingStream ? '/api/camera-stream?driving=1' : '/api/camera-stream';
+    const response = await fetch(path, {cache: 'no-store', priority: 'low', signal: controller.signal});
+    if (!response.ok || !response.body) throw new Error('Camera stream unavailable');
+    const reader = response.body.getReader();
+    let pending = new Uint8Array(0);
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      cameraStreamActivity = performance.now();
+      const bytes = new Uint8Array(pending.length + value.length);
+      bytes.set(pending);
+      bytes.set(value, pending.length);
+      const view = new DataView(bytes.buffer);
+      let offset = 0;
+      let newest;
+      while (bytes.length - offset >= 8) {
+        const id = view.getUint32(offset);
+        const size = view.getUint32(offset + 4);
+        if (size > 1_000_000) throw new Error('Invalid camera frame');
+        if (bytes.length - offset - 8 < size) break;
+        if (size) newest = {id, jpeg: bytes.subarray(offset + 8, offset + 8 + size)};
+        offset += size + 8;
+      }
+      pending = bytes.slice(offset);
+      if (newest && newest.id !== cameraFrame) await showCameraFrame(newest.id, newest.jpeg);
     }
   } catch {
-    fullCamera = false;
-    fastCameraResponses = 0;
+    if (drivingStream && !controller.signal.aborted) cameraBackoffUntil = performance.now() + 3000;
+    if (parkedHD && !controller.signal.aborted) parkedCameraBackoffUntil = performance.now() + 10000;
+    // The most recent frame stays visible until the camera reconnects.
   } finally {
-    setTimeout(loadCamera, 160);
+    controller.abort();
+    cameraStream = null;
+    drivingStream = false;
+    parkedHD = false;
+    if (!document.hidden && cameraVisible) setTimeout(connectCamera, snapshot || cameraPreview ? retryDelay : 500);
+  }
+}
+
+function checkParkedCamera(now) {
+  if (document.hidden || !cameraVisible || enabledHere || window.waypointNavigation?.isRunning()) return;
+  const gap = now - telemetryReceived;
+  const packetAge = telemetryStamp && driveOffset !== null ? Date.now() + driveOffset - telemetryStamp : 0;
+  // Preserve HD through ordinary Wi-Fi jitter. During recovery require ten
+  // seconds of timely telemetry before sharing the link with HD again.
+  const limit = now < parkedCameraBackoffUntil ? 250 : 350;
+  if (Math.max(gap, packetAge) <= (telemetryReceived ? limit : 1000)) return;
+  parkedCameraBackoffUntil = now + 10000;
+  if (parkedHD) cameraStream?.abort();
+}
+
+new IntersectionObserver(([entry]) => {
+  cameraVisible = entry.isIntersecting;
+  if (cameraVisible) connectCamera();
+  else cameraStream?.abort();
+}).observe(element('cameraImage').parentElement);
+
+function connectTelemetry() {
+  if (telemetryStream || document.hidden) return;
+  telemetryConnecting = performance.now();
+  const stream = new EventSource('/api/live');
+  telemetryStream = stream;
+  stream.onmessage = event => {
+    if (telemetryStream !== stream) return;
+    try {
+      const data = JSON.parse(event.data);
+      showTelemetry(data);
+    } catch {
+      // Ignore an incomplete message and keep displaying the most recent data.
+    }
+  };
+}
+
+// A snapshot is generated between sending the request and receiving its response.
+// This gives an upper bound on packet age even when streamed events are buffered.
+function routePacketAge(stamp) {
+  const now = performance.now();
+  snapshotClocks = snapshotClocks.filter(sample => now - sample.sent < 8000);
+  if (snapshotClocks.length) return now + Math.min(...snapshotClocks.map(sample => sample.upper)) - stamp;
+  return driveOffset === null ? Infinity : Date.now() + driveOffset - stamp;
+}
+
+async function refreshRouteTelemetry() {
+  if (document.hidden) return;
+  if (!enabledHere || !window.waypointNavigation?.hasRoute()) {
+    lastQuickSnapshot = -Infinity;
+    connectTelemetry();
+    return;
+  }
+  const sent = performance.now();
+  if (sent - lastQuickSnapshot > 240) connectTelemetry();
+  if (snapshotPending) return;
+  snapshotPending = true;
+  try {
+    const data = await getJSON('/api/telemetry', 600);
+    const received = performance.now();
+    snapshotClocks = snapshotClocks.filter(sample => received - sample.sent < 8000);
+    snapshotClocks.push({sent, upper: data.clock_ms - sent + 2});
+    const previous = lastQuickSnapshot;
+    if (received - sent < 160) lastQuickSnapshot = received;
+    showTelemetry(data);
+    // Once direct reads are keeping up, use only one connection for sensor data.
+    if (lastQuickSnapshot === received && received - previous < 240 && telemetryStream) {
+      telemetryStream.close();
+      telemetryStream = null;
+    }
+  } catch {
+    connectTelemetry();
+  } finally {
+    snapshotPending = false;
   }
 }
 
 function checkFreshness() {
   const now = performance.now();
-  if (cameraReceived && now - cameraReceived > 2400) {
-    display('cameraState', now - cameraReceived > 12000 ? 'Last frame' : 'Delayed', 'waiting');
+  if (cameraStream && cameraPreview !== (enabledHere || Boolean(window.waypointNavigation?.isRunning()))) cameraStream.abort();
+  if (drivingStream && now - telemetryReceived > 850) {
+    cameraBackoffUntil = now + 3000;
+    cameraStream?.abort();
   }
-  if (telemetryReceived && now - telemetryReceived > 3000) {
-    const offline = now - telemetryReceived > 12000;
+  if (cameraReceived && now - cameraReceived > 1600) {
+    display('cameraState', now - cameraReceived > 9000 ? 'Last frame' : 'Delayed', 'waiting');
+  }
+  if (telemetryReceived && now - telemetryReceived > 1800) {
+    const offline = now - telemetryReceived > 9000;
     display('connection', offline ? 'Bot offline' : 'Connection delayed', offline ? 'fault' : 'waiting');
-    display('lidarState', lidarPoints.length ? 'Last scan · ' + lidarPoints.length + ' points' : 'Waiting for scan');
+    display('lidarState', lastScanCount ? 'Last scan · ' + lastScanCount + ' points' : 'Waiting for scan');
+  }
+  if (driveReceived && now - driveReceived > 2400 && !driveStale) {
+    driveStale = true;
+    releaseDirections();
+    display('driveState', 'Link delayed', 'waiting');
+    display('driveHint', 'Waiting for fresh motor status.');
+  }
+  if (!document.hidden && cameraStream && now - cameraStreamActivity > 5600) cameraStream.abort();
+  if (!document.hidden && telemetryStream && now - Math.max(telemetryConnecting, telemetryReceived) > 5200) {
+    telemetryStream.close();
+    telemetryStream = null;
+    connectTelemetry();
   }
 }
-
-async function pollTelemetry() {
-  try {
-    const data = await getJSON('/api/telemetry', 4700);
-    telemetryReceived = performance.now();
-    showTelemetry(data);
-  } catch {
-    if (!telemetryReceived) display('connection', 'Connecting', 'waiting');
-    checkFreshness();
-  } finally {
-    setTimeout(pollTelemetry, 330);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    cameraStream?.abort();
+    driveSocket?.close();
+    telemetryStream?.close();
+    telemetryStream = null;
+  } else {
+    driveStale = true;
+    driveReceived = 0;
+    updateButtons();
+    connectTelemetry();
+    connectCamera();
+    connectDrive();
   }
-}
+});
 
 async function pollDrive() {
   try {
-    const status = await getJSON('/api/drive/status');
+    if (performance.now() - driveReceived < 1300 && driveReceived) return;
+    const status = await getJSON('/api/drive/status', 2200);
+    driveReceived = performance.now();
+    driveStale = false;
     if (!actionPending && !commandPending && !stopPending) showDrive(status);
   } catch {
-    showDrive(null);
+    checkFreshness();
   } finally {
-    setTimeout(pollDrive, 650);
+    setTimeout(pollDrive, 750);
   }
 }
 
+pollRoute();
+if (element('voiceToggle')) pollVoice();
 setInterval(checkFreshness, 700);
-pollTelemetry();
+setInterval(() => checkParkedCamera(performance.now()), 200);
+setInterval(refreshRouteTelemetry, 100);
+connectTelemetry();
+connectDrive();
 pollDrive();
-loadCamera();
+connectCamera();

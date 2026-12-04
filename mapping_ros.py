@@ -1,25 +1,42 @@
 """Wheel odometry, SLAM map delivery, and DemoBot's sensor transforms."""
 
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import re
 from pathlib import Path
 import time
+import threading
 from urllib.request import Request, urlopen
 import zlib
+import uuid
 
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
 import rclpy
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
-from tf2_ros import Buffer, StaticTransformBroadcaster, TransformBroadcaster, TransformException, TransformListener
+from slam_toolbox.srv import DeserializePoseGraph, Reset, SerializePoseGraph
+from visualization_msgs.msg import Marker, MarkerArray
+from tf2_msgs.msg import TFMessage
+from tf2_ros import Buffer, StaticTransformBroadcaster, TransformBroadcaster, TransformException
 
 ROOT = Path(__file__).resolve().parent
 GEOMETRY = json.loads((ROOT / 'geometry.json').read_text())
 TOKEN = (ROOT / 'ros-token').read_text().strip()
 DASHBOARD = 'http://127.0.0.1:8090'
+
+def stamp_ms(stamp):
+    return stamp.sec * 1000 + stamp.nanosec // 1_000_000
+
+def post_mapping(path, data, timeout):
+    request = Request(DASHBOARD + path, data=json.dumps(data, separators=(',', ':')).encode(),
+                      headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {TOKEN}'})
+    with urlopen(request, timeout=timeout) as response:
+        return json.load(response)
 
 def set_yaw(rotation, yaw):
     rotation.z = math.sin(yaw / 2)
@@ -31,27 +48,87 @@ def get_yaw(rotation):
         1 - 2 * (rotation.y * rotation.y + rotation.z * rotation.z),
     )
 
+class MappingTransformReceiver:
+    """Consume current TF independently of the odometry and occupancy-grid callbacks."""
+    def __init__(self, buffer, context):
+        self.node = Node('demobot_mapping_tf_receiver', context=context, use_global_arguments=False,
+                         enable_rosout=False, start_parameter_services=False)
+        # Keep enough packets for interleaved map and odometry writers. A missing
+        # dynamic packet is superseded by the next update from the same writer.
+        dynamic = QoSProfile(depth=8, reliability=ReliabilityPolicy.BEST_EFFORT,
+                             durability=DurabilityPolicy.VOLATILE)
+        static = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE,
+                            durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+        def receive(message):
+            for transform in message.transforms:
+                buffer.set_transform(transform, 'demobot_mapping_tf_receiver')
+
+        def receive_static(message):
+            for transform in message.transforms:
+                buffer.set_transform_static(transform, 'demobot_mapping_tf_receiver')
+
+        self.node.create_subscription(TFMessage, '/tf', receive, dynamic)
+        self.node.create_subscription(TFMessage, '/tf_static', receive_static, static)
+        self.executor = SingleThreadedExecutor(context=context)
+        self.executor.add_node(self.node)
+        self.thread = threading.Thread(target=self.spin, name='mapping-tf')
+        self.thread.start()
+
+    def spin(self):
+        try:
+            self.executor.spin()
+        except ExternalShutdownException:
+            pass
+
+    def close(self):
+        self.executor.shutdown()
+        self.thread.join()
+        self.executor.remove_node(self.node)
+        self.node.destroy_node()
+
 class DemoBotMapping(Node):
     def __init__(self):
         super().__init__('demobot_mapping')
         self.tf = TransformBroadcaster(self)
         self.static_tf = StaticTransformBroadcaster(self)
         self.buffer = Buffer()
-        self.listener = TransformListener(self.buffer, self)
         self.odom = self.create_publisher(Odometry, '/demobot/odom', 10)
         self.create_subscription(
             OccupancyGrid, '/map', self.receive_map,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
-        self.pending_map = None
+        self.io = ThreadPoolExecutor(max_workers=2, thread_name_prefix='mapping-http')
+        self.bulk_future = self.pose_future = None
+        self.server_ticket = None
+        self.last_pose_warning = self.last_bulk_warning = -10.
+        self.wheel_stamp_ms = self.wheel_sample_id = self.odom_stamp_ms = None
+        self.latest_map = self.pending_map = None
+        self.map_signature = None
+        self.trajectory = None
+        self.trajectory_pending = False
+        self.create_subscription(MarkerArray, '/slam_toolbox/graph_visualization', self.receive_trajectory, 1)
+        self.reset_client = self.create_client(Reset, '/slam_toolbox/reset')
+        self.bridge_instance = uuid.uuid4().hex
+        self.graph_save = self.create_client(SerializePoseGraph, '/slam_toolbox/serialize_map')
+        self.graph_load = self.create_client(DeserializePoseGraph, '/slam_toolbox/deserialize_map')
+        self.graph_future = self.graph_op = self.graph_result = None
+        self.loaded_after_ms = 0
+        self.reset_future = None
+        self.reset_ticket = 0
+        self.reset_done = None
         self.x = self.y = self.heading = 0.0
         self.linear_speed = self.turn_speed = 0.0
         self.clock_time = time.monotonic()
         self.last_speed = 0.0
+        self.gyro = None
+        self.gyro_epoch = None
+        self.gyro_offset = 0.0
+        self.listener = MappingTransformReceiver(self.buffer, self.context)
         self.publish_sensor_frames()
-        self.create_timer(.19, self.read_wheels)
+        self.create_timer(.05, self.read_motion)
         self.create_timer(.035, self.update_odometry)
-        self.create_timer(.25, self.update_dashboard)
+        self.create_timer(.10, self.update_dashboard)
 
     def publish_sensor_frames(self):
         def static_frame(name, geometry):
@@ -70,17 +147,22 @@ class DemoBotMapping(Node):
             transforms.append(static_frame('ultrasonic_' + str(sensor['channel']) + '_frame', sensor))
         self.static_tf.sendTransform(transforms)
 
-    def read_wheels(self):
+    def read_motion(self):
         try:
-            with urlopen(DASHBOARD + '/api/drive/status', timeout=.12) as response:
-                status = json.load(response)
-            if status['online'] and len(status['rpm']) == 2:
+            with urlopen(DASHBOARD + '/api/odometry-input', timeout=.09) as response:
+                motion = json.load(response)
+            self.gyro = motion['gyro']
+            wheels = motion['wheels']
+            if wheels and wheels['online'] and len(wheels['rpm']) == 2:
                 speed_per_rpm = math.tau * GEOMETRY['wheel_radius_m'] / 60
-                left, right = [rpm * speed_per_rpm for rpm in status['rpm']]
+                left, right = [rpm * speed_per_rpm for rpm in wheels['rpm']]
                 self.linear_speed = (left + right) / 2
                 self.turn_speed = (right - left) / GEOMETRY['wheel_track_m']
-                self.last_speed = time.monotonic()
-                return
+                self.wheel_stamp_ms = wheels.get('rpm_stamp_ms')
+                self.wheel_sample_id = wheels.get('rpm_sample_id')
+                acquired = self.wheel_stamp_ms or wheels.get('status_received_ms')
+                age = (time.time() * 1000 - acquired) / 1000 if acquired else 0
+                self.last_speed = time.monotonic() - age if age >= -.05 else 0.
         except (OSError, ValueError, KeyError):
             pass
 
@@ -90,13 +172,25 @@ class DemoBotMapping(Node):
         self.clock_time = now
         if now - self.last_speed > .7:
             self.linear_speed = self.turn_speed = 0.0
-        heading_change = self.turn_speed * dt
+        turn_speed = self.turn_speed
+        heading_change = turn_speed * dt
+        gyro = self.gyro
+        if gyro and 0 <= now - gyro['stamp'] < .18:
+            turn_speed = gyro['rate']
+            measured = gyro['yaw'] + turn_speed * (now - gyro['stamp'])
+            if self.gyro_epoch != gyro['epoch']:
+                self.gyro_offset = self.heading - measured
+                self.gyro_epoch = gyro['epoch']
+            heading_change = math.remainder(measured + self.gyro_offset - self.heading, math.tau)
+        else:
+            self.gyro_epoch = None
         mid_heading = self.heading + heading_change / 2
         self.x += self.linear_speed * math.cos(mid_heading) * dt
         self.y += self.linear_speed * math.sin(mid_heading) * dt
         self.heading = (self.heading + heading_change + math.pi) % math.tau - math.pi
 
         stamp = self.get_clock().now().to_msg()
+        self.odom_stamp_ms = stamp_ms(stamp)
         transform = TransformStamped()
         transform.header.stamp, transform.header.frame_id = stamp, 'odom'
         transform.child_frame_id = 'base_link'
@@ -112,42 +206,225 @@ class DemoBotMapping(Node):
         message.pose.pose.position.y = self.y
         message.pose.pose.orientation = transform.transform.rotation
         message.twist.twist.linear.x = self.linear_speed
-        message.twist.twist.angular.z = self.turn_speed
+        message.twist.twist.angular.z = turn_speed
         self.odom.publish(message)
 
     def receive_map(self, grid):
-        self.pending_map = grid
+        if self.graph_op and self.graph_op['action'] == 'load':
+            return
+        if self.loaded_after_ms and stamp_ms(grid.header.stamp) <= self.loaded_after_ms:
+            return
+        origin = grid.info.origin
+        signature = (
+            grid.info.width, grid.info.height, grid.info.resolution,
+            origin.position.x, origin.position.y, get_yaw(origin.orientation),
+            zlib.crc32(grid.data.tobytes()),
+        )
+        if signature != self.map_signature:
+            self.map_signature = signature
+            self.latest_map = self.pending_map = grid
 
     def map_payload(self, grid):
         origin = grid.info.origin
         return {
             'width': grid.info.width,
             'height': grid.info.height,
-            'resolution': grid.info.resolution,
+            # ROS stores resolution as float32, which puts 1 cm just below 0.01.
+            'resolution': round(grid.info.resolution, 8),
             'origin': [origin.position.x, origin.position.y, get_yaw(origin.orientation)],
             'cells': b64encode(zlib.compress(grid.data.tobytes(), level=2)).decode(),
         }
 
-    def update_dashboard(self):
-        pose = None
+    def receive_trajectory(self, message):
+        if self.graph_op and self.graph_op['action'] == 'load':
+            return
+        if self.loaded_after_ms and not any(stamp_ms(m.header.stamp) > self.loaded_after_ms for m in message.markers):
+            return
+        vertices = sorted((m for m in message.markers if m.ns == 'slam_toolbox' and m.action == Marker.ADD),
+                          key=lambda m: m.id)
+        if not vertices:
+            return
+        stride = max(1, math.ceil(len(vertices) / 4000))
+        visible = vertices[::stride]
+        if visible[-1].id != vertices[-1].id:
+            visible.append(vertices[-1])
+        points = [[round(m.pose.position.x, 3), round(m.pose.position.y, 3)] for m in visible]
+        if points != self.trajectory:
+            self.trajectory = points
+            self.trajectory_pending = True
+
+    def upload_bulk(self, grid, trajectory, ticket, revision):
+        data = {'ticket': ticket, 'revision': revision}
+        if grid is not None:
+            data['map'] = self.map_payload(grid)
+        if trajectory is not None:
+            data['trajectory'] = trajectory
+        return post_mapping('/internal/mapping/bulk', data, 1.5)
+
+    def deliver_bulk(self):
+        if self.bulk_future is not None:
+            if not self.bulk_future.done():
+                return
+            try:
+                reply = self.bulk_future.result()
+                if reply['accepted']:
+                    grid, trajectory = self.bulk_sent
+                    if grid is self.pending_map:
+                        self.pending_map = None
+                    if trajectory is self.trajectory:
+                        self.trajectory_pending = False
+            except (OSError, ValueError, KeyError) as error:
+                if time.monotonic() - self.last_bulk_warning > 5:
+                    self.get_logger().warning(f'Map or trajectory upload failed: {error}')
+                    self.last_bulk_warning = time.monotonic()
+            self.bulk_future = None
+        if self.server_ticket is None or self.reset_future is not None or self.reset_done is not None:
+            return
+        trajectory = self.trajectory if self.trajectory_pending else None
+        if self.pending_map is not None or trajectory is not None:
+            self.bulk_sent = (self.pending_map, trajectory)
+            self.bulk_future = self.io.submit(self.upload_bulk, *self.bulk_sent, self.server_ticket, time.monotonic_ns())
+
+    def invalidate_graph_cache(self):
+        self.latest_map = self.pending_map = self.map_signature = None
+        self.trajectory = None
+        self.trajectory_pending = False
+
+    def request_graph_operation(self, op):
+        if self.graph_future is not None:
+            return
+        if not op:
+            self.graph_result = None
+            return
+        op_id = op.get('id')
+        if self.graph_result and self.graph_result['id'] == op_id:
+            return
+        if not isinstance(op_id, str) or not op_id or len(op_id) > 100:
+            return
+        action = op.get('action')
         try:
-            transform = self.buffer.lookup_transform('map', 'base_link', Time()).transform
+            stem = op.get('base', '')
+            if not isinstance(stem, str) or not re.fullmatch(r'/maps/library/[0-9a-f]{32}/graph', stem):
+                raise ValueError('Invalid graph library path')
+            path = Path(stem)
+            if path.resolve() != path or not path.parent.is_dir():
+                raise ValueError('Saved map directory is unavailable in ROS')
+            if action == 'save':
+                client = self.graph_save
+                request = SerializePoseGraph.Request()
+                if any(path.with_suffix(ext).exists() for ext in ('.posegraph', '.data')):
+                    raise ValueError('Refusing to overwrite an existing saved graph')
+            elif action == 'load':
+                client = self.graph_load
+                if any(not path.with_suffix(ext).is_file() or path.with_suffix(ext).is_symlink()
+                       or not path.with_suffix(ext).stat().st_size for ext in ('.posegraph', '.data')):
+                    raise ValueError('Saved graph is incomplete')
+                pose = op.get('pose')
+                if (not isinstance(pose, list) or len(pose) != 3
+                        or not all(type(v) in (int,float) and math.isfinite(v) for v in pose)):
+                    raise ValueError('Loading requires a scan-matched map pose')
+                request = DeserializePoseGraph.Request()
+                request.match_type = request.START_AT_GIVEN_POSE
+                request.initial_pose.x, request.initial_pose.y, request.initial_pose.theta = map(float, pose)
+            else:
+                raise ValueError('Unknown map operation')
+            if not client.service_is_ready():
+                return
+            request.filename = stem
+            self.graph_future = client.call_async(request)
+            self.graph_op = {'id': op_id, 'action': action, 'base': stem}
+            self.graph_result = None
+            if action == 'load':
+                self.invalidate_graph_cache()
+        except (OSError, TypeError, ValueError) as error:
+            self.graph_result = {'id': op_id, 'ok': False, 'reason': str(error),
+                                 'completed_ms': round(time.time()*1000)}
+
+    def finish_graph_operation(self):
+        if self.graph_future is None or not self.graph_future.done():
+            return
+        op = self.graph_op
+        try:
+            result = self.graph_future.result()
+            if result is None:
+                raise ValueError('No response from SLAM')
+            if op['action'] == 'save':
+                base = Path(op['base'])
+                if result.result != SerializePoseGraph.Response.RESULT_SUCCESS or not all(
+                    base.with_suffix(ext).is_file() and base.with_suffix(ext).stat().st_size
+                    for ext in ('.data','.posegraph')):
+                    raise ValueError('SLAM could not write both graph files')
+            ok, reason = True, 'Saved graph' if op['action'] == 'save' else 'Loaded graph; verifying live scans'
+        except Exception as error:
+            ok, reason = False, str(error)[:200]
+        completed = round(time.time()*1000)
+        if op['action'] == 'load':
+            self.loaded_after_ms = completed
+            self.invalidate_graph_cache()
+        self.graph_result = {'id': op['id'], 'ok': ok, 'reason': reason, 'completed_ms': completed}
+        self.graph_op = self.graph_future = None
+
+    def update_dashboard(self):
+        self.finish_graph_operation()
+        if self.reset_future is not None and self.reset_future.done():
+            try:
+                ok = self.reset_future.result().result == Reset.Response.RESULT_SUCCESS
+            except Exception as error:
+                self.get_logger().warning(f'SLAM reset failed: {error}')
+                ok = False
+            self.reset_done = {'ticket': self.reset_ticket, 'ok': ok}
+            self.reset_future = None
+            if ok:
+                self.latest_map = self.pending_map = None
+                self.map_signature = None
+                self.trajectory = None
+                self.trajectory_pending = False
+        if self.pose_future is not None:
+            if not self.pose_future.done():
+                self.deliver_bulk()
+                return
+            try:
+                reply = self.pose_future.result()
+                reset = reply['reset']
+                if not reset and self.reset_future is None:
+                    self.request_graph_operation(reply.get('map_operation'))
+                self.server_ticket = reply['ticket']
+                if self.reset_done and not reset:
+                    self.reset_done = None
+                if self.trajectory is not None and not reply.get('has_trajectory', True):
+                    self.trajectory_pending = True
+                if not reply.get('has_map', True) and self.pending_map is None and self.bulk_future is None:
+                    self.pending_map = self.latest_map
+                if not reset and self.reset_future is None:
+                    self.reset_ticket = self.server_ticket
+                if reset and reset != self.reset_ticket and self.graph_future is None and self.reset_client.service_is_ready():
+                    self.reset_ticket = reset
+                    self.reset_done = None
+                    self.reset_future = self.reset_client.call_async(Reset.Request(pause_new_measurements=False))
+            except (OSError, ValueError, KeyError) as error:
+                if time.monotonic() - self.last_pose_warning > 5:
+                    self.get_logger().warning(f'Pose upload failed: {error}')
+                    self.last_pose_warning = time.monotonic()
+        pose = pose_stamp = correction_stamp = None
+        try:
+            stamped = self.buffer.lookup_transform('map', 'base_link', Time())
+            transform = stamped.transform
             pose = [transform.translation.x, transform.translation.y, get_yaw(transform.rotation)]
+            pose_stamp = stamp_ms(stamped.header.stamp)
+            correction_stamp = stamp_ms(self.buffer.lookup_transform('map', 'odom', Time()).header.stamp)
         except TransformException:
             pass
-
-        data = {'pose': pose, 'wheels_online': time.monotonic() - self.last_speed <= .7}
-        if self.pending_map is not None:
-            data['map'] = self.map_payload(self.pending_map)
-        request = Request(
-            DASHBOARD + '/internal/mapping', data=json.dumps(data, separators=(',', ':')).encode(),
-            headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {TOKEN}'},
-        )
-        try:
-            with urlopen(request, timeout=.5):
-                self.pending_map = None
-        except OSError:
-            pass
+        if (self.graph_op and self.graph_op['action'] == 'load') or (
+                self.loaded_after_ms and (not pose_stamp or pose_stamp <= self.loaded_after_ms
+                                          or not correction_stamp or correction_stamp <= self.loaded_after_ms)):
+            pose = pose_stamp = correction_stamp = None
+        data = {'map_bridge_instance': self.bridge_instance, 'map_operation_result': self.graph_result, 'pose': pose, 'pose_stamp_ms': pose_stamp, 'map_odom_stamp_ms': correction_stamp,
+                'pose_emitted_ms': round(time.time() * 1000), 'odom_stamp_ms': self.odom_stamp_ms,
+                'odom_pose': [self.x, self.y, self.heading], 'wheel_stamp_ms': self.wheel_stamp_ms,
+                'wheel_sample_id': self.wheel_sample_id, 'wheels_online': time.monotonic() - self.last_speed <= .7,
+                'reset_done': self.reset_done, 'ticket': self.server_ticket}
+        self.pose_future = self.io.submit(post_mapping, '/internal/mapping', data, .35)
+        self.deliver_bulk()
 
 def main():
     rclpy.init()
@@ -157,6 +434,8 @@ def main():
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
+        node.listener.close()
+        node.io.shutdown(wait=True, cancel_futures=True)
         node.destroy_node()
         rclpy.try_shutdown()
 

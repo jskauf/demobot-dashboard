@@ -1,0 +1,212 @@
+"""Run one waypoint route per explicit start and retain its diagnostic transitions."""
+
+from collections import deque
+import json
+import math
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+
+
+# Only publish route measurements. The worker also receives a private drive lease and PIN.
+DIAGNOSTIC_FIELDS = (
+    'velocity', 'rpm', 'scanId', 'mapId', 'scanAgeMs', 'planAgeMs',
+    'pose', 'poseStampMs', 'poseAgeMs', 'poseReceiptAgeMs', 'poseEmittedMs',
+    'odomPose', 'odomStampMs', 'odomWheelSampleId', 'odomWheelStampMs',
+    'rpmSampleId', 'rpmStampMs', 'rpmAgeMs',
+)
+
+
+def validate_start(data):
+    if not isinstance(data, dict):
+        raise ValueError
+    owner = data.get('id')
+    pin = data.get('pin', '')
+    goals = data.get('goals')
+    loop = data.get('loopToStart')
+    level = data.get('level')
+    start_pose = data.get('startPose')
+    first = data.get('first', 0)
+
+    def point(values, size):
+        return (isinstance(values, list) and len(values) == size
+                and all(type(v) in (float, int) and math.isfinite(v) for v in values))
+
+    if (not isinstance(owner, str) or not re.fullmatch(r'[a-z0-9]{8,12}', owner)
+            or not isinstance(pin, str) or len(pin) > 48
+            or type(loop) is not bool or type(level) is not int or level not in (0, 1, 2)
+            or not isinstance(goals, list) or not 1 <= len(goals) <= 24
+            or not all(point(goal, 2) for goal in goals)
+            or (start_pose is not None and not point(start_pose, 3))
+            or type(first) is not int or not 0 <= first < len(goals) + int(loop and start_pose is not None)):
+        raise ValueError
+    return {'id': owner, 'pin': pin, 'goals': goals, 'loopToStart': loop,
+            'level': level, 'startPose': start_pose, 'first': first}
+
+
+class RouteService:
+    def __init__(self, root, lock):
+        self.root = root
+        self.lock = lock
+        self.proc = None
+        self.token = ''
+        self.owner = ''
+        self.pin = ''
+        self.cancelled = False
+        self.state = {'running': False, 'reason': '', 'routeId': '', 'goals': [], 'legs': [],
+                      'nextGoal': 0, 'loopToStart': False, 'startPose': None}
+        self.events = deque(maxlen=120)
+        self.recent_samples = deque(maxlen=8)
+        self.last_sample = -math.inf
+
+    def status(self):
+        with self.lock:
+            return {**self.state, 'events': list(self.events)}
+
+    def event(self):
+        item = {k: self.state.get(k) for k in ('routeId', 'running', 'reason', 'nextGoal', 'motion')}
+        transitioned = not self.events or any(self.events[-1].get(k) != v for k, v in item.items())
+        now = time.monotonic()
+        sample_due = self.state['running'] and 'velocity' in self.state and now - self.last_sample >= .5
+        if not transitioned and not sample_due:
+            return
+        item['time_ms'] = round(time.time() * 1000)
+        item.update({k: self.state[k] for k in DIAGNOSTIC_FIELDS if k in self.state})
+        if sample_due:
+            self.last_sample = now
+            self.recent_samples.append(item.copy())
+        if not transitioned:
+            print('Waypoint sample ' + json.dumps(item, ensure_ascii=False), flush=True)
+            return
+        if not self.state['running']:
+            item['recentSamples'] = list(self.recent_samples)
+        self.events.append(item)
+        print('Waypoint ' + json.dumps(item, ensure_ascii=False), flush=True)
+
+    def valid_command(self, token, controller, moving):
+        return (self.proc is not None and self.token and controller == self.owner
+                and secrets.compare_digest(token.encode(), self.token.encode())
+                and (not moving or (self.state['running'] and not self.cancelled)))
+
+    def start(self, data, botdrive):
+        data = validate_start(data)
+        with self.lock:
+            if self.proc is not None:
+                return 409, {'error': 'A route is already active or stopping'}
+            node = shutil.which('node') or str(Path.home() / '.local/bin/node')
+            code, drive = botdrive('/status')
+            if code != 200:
+                return code, drive
+            if (not drive.get('online') or not drive.get('armed') or drive.get('estop')
+                    or drive.get('fault') or drive.get('level') != data['level']):
+                return 409, {'error': 'Arm the drive and select the requested speed first'}
+            owner = drive.get('driver')
+            if owner and owner != 'web:' + data['id']:
+                return 409, {'error': 'Another controller has the drive'}
+            # This validates the configured drive PIN without arming or moving the robot.
+            code, drive = botdrive('/cmd', {'id': data['id'], 'pin': data['pin'], 'v': 0, 'w': 0})
+            if code != 200:
+                return code, drive
+            if (not drive.get('armed') or drive.get('estop') or drive.get('fault')
+                    or not drive.get('online') or drive.get('level') != data['level']
+                    or drive.get('driver') not in (None, '', 'web:' + data['id'])):
+                return 409, {'error': 'Drive state changed before route start'}
+            try:
+                proc = subprocess.Popen([node, str(self.root / 'route_runner.js')], cwd=self.root,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                        encoding='utf-8', bufsize=1)
+            except OSError:
+                return 503, {'error': 'Onboard waypoint runtime unavailable'}
+            self.proc = proc
+            self.owner = data['id']
+            self.pin = data['pin']
+            self.token = secrets.token_hex(24)
+            self.cancelled = False
+            self.state = {k: data[k] for k in ('goals', 'level', 'loopToStart', 'startPose')}
+            self.state.update(routeId=secrets.token_hex(8), running=True, reason='Planning route',
+                              nextGoal=data['first'], legs=[])
+            self.events.clear()
+            self.recent_samples.clear()
+            self.last_sample = -math.inf
+            self.event()
+            threading.Thread(target=self.monitor, args=(proc,), daemon=True).start()
+            try:
+                proc.stdin.write(json.dumps({**data, 'action': 'start', 'routeToken': self.token}) + '\n')
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                self.stop('Waypoint runtime failed to start')
+                return 503, {'error': self.state['reason']}
+            return 200, self.status()
+
+    def operator_stop(self, botdrive):
+        with self.lock:
+            if self.proc is None or not self.state['running']:
+                return 200, self.status()
+            self.stop('Route stopped by operator', block_zero=True)
+            code, result = botdrive('/cmd', {'id': self.owner, 'pin': self.pin, 'v': 0, 'w': 0})
+            if code != 200:
+                return code, {'error': 'Route cancelled. Motor stop could not be confirmed.'}
+            return 200, self.status()
+
+    def stop(self, reason, *, block_zero=False):
+        with self.lock:
+            proc = self.proc
+            if proc is not None:
+                # After a manual takeover even a late zero from the route could override the arrows.
+                if block_zero:
+                    self.token = ''
+                if not self.cancelled:
+                    self.cancelled = True
+                    self.state.update(running=False, reason=reason, motion='stopped', velocity=[0, 0])
+                    self.event()
+                    try:
+                        proc.stdin.write(json.dumps({'action': 'stop', 'reason': reason}) + '\n')
+                        proc.stdin.flush()
+                    except (OSError, ValueError):
+                        pass
+                    threading.Thread(target=self.reap_stopped, args=(proc,), daemon=True).start()
+            return self.status()
+
+    @staticmethod
+    def reap_stopped(proc):
+        try:
+            proc.wait(timeout=1.2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def monitor(self, proc):
+        try:
+            for line in proc.stdout:
+                data = json.loads(line)
+                if not isinstance(data, dict) or type(data.get('running')) is not bool:
+                    raise ValueError('Invalid waypoint runtime status')
+                with self.lock:
+                    if proc is not self.proc or self.cancelled:
+                        continue
+                    for k in ('goals', 'loopToStart', 'startPose', 'level', 'nextGoal', 'legs', 'reason',
+                              'running', 'motion', *DIAGNOSTIC_FIELDS):
+                        if k in data:
+                            self.state[k] = data[k]
+                    if not self.state['running']:
+                        self.state.update(motion='stopped', velocity=[0, 0])
+                    self.event()
+        except (OSError, ValueError):
+            with self.lock:
+                if proc is self.proc:
+                    self.stop('Invalid waypoint runtime status')
+        finally:
+            proc.stdout.close()
+            proc.stdin.close()
+            proc.wait()
+            with self.lock:
+                if self.proc is proc:
+                    if self.state['running']:
+                        self.state.update(running=False, reason='Waypoint runtime exited', motion='stopped', velocity=[0, 0])
+                        self.event()
+                    self.proc = None
+                    self.token = self.owner = self.pin = ''

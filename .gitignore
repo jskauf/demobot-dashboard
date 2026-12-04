@@ -8,3 +8,6 @@ __pycache__/
 *.bag
 *.db3
 *.mcap
+/lidar_capture
+
+/.voice-venv/

@@ -1,14 +1,101 @@
 {
-  "wheel_radius_m": 0.0855,
-  "wheel_track_m": 0.508,
-  "body_length_m": 0.62,
-  "body_width_m": 0.50,
-  "lidar": {"x": 0.0, "y": 0.0, "z": 0.22, "yaw_deg": 0},
+  "wheel_radius_m": 0.085,
+  "wheel_track_m": 0.374,
+  "footprint": [
+    [
+      0.121,
+      0.18
+    ],
+    [
+      0.121,
+      -0.18
+    ],
+    [
+      0.021,
+      -0.219
+    ],
+    [
+      -0.19,
+      -0.219
+    ],
+    [
+      -0.384,
+      -0.1
+    ],
+    [
+      -0.384,
+      0.1
+    ],
+    [
+      -0.19,
+      0.219
+    ],
+    [
+      0.021,
+      0.219
+    ]
+  ],
+  "lidar": {
+    "inverted": true,
+    "x": 0.051,
+    "y": -0.009,
+    "z": 0.109,
+    "yaw_deg": 0,
+    "wheel_masks_deg": [
+      [
+        75,
+        131
+      ],
+      [
+        167,
+        195
+      ],
+      [
+        229,
+        285
+      ]
+    ]
+  },
   "ultrasonic": [
-    {"channel": 0, "name": "Front left", "x": 0.25, "y": 0.19, "yaw_deg": 0},
-    {"channel": 1, "name": "Front center", "x": 0.31, "y": 0.0, "yaw_deg": 0},
-    {"channel": 2, "name": "Front right", "x": 0.25, "y": -0.19, "yaw_deg": 0},
-    {"channel": 3, "name": "Rear left", "x": -0.27, "y": 0.19, "yaw_deg": 135},
-    {"channel": 4, "name": "Rear right", "x": -0.27, "y": -0.19, "yaw_deg": -135}
+    {
+      "channel": 0,
+      "name": "Front left",
+      "x": 0.093,
+      "y": 0.098,
+      "z": 0.157,
+      "yaw_deg": 30
+    },
+    {
+      "channel": 1,
+      "name": "Front center",
+      "x": 0.101,
+      "y": -0.031,
+      "z": 0.157,
+      "yaw_deg": 0
+    },
+    {
+      "channel": 2,
+      "name": "Front right",
+      "x": 0.093,
+      "y": -0.098,
+      "z": 0.157,
+      "yaw_deg": -30
+    },
+    {
+      "channel": 4,
+      "name": "Rear left",
+      "x": -0.322,
+      "y": 0.118,
+      "z": 0.147,
+      "yaw_deg": 135
+    },
+    {
+      "channel": 3,
+      "name": "Rear right",
+      "x": -0.322,
+      "y": -0.118,
+      "z": 0.147,
+      "yaw_deg": -135
+    }
   ]
 }

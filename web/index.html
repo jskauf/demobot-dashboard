@@ -5,11 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DemoBot Dashboard</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/saved-maps.js" defer></script>
   <script src="/map.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <main class="shell">
+    <div class="map-screen">
     <header class="masthead">
       <div class="brand">
         <div class="wordmark" aria-hidden="true"><i></i><i></i></div>
@@ -22,6 +24,57 @@
       </div>
     </header>
 
+    <div class="map-slot">
+    <section class="card map-card" aria-labelledby="map-title">
+      <div class="card-head">
+        <div class="map-heading"><h2 id="map-title">LiDAR map</h2><span class="tag" id="mapStatus" data-state="waiting">Waiting for SLAM</span></div>
+        <div class="map-controls" aria-label="Map controls">
+          <button type="button" id="mapZoomOut" aria-label="Zoom out">−</button>
+          <button type="button" id="mapZoomIn" aria-label="Zoom in">+</button>
+          <button type="button" id="savedMapsOpen">Saved maps</button>
+          <button type="button" id="mapReset" disabled>Reset map</button>
+          <button type="button" id="mapFollow" aria-pressed="false">Follow robot</button>
+        </div>
+      </div>
+      <p id="savedMapBanner" class="saved-map-banner" aria-live="polite" hidden></p>
+      <dialog id="savedMapsDialog" class="saved-maps" aria-labelledby="savedMapsTitle">
+        <div class="card-head"><h2 id="savedMapsTitle">Saved maps</h2><button type="button" id="savedMapsClose" aria-label="Close saved maps">Close</button></div>
+        <div class="saved-map-body">
+          <form id="savedMapSaveForm">
+            <label for="savedMapName">Save current map</label>
+            <div class="saved-map-fields"><input id="savedMapName" placeholder="Map name" autocomplete="off" maxlength="64" required><button type="submit" id="savedMapSave" disabled>Save</button></div>
+          </form>
+          <div>
+            <label for="savedMapChoice">Load a saved map</label>
+            <div class="saved-map-fields"><select id="savedMapChoice" disabled></select><button type="button" id="savedMapLoad" disabled>Load</button></div>
+            <button type="button" id="savedMapPickPose" class="saved-map-pick" disabled>Set approximate pose</button>
+          </div>
+          <p id="savedMapMessage" role="status">Reading saved maps…</p>
+          <div id="savedMapSeed" hidden>
+            <p id="savedMapSeedHint"></p>
+            <div class="saved-map-preview"><canvas id="savedMapPreview" aria-label="Saved floor map for choosing the robot position and heading"></canvas></div>
+            <div class="saved-map-fields"><button type="button" id="savedMapSeedReset">Pick again</button><button type="button" id="savedMapSeedLoad" disabled>Check this pose</button></div>
+          </div>
+        </div>
+      </dialog>
+      <div class="map-view"><canvas id="slamMap" aria-label="SLAM area map with DemoBot pose and ultrasonic range overlays"></canvas></div>
+      <div class="route-tools map-controls" aria-label="Waypoint navigation">
+        <button type="button" id="waypointEdit" aria-pressed="false">Add waypoints</button>
+        <button type="button" id="waypointUndo" disabled>Undo</button>
+        <button type="button" id="waypointClear" disabled>Clear</button>
+        <button type="button" id="loopToStart" aria-pressed="false">Loop to start</button>
+        <button type="button" id="routeStart" disabled>Start route</button>
+        <button type="button" id="routeStop" disabled>Stop route</button>
+        <span id="routeStatus" aria-live="polite">No waypoints</span>
+      </div>
+      <div class="card-foot map-foot">
+        <div class="map-legend"><span><i class="legend-free"></i>Explored</span><span><i class="legend-wall"></i>Obstacle</span><span><i class="legend-scan"></i>LiDAR</span><span><i class="legend-sonar"></i>Ultrasonic · sensors 1–5</span></div>
+        <span id="mapDetail">Waiting for map data</span>
+      </div>
+    </section>
+
+    </div>
+    </div>
     <div class="main-grid">
       <section class="card camera-card" aria-labelledby="camera-title">
         <div class="card-head">
@@ -55,20 +108,26 @@
       </section>
     </div>
 
-    <section class="card map-card" aria-labelledby="map-title">
-      <div class="card-head">
-        <div class="map-heading"><h2 id="map-title">LiDAR map</h2><span class="tag" id="mapStatus" data-state="waiting">Waiting for SLAM</span></div>
-        <div class="map-controls" aria-label="Map controls">
-          <button type="button" id="mapZoomOut" aria-label="Zoom out">−</button>
-          <button type="button" id="mapZoomIn" aria-label="Zoom in">+</button>
-          <button type="button" id="mapFit">Fit</button>
-          <button type="button" id="mapFollow" aria-pressed="true">Follow robot</button>
+    <section class="card voice-card" aria-labelledby="voice-title">
+      <div class="card-head"><h2 id="voice-title">Voice control</h2><span class="tag" id="voiceState">Connecting</span></div>
+      <div class="voice-content">
+        <div>
+          <div class="voice-actions">
+            <button id="voiceToggle" type="button" aria-pressed="false" disabled>Enable voice control</button>
+            <button id="voiceMicTest" type="button" aria-pressed="false" disabled>Mic test only</button>
+          </div>
+          <p id="voiceRoute">Microphones on BotBox</p>
+          <p id="voiceFeedback" role="status"></p>
+          <p class="voice-phrases">Voice control arms the parked drive. Say <strong>“Hey BotBox”</strong> for a brief wake wiggle when clear, then <strong>“follow waypoints”</strong> or <strong>“go to waypoint”</strong> to start the selected route. <span id="voiceContinuity">Checking onboard listening support…</span> <strong>“Cancel”</strong> dismisses the wake command. <strong>Stop route</strong> ends navigation.</p>
         </div>
-      </div>
-      <div class="map-view"><canvas id="slamMap" aria-label="SLAM area map with DemoBot pose and ultrasonic range overlays"></canvas></div>
-      <div class="card-foot map-foot">
-        <div class="map-legend"><span><i class="legend-free"></i>Explored</span><span><i class="legend-wall"></i>Obstacle</span><span><i class="legend-scan"></i>LiDAR</span><span><i class="legend-sonar"></i>Ultrasonic</span></div>
-        <span id="mapDetail">Waiting for map data</span>
+        <div class="voice-monitor">
+          <div class="voice-meters" aria-label="Microphone input levels">
+            <label>Left <meter id="voiceLeft" min="-96" max="0" value="-96"></meter><output id="voiceLeftValue">—</output></label>
+            <label>Right <meter id="voiceRight" min="-96" max="0" value="-96"></meter><output id="voiceRightValue">—</output></label>
+          </div>
+          <p class="voice-last">Last heard <strong id="voicePhrase">—</strong></p>
+          <p id="voiceEvent"></p>
+        </div>
       </div>
     </section>
 
@@ -83,7 +142,7 @@
           </label>
         </div>
         <div class="lidar-view"><canvas id="lidarPlot" aria-label="Top-down LiDAR scan"></canvas></div>
-        <div class="card-foot"><span id="lidarState">Waiting for scan</span><span id="lidarNearest">— nearest</span></div>
+        <div class="card-foot"><span id="lidarState">Waiting for scan</span><span>Front 150° · ±75°</span><span id="lidarNearest">— nearest</span></div>
       </section>
       <section class="card" aria-labelledby="ultrasonic-title">
         <div class="card-head"><h2 id="ultrasonic-title">Ultrasonic</h2><span class="tag" id="rangeStatus" data-state="waiting">Waiting</span></div>

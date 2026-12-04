@@ -1,9 +1,11 @@
 """DemoBot sensor collection and same-origin web interface."""
 
 import argparse
+import asyncio
 from base64 import b64decode, b64encode
 import binascii
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -13,6 +15,8 @@ import math
 from pathlib import Path
 import re
 import signal
+import socket
+import struct
 import subprocess
 import threading
 import time
@@ -23,18 +27,40 @@ import zlib
 from PIL import Image
 from smbus2 import SMBus, i2c_msg
 
+from drive_stream import PORT as DRIVE_STREAM_PORT, run_drive_stream
+from map_library import MapLibrary
+from route_service import RouteService
+from voice_service import VoiceService
+
 ROOT = Path(__file__).resolve().parent
 CAMERA = '/dev/v4l/by-id/usb-Arducam_Technology_Co.__Ltd._Arducam_1080P_Low_Light_UC684-video-index0'
+CAMERA_SIZE = (1280, 720)
+DRIVING_CAMERA_SIZE = (640, 360)
+SLOW_CAMERA_SIZE = (320, 180)
 LIDAR_PORT = '/dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_c0778d14b9d5ef11b3e4694b49d2c684-if00-port0'
-LIDAR_SDK = Path.home() / 'rplidar_sdk/output/Linux/Release/ultra_simple'
+LIDAR_CAPTURE = ROOT / 'lidar_capture'
 TEMP_TYPE = Path('/sys/class/thermal/thermal_zone0/type')
 channels = range(5)
-lock = threading.Lock()
-drive_lock = threading.Lock()
+SONAR_STOP_CM = 10
+sonar_stops = set()
+sonar_blocked_channel = None
+last_web_motion = (0.0, 0.0, 0.0)
+drive_turn_gain = 0.6
+lock = threading.RLock()
+drive_lock = threading.RLock()
+routes = RouteService(ROOT, drive_lock)
+voice = VoiceService(
+    ROOT, drive_lock, routes, lambda *args: botdrive(*args),
+    lambda: (telemetry(), sample('map', math.inf), robot_geometry),
+    lambda command: forward_motion(command, voice_ack=True),
+    lambda: (map_reset['ticket'], map_reset['pending'] or map_library.blocked),
+)
 stop_event = threading.Event()
 ros_token = ''
 ros_channels = []
 robot_geometry = {}
+map_reset = {'ticket': 0, 'pending': False, 'error': None, 'started': 0.0}
+bulk_revision = 0
 samples = {}
 commands = {}
 sequence = 0
@@ -52,6 +78,44 @@ def sample(key, maximum_age=3):
     if value is not None and time.monotonic() - stamp <= maximum_age:
         return sample_id, value
     return 0, None
+
+def map_snapshot():
+    with lock:
+        _, tile = sample('map', math.inf)
+        _, pose = sample('map_pose', .75)
+        scan_id, scan = sample('lidar', .6)
+    return tile, pose or {}, {**(scan or {}), 'id': scan_id}, robot_geometry
+
+def map_parked(action):
+    if map_reset['pending']:
+        return 'Wait for the map reset'
+    if routes.proc is not None:
+        return 'Wait for the waypoint route to finish'
+    _, drive = sample('drive_status', .75)
+    if not drive or not drive.get('online') or not 0 <= time.time()*1000 - (drive.get('rpm_stamp_ms') or 0) <= 900:
+        return 'Waiting for fresh wheel speeds'
+    if drive.get('rpm') != [0, 0]:
+        return 'Park the robot before saving or loading a map'
+    if action == 'load' and drive.get('armed'):
+        return 'Press Stop to disarm the drive before loading a map'
+    return ''
+
+def invalidate_loaded_map():
+    global bulk_revision
+    with lock:
+        for key in ('map', 'map_pose', 'trajectory'):
+            samples.pop(key, None)
+        map_reset.update(ticket=map_reset['ticket'] + 1, pending=False, error=None)
+        bulk_revision = 0
+
+def map_restarted():
+    with drive_lock:
+        voice.cancel('ROS mapping restarted')
+        routes.stop('ROS mapping restarted', block_zero=True)
+        invalidate_loaded_map()
+
+map_library = MapLibrary(Path.home()/'demobot-maps'/'library', drive_lock, map_snapshot, map_parked,
+                         invalidate_loaded_map, map_restarted)
 
 def hardware_process(key, args):
     proc = subprocess.Popen(args, stdout=subprocess.PIPE)
@@ -76,7 +140,7 @@ def close_process(proc):
 def camera():
     proc = hardware_process('camera', [
         'ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'v4l2', '-input_format', 'mjpeg',
-        '-video_size', '1280x720', '-framerate', '5', '-i', CAMERA, '-vf', 'scale=640:360', '-q:v', '10',
+        '-video_size', '%dx%d' % CAMERA_SIZE, '-framerate', '15', '-i', CAMERA, '-q:v', '10',
         '-threads', '2', '-flush_packets', '1',
         '-f', 'mpjpeg', 'pipe:1',
     ])
@@ -96,95 +160,205 @@ def camera():
             frame = proc.stdout.read(length)
             if len(frame) == length and frame.startswith(b'\xff\xd8'):
                 frame_id = record('camera', frame)
-                with Image.open(BytesIO(frame)) as source:
-                    preview = source.resize((320, 180), Image.Resampling.BILINEAR)
-                    output = BytesIO()
-                    preview.save(output, format='JPEG', quality=52)
-                record('camera_preview', (frame_id, output.getvalue()))
+                try:
+                    with Image.open(BytesIO(frame)) as source:
+                        source.draft('RGB', DRIVING_CAMERA_SIZE)
+                        preview = source.resize(DRIVING_CAMERA_SIZE, Image.Resampling.BILINEAR)
+                        output = BytesIO()
+                        preview.save(output, format='JPEG', quality=52)
+                    record('camera_preview', (frame_id, output.getvalue()))
+                except OSError:
+                    continue
     finally:
         close_process(proc)
 
 def lidar():
-    proc = hardware_process('lidar', ['stdbuf', '-oL', str(LIDAR_SDK), '--channel', '--serial', LIDAR_PORT, '460800'])
-    pattern = re.compile(rb'(S?)\s*theta:\s*([\d.]+)\s+Dist:\s*([\d.]+)\s+Q:\s*(\d+)')
-    points, last_angle = [], None
+    proc = hardware_process('lidar', [str(LIDAR_CAPTURE), LIDAR_PORT])
+    # The C1 cap faces down. Convert SDK angles once to clockwise bearings viewed from above.
+    direction = -1 if robot_geometry['lidar']['inverted'] else 1
+    previous_start = None
+    node = struct.Struct('<HIBB')
     try:
-        for line in proc.stdout:
-            match = pattern.search(line)
-            if not match:
-                continue
-            start, angle, distance, quality = match.groups()
-            angle, distance, quality = float(angle), float(distance) / 1000, int(quality)
-            if start or (last_angle is not None and angle < last_angle - 180):
-                if points:
-                    record('lidar', points)
-                points = []
-            last_angle = angle
-            if .05 <= distance <= 12 and quality > 0:
-                points.append([angle, distance, quality])
+        for header in proc.stdout:
+            first_us, count = map(int, header.split())
+            if not 0 < count <= 8192:
+                return
+            frame = proc.stdout.read(count * node.size)
+            if len(frame) != count * node.size:
+                return
+            start = first_us / 1_000_000
+            period = .1 if previous_start is None else start - previous_start
+            previous_start = start
+            if not .06 <= period <= .14:
+                period = .1
+            midpoint = start + period / 2
+            wall_midpoint = time.time() + (midpoint - time.monotonic())
+            points = []
+            for angle_q14, distance_q2, quality, _ in node.iter_unpack(frame):
+                distance = distance_q2 / 4000
+                if .05 <= distance <= 12 and quality >> 2:
+                    bearing = (direction * angle_q14 * 90 / 16384) % 360
+                    points.append([round(bearing, 2) % 360, distance, quality >> 2])
+            record('lidar', {'points': points, 'stamp': wall_midpoint, 'period': period})
     finally:
         close_process(proc)
 
-def sample_range(bus, channel):
-    bus.write_byte(0x70, 1 << channel)
+def select_sonar(bus, channel):
+    mask = 1 << channel
+    bus.write_byte(0x70, mask)
+    if bus.read_byte(0x70) != mask:
+        raise OSError('Sonar mux readback failed')
+
+def read_range(bus, channel):
+    select_sonar(bus, channel)
     bus.i2c_rdwr(i2c_msg.write(0x57, [1]))
-    time.sleep(.12)
+    started = time.monotonic()
+    if stop_event.wait(.12):
+        return None
+    # The rear modules can still hold SDA low at 120 ms on a missed echo.
+    # Keep their branch selected until the mux answers with its actual mask.
+    while bus.read_byte(0x70) != 1 << channel:
+        if time.monotonic() - started >= .32:
+            raise OSError('Sonar mux stayed busy')
+        if stop_event.wait(.018):
+            return None
     message = i2c_msg.read(0x57, 3)
     bus.i2c_rdwr(message)
-    distance = int.from_bytes(bytes(list(message)), 'big') / 1_000_000
+    distance = int.from_bytes(bytes(message), 'big') / 1_000_000
     if distance == 0:
+        if bus.read_byte(0x70) != 1 << channel:
+            raise OSError('Sonar bus unavailable during read')
         return {'state': 'no_echo', 'meters': None}
     if not .02 <= distance <= 4.5:
         return {'state': 'out_of_range', 'meters': None}
     return {'state': 'live', 'meters': distance}
 
-def sample_imu_temperature():
+def close_echo(reading):
+    return reading is not None and reading['state'] == 'live' and reading['meters'] <= SONAR_STOP_CM / 100
+
+def blocking_sonar(linear, yaw_rate):
+    if not sonar_stops or (linear == 0 and yaw_rate == 0):
+        return None
+    for sensor in robot_geometry['ultrasonic']:
+        channel = sensor['channel']
+        if channel not in sonar_stops:
+            continue
+        # Sensor-face velocity in the robot frame (x forward, y left).
+        vx = linear - yaw_rate * sensor['y']
+        vy = yaw_rate * sensor['x']
+        bearing = math.radians(sensor['yaw_deg'])
+        if vx * math.cos(bearing) + vy * math.sin(bearing) >= -1e-9:
+            return channel
+    return None
+
+def report_sonar(channel):
+    global sonar_blocked_channel
+    if channel != sonar_blocked_channel:
+        sonar_blocked_channel = channel
+        reason = (f'Ultrasonic stop · sensor {channel + 1} within {SONAR_STOP_CM} cm'
+                  if channel is not None else '')
+        record('ultrasonic_stop', reason)
+
+def stop_approach(status):
+    global last_web_motion
+    stamp, linear, yaw = last_web_motion
+    channel = blocking_sonar(linear, yaw) if time.monotonic() - stamp <= .5 else None
+    if channel is None and status and status.get('armed'):
+        left, right = status['rpm']
+        # Both velocities have the same positive wheel-speed scale, so only their sign matters.
+        channel = blocking_sonar((left + right) / 2, (right - left) / robot_geometry['wheel_track_m'])
+    if channel is not None:
+        report_sonar(channel)
+        code, _ = botdrive('/stop', {})
+        if code == 200:
+            voice.cancel('Ultrasonic stop', forget_arm=True)
+            routes.stop(f'Ultrasonic stop · sensor {channel + 1} within {SONAR_STOP_CM} cm', block_zero=True)
+            last_web_motion = (0.0, 0.0, 0.0)
+
+def check_sonar_stop(bus, channel, reading):
+    if close_echo(reading) and channel not in sonar_stops:
+        # Confirm on the same transducer immediately, before polling the next one.
+        reading = read_range(bus, channel)
+    if reading is None or reading['state'] == 'unavailable':
+        return reading
+    close = close_echo(reading)
+    if close != (channel in sonar_stops):
+        with drive_lock:
+            if close:
+                sonar_stops.add(channel)
+            else:
+                sonar_stops.discard(channel)
+            if sonar_blocked_channel not in sonar_stops:
+                report_sonar(None)
+            if close:
+                stop_approach(sample('drive_status', .5)[1])
+    return reading
+
+def measure_ranges():
+    with SMBus(3) as bus:
+        fcntl.flock(bus.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            while not stop_event.is_set():
+                for channel in (0, 3, 1, 4, 2):
+                    if stop_event.is_set():
+                        return
+                    try:
+                        reading = check_sonar_stop(bus, channel, read_range(bus, channel))
+                    except OSError:
+                        reading = {'state': 'unavailable', 'reason': 'i2c', 'meters': None}
+                        stop_event.wait(.12)
+                    if reading is not None:
+                        record(f'ultrasonic_{channel}', reading)
+        finally:
+            bus.write_byte(0x70, 0)
+
+def measure_imu():
     address = 0x69
     with SMBus(1) as bus:
         if bus.read_byte_data(address, 0x75) != 0x11:
-            return
-        power_mode = bus.read_byte_data(address, 0x6b)
-        measuring_mode = power_mode & ~0x48
-        if measuring_mode != power_mode:
-            bus.write_byte_data(address, 0x6b, measuring_mode)
+            raise OSError('ICM-20600 unavailable')
+        original_power = bus.read_byte_data(address, 0x6b)
+        bus.write_byte_data(address, 0x6b, original_power & ~0x48)
         try:
-            if measuring_mode != power_mode:
-                time.sleep(.06)
-            raw = bus.read_i2c_block_data(address, 0x41, 2)
-            record('imu', 25 + int.from_bytes(bytes(raw), 'big', signed=True) / 326.8)
-        finally:
-            if measuring_mode != power_mode:
-                bus.write_byte_data(address, 0x6b, power_mode)
-
-def measure_environment():
-    last_imu = 0
-    with SMBus(3) as bus:
-        try:
+            stop_event.wait(.1)
+            scale = (131., 65.5, 32.8, 16.4)[(bus.read_byte_data(address, 0x1b) >> 3) & 3]
+            last_time = time.monotonic()
+            epoch = last_time
+            yaw = bias = 0.
+            next_temp = 0.
             while not stop_event.is_set():
-                for channel in channels:
-                    try:
-                        reading = sample_range(bus, channel)
-                    except OSError:
-                        reading = {'state': 'unavailable', 'meters': None}
-                    record(f'ultrasonic_{channel}', reading)
-                try:
-                    if TEMP_TYPE.read_text().strip() == 'cpu-thermal':
-                        celsius = int(TEMP_TYPE.with_name('temp').read_text()) / 1000
-                        record('cpu', celsius)
-                except (OSError, ValueError):
-                    pass
-                if time.monotonic() - last_imu > 2:
-                    last_imu = time.monotonic()
-                    try:
-                        sample_imu_temperature()
-                    except OSError:
-                        pass
-                stop_event.wait(.25)
+                now = time.monotonic()
+                raw = bytes(bus.read_i2c_block_data(address, 0x3b, 14))
+                ax, ay, az, temp, gx, gy, gz = struct.unpack('>7h', raw)
+                gravity = math.sqrt(ax * ax + ay * ay + az * az)
+                if gravity < 100:
+                    raise OSError('Invalid IMU gravity vector')
+                # Projection gives positive CCW about physical up regardless of board mounting.
+                speed = math.radians((gx * ax + gy * ay + gz * az) / (gravity * scale))
+                dt = min(.1, now - last_time)
+                last_time = now
+                _, drive = sample('drive_status', .5)
+                if drive and drive.get('online') and drive.get('rpm') == [0, 0] and abs(speed) < .035:
+                    bias += (speed - bias) * min(1., dt / 1.5)
+                rate = speed - bias
+                yaw += rate * dt
+                record('gyro', {'epoch': epoch, 'stamp': now, 'yaw': yaw, 'rate': rate})
+                if now >= next_temp:
+                    record('imu', 25 + temp / 326.8)
+                    next_temp = now + 1
+                stop_event.wait(max(0, now + .02 - time.monotonic()))
         finally:
-            try:
-                bus.write_byte(0x70, 0)
-            except OSError:
-                pass
+            bus.write_byte_data(address, 0x6b, original_power)
+
+def measure_temperatures():
+    while not stop_event.is_set():
+        try:
+            if TEMP_TYPE.read_text().strip() == 'cpu-thermal':
+                celsius = int(TEMP_TYPE.with_name('temp').read_text()) / 1000
+                record('cpu', celsius)
+        except (OSError, ValueError):
+            pass
+        stop_event.wait(1)
 
 def repeat(collector):
     while not stop_event.is_set():
@@ -221,13 +395,57 @@ def botdrive(path, data=None):
             status = json.load(result)
             return result.status, {key: status[key] for key in (
                 'armed', 'online', 'estop', 'fault', 'volts', 'level', 'levels',
-                'message', 'driver', 'rpm', 'remote', 'pin', 'mine',
+                'message', 'web_arm_session', 'driver', 'rpm', 'rpm_stamp_ms', 'rpm_sample_id', 'remote', 'pin', 'mine',
             ) if key in status}
     except HTTPError as error:
         return error.code, {'error': 'Incorrect drive PIN' if error.code == 403 else 'Drive request rejected'}
     except (OSError, ValueError):
         return 503, {'error': 'Drive service unreachable'}
 
+
+def forward_motion(data, route_token=None, *, voice_ack=False):
+    global last_web_motion
+    with drive_lock:
+        moving = bool(data['v'] or data['w'])
+        if moving and (map_library.loading or ((route_token is not None or voice_ack) and map_library.blocked)):
+            return 409, {'error': 'Wait for map localization'}
+        if route_token is not None and not routes.valid_command(route_token, data['id'], moving):
+            return 409, {'error': 'The onboard route has ended'}
+        if moving and route_token is None and not voice_ack:
+            voice.cancel('Manual control')
+        linear = data['v']
+        yaw = -2 * drive_turn_gain * data['w'] / robot_geometry['wheel_track_m']
+        channel = blocking_sonar(linear, yaw)
+        if channel is not None:
+            # Cancel any previous command from this controller without disarming a retreat.
+            code, status = botdrive('/cmd', {**data, 'v': 0, 'w': 0})
+            if code != 200:
+                return code, status
+            if status.get('mine'):
+                last_web_motion = (0.0, 0.0, 0.0)
+            report_sonar(channel)
+            return 409, {'error': sample('ultrasonic_stop', math.inf)[1]}
+        code, status = botdrive('/cmd', data)
+        if code == 200 and status.get('mine'):
+            if status.get('armed'):
+                last_web_motion = (time.monotonic(), linear, yaw)
+            if moving:
+                if route_token is None and not voice_ack:
+                    routes.stop('Manual control', block_zero=True)
+                report_sonar(None)
+        return code, status
+
+def watch_drive():
+    while not stop_event.is_set():
+        with drive_lock:
+            code, status = botdrive('/status')
+            voice.watch(status if code == 200 else None)
+            if code == 200:
+                status['status_received_ms'] = round(time.time() * 1000)
+                record('drive_status', status)
+                if sonar_stops and status.get('armed'):
+                    stop_approach(status)
+        stop_event.wait(.14)
 
 def map_image(payload):
     width = payload['width']
@@ -251,21 +469,35 @@ def map_image(payload):
             weight = cell / 100
             colors.extend(tuple(round(a + (b - a) * weight) for a, b in zip((177, 196, 194), (40, 63, 65))))
     image.putpalette(colors)
+    # Typical SLAM grids contain only free, occupied and unknown cells.
+    # Pack their palette indices losslessly so encoding fits the ROS bridge timeout.
+    used = image.getcolors(maxcolors=4)
+    bits = 8
+    if used is not None:
+        image = image.remap_palette(sorted(index for _, index in used))
+        bits = 2
     output = BytesIO()
-    image.save(output, format='PNG', optimize=True)
+    image.save(output, format='PNG', bits=bits, compress_level=3)
     return {
         'width': width, 'height': height, 'resolution': resolution, 'origin': origin,
         'png': b64encode(output.getvalue()).decode(),
     }
 
-def telemetry():
+def telemetry(compact=False):
     camera_id, _ = sample('camera')
-    lidar_id, points = sample('lidar')
+    lidar_id, sweep = sample('lidar')
     cpu_id, cpu = sample('cpu')
     imu_id, imu = sample('imu', 6)
     _, ros = sample('ros', 8)
     map_id, _ = sample('map', math.inf)
+    trajectory_id, _ = sample('trajectory', math.inf)
     _, pose = sample('map_pose', 4)
+    _, drive_status = sample('drive_status', 1.1)
+    with lock:
+        reset = {key: map_reset[key] for key in ('ticket', 'pending', 'error')}
+    if reset['pending']:
+        map_id = 0
+        pose = None
     if ros and pose:
         topics = [*ros['topics'], '/demobot/odom']
         if map_id:
@@ -278,13 +510,26 @@ def telemetry():
             'id': sample_id,
             **(reading or {'state': 'unavailable', 'meters': None}),
         }
+    points = sweep['points'] if sweep else []
+    lidar_data = {
+        'id': lidar_id,
+        'stamp': sweep['stamp'] if sweep else None,
+        'period': sweep['period'] if sweep else None,
+        'count': len(points),
+        'nearest': min((distance for _, distance, _ in points), default=None),
+        'points': points[::2] if compact and len(points) > 210 else points,
+    }
     return {
         'camera': {'id': camera_id},
-        'lidar': {'id': lidar_id, 'points': points or []},
+        'lidar': lidar_data,
         'ultrasonic': ultrasonic,
+        'ultrasonic_stop': sample('ultrasonic_stop', math.inf)[1] or '',
         'thermal': {'cpu_id': cpu_id, 'cpu_c': cpu, 'imu_id': imu_id, 'imu_c': imu},
         'ros': ros or {'online': False, 'topics': []},
-        'mapping': {'id': map_id, **(pose or {'pose': None, 'wheels_online': False})},
+        'drive': drive_status,
+        'clock_ms': round(time.time() * 1000),
+        'mapping': {'id': map_id, 'trajectory_id': 0 if reset['pending'] else trajectory_id,
+                    'reset': reset, **(pose or {'pose': None, 'wheels_online': False})},
     }
 
 class Handler(BaseHTTPRequestHandler):
@@ -293,14 +538,17 @@ class Handler(BaseHTTPRequestHandler):
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        host = getattr(self, 'headers', {}).get('Host', '').partition(':')[0]
+        stream_origin = f' ws://{host}:{DRIVE_STREAM_PORT}' if re.fullmatch(r'[a-zA-Z0-9.-]+', host) else ''
+        self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "
+                         f"connect-src 'self'{stream_origin}; frame-ancestors 'none'; base-uri 'none'")
         super().end_headers()
 
     def send(self, status, body, kind='application/json', headers=None):
         if not isinstance(body, bytes):
             body = json.dumps(body, allow_nan=False, separators=(',', ':')).encode()
         headers = dict(headers or {})
-        if kind == 'application/json' and len(body) > 1000:
+        if (kind == 'application/json' or kind.startswith('text/')) and len(body) > 1000:
             if 'gzip' in self.headers.get('Accept-Encoding', ''):
                 body = gzip.compress(body, compresslevel=1, mtime=0)
                 headers['Content-Encoding'] = 'gzip'
@@ -321,76 +569,229 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 self.close_connection = True
 
+    def stream(self, content_type, encoded=False):
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 24 * 1024)
+        self.connection.settimeout(3)
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Transfer-Encoding', 'chunked')
+        self.send_header('Connection', 'close')
+        if encoded:
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
+        self.end_headers()
+
+    def write_chunk(self, data):
+        self.wfile.write(f'{len(data):X}\r\n'.encode() + data + b'\r\n')
+
+    def stream_telemetry(self):
+        encoder = zlib.compressobj(1, zlib.DEFLATED, 31) if 'gzip' in self.headers.get('Accept-Encoding', '') else None
+        self.stream('text/event-stream; charset=utf-8', encoded=encoder is not None)
+        while not stop_event.is_set():
+            data = json.dumps(telemetry(compact=True), allow_nan=False, separators=(',', ':')).encode()
+            event = b'data: ' + data + b'\n\n'
+            if encoder is not None:
+                event = encoder.compress(event) + encoder.flush(zlib.Z_SYNC_FLUSH)
+            self.write_chunk(event)
+            stop_event.wait(.075)
+
+    def stream_camera(self, driving):
+        self.stream('application/octet-stream')
+        sent_id = 0
+        next_frame = last_write = 0
+        interval = .15 if driving else .067
+        bytes_per_second = 125_000 if driving else 300_000
+        while not stop_event.is_set():
+            now = time.monotonic()
+            if now >= next_frame:
+                if driving:
+                    _, preview = sample('camera_preview')
+                    frame_id, frame = preview or (0, None)
+                else:
+                    frame_id, frame = sample('camera')
+                if frame and frame_id != sent_id:
+                    self.write_chunk(struct.pack('!II', frame_id, len(frame)) + frame)
+                    sent_id = frame_id
+                    next_frame = now + max(interval, len(frame) / bytes_per_second)
+                    last_write = now
+            if now - last_write > 2:
+                self.write_chunk(struct.pack('!II', 0, 0))
+                last_write = now
+            stop_event.wait(.018)
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+
     def do_GET(self):
         files = {'/': ('index.html', 'text/html; charset=utf-8'), '/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/map.js': ('map.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8')}
+        files['/saved-maps.js'] = ('saved-maps.js', 'text/javascript; charset=utf-8')
         if self.path in files:
             name, kind = files[self.path]
             self.send(200, (ROOT / 'web' / name).read_bytes(), kind)
         elif self.path == '/api/telemetry':
             self.send(200, telemetry())
+        elif self.path == '/api/live':
+            self.stream_telemetry()
+        elif self.path in ('/api/camera-stream', '/api/camera-stream?driving=1'):
+            self.stream_camera(self.path.endswith('?driving=1'))
         elif self.path == '/api/layout':
             self.send(200, robot_geometry)
+        elif self.path == '/api/trajectory':
+            trajectory_id, points = sample('trajectory', math.inf)
+            self.send(200, {'id': trajectory_id, 'points': points or []})
         elif self.path == '/api/map':
             map_id, tile = sample('map', math.inf)
             if tile is None:
                 self.send(503, {'error': 'Waiting for SLAM map'})
             else:
                 self.send(200, {'id': map_id, **tile})
+        elif self.path == '/api/maps':
+            self.send(200, map_library.status())
+        elif self.path.startswith('/api/maps/preview?id='):
+            try:
+                self.send(200, map_library.preview(self.path.split('=', 1)[1]))
+            except (ValueError, OSError):
+                self.send(404, {'error': 'Saved map unavailable'})
         elif self.path.partition('?')[0] in ('/api/camera.jpg', '/api/camera-preview.jpg'):
             route, _, query = self.path.partition('?')
-            if route.endswith('preview.jpg'):
+            slow = route.endswith('preview.jpg')
+            if slow:
                 _, preview = sample('camera_preview')
                 sample_id, frame = preview or (0, None)
             else:
                 sample_id, frame = sample('camera')
-            headers = {'X-Frame-Id': str(sample_id)}
+            size = SLOW_CAMERA_SIZE if slow else CAMERA_SIZE
+            headers = {'X-Frame-Id': str(sample_id), 'X-Frame-Width': str(size[0]), 'X-Frame-Height': str(size[1])}
             if frame is None:
                 self.send(503, {'error': 'Waiting for camera'})
             elif query == f'after={sample_id}':
                 self.send(204, b'', 'image/jpeg', headers)
             else:
+                if slow:
+                    with Image.open(BytesIO(frame)) as source:
+                        source.thumbnail(SLOW_CAMERA_SIZE)
+                        output = BytesIO()
+                        source.save(output, format='JPEG', quality=52)
+                        frame = output.getvalue()
                 self.send(200, frame, 'image/jpeg', headers)
+        elif self.path == '/api/odometry-input':
+            _, wheels = sample('drive_status', .55)
+            _, gyro = sample('gyro', .18)
+            self.send(200, {'wheels': wheels, 'gyro': gyro})
+        elif self.path == '/api/voice/status':
+            self.send(200, voice.status())
+        elif self.path == '/api/route/status':
+            self.send(200, routes.status())
         elif self.path == '/api/drive/status':
-            self.send(*botdrive('/status'))
+            _, drive_status = sample('drive_status', .7)
+            self.send(200, drive_status) if drive_status is not None else self.send(*botdrive('/status'))
         else:
             self.send(404, {'error': 'Not found'})
 
     def do_POST(self):
-        if self.path in ('/internal/ros', '/internal/mapping'):
+        if self.path in ('/internal/ros', '/internal/mapping', '/internal/mapping/bulk'):
             if self.client_address[0] != '127.0.0.1' or self.headers.get('Authorization') != f'Bearer {ros_token}':
                 self.send(403, {'error': 'ROS bridge authentication required'})
                 return
             if self.path == '/internal/ros':
                 record('ros', {'online': True, 'topics': ros_channels})
-            else:
-                try:
-                    length = int(self.headers['Content-Length'])
-                    if not 0 < length <= 2_000_000:
-                        raise ValueError
-                    data = json.loads(self.rfile.read(length))
-                    pose = data['pose']
-                    if pose is not None and (len(pose) != 3 or not all(math.isfinite(value) for value in pose)):
-                        raise ValueError
-                    if 'map' in data:
-                        record('map', map_image(data['map']))
-                    record('map_pose', {'pose': pose, 'wheels_online': bool(data['wheels_online'])})
-                except (KeyError, TypeError, ValueError, binascii.Error, zlib.error):
-                    self.send(400, {'error': 'Invalid map or pose'})
+                self.send(204, b'')
+                return
+            try:
+                length = int(self.headers['Content-Length'])
+                if not 0 < length <= 2_000_000:
+                    raise ValueError
+                data = json.loads(self.rfile.read(length))
+                if self.path == '/internal/mapping/bulk':
+                    self.receive_bulk(data)
                     return
-            self.send(204, b'')
+                pose = data['pose']
+                if pose is not None and (len(pose) != 3 or not all(math.isfinite(value) for value in pose)):
+                    raise ValueError
+                self.receive_mapping(data, pose)
+            except (KeyError, TypeError, ValueError, binascii.Error, zlib.error):
+                self.send(400, {'error': 'Invalid map or pose'})
+            return
+
+        if self.path in ('/api/maps/save', '/api/maps/load'):
+            if not self.valid_origin('X-DemoBot-Map'):
+                self.send(403, {'error': 'Open the dashboard directly to manage maps'})
+                return
+            try:
+                size = int(self.headers.get('Content-Length', 0))
+                if not 0 < size <= 1024:
+                    raise ValueError('Invalid map request')
+                data = json.loads(self.rfile.read(size))
+                if not isinstance(data, dict):
+                    raise ValueError('Invalid map request')
+                self.send(*map_library.begin(self.path.rsplit('/', 1)[1], data))
+            except FileNotFoundError:
+                self.send(404, {'error': 'Saved map unavailable'})
+            except (ValueError, TypeError) as error:
+                self.send(400, {'error': str(error)[:120]})
+            return
+
+        if self.path in ('/api/route/start', '/api/route/stop', '/api/voice/enable', '/api/voice/refresh', '/api/voice/disable'):
+            if not self.valid_origin('X-DemoBot-Drive'):
+                self.send(403, {'error': 'Open the dashboard directly to control a route'})
+                return
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if not 0 < length <= 4096:
+                    raise ValueError
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError
+                if self.path.startswith('/api/voice/'):
+                    operation = {'enable': voice.enable, 'refresh': voice.refresh, 'disable': voice.disable}[self.path.rsplit('/', 1)[1]]
+                    response = operation(data)
+                else:
+                    with drive_lock:
+                        if self.path == '/api/route/start' and map_library.blocked:
+                            self.send(409, {'error': 'Verify the loaded map position before starting a route'})
+                            return
+                        voice.cancel('Route controlled manually')
+                        response = (routes.operator_stop(botdrive) if self.path == '/api/route/stop'
+                                    else routes.start(data, botdrive))
+                self.send(*response)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                self.send(400, {'error': 'Invalid route or voice request'})
+            return
+
+        if self.path == '/api/map/reset':
+            if not self.valid_origin('X-DemoBot-Map'):
+                self.send(403, {'error': 'Open the dashboard directly to reset the map'})
+                return
+            if self.headers.get('Content-Length') != '2' or self.rfile.read(2) != b'{}':
+                self.send(400, {'error': 'Invalid reset request'})
+                return
+            _, mapping = sample('map_pose', 4)
+            if mapping is None:
+                self.send(503, {'error': 'Mapping service unavailable'})
+                return
+            with drive_lock:
+                if map_library.operation['state'] == 'working':
+                    self.send(409, {'error': 'Wait for the current map operation'})
+                    return
+                voice.cancel('Map reset')
+                routes.stop('Route stopped · map reset')
+                with lock:
+                    if not map_reset['pending']:
+                        map_reset.update(ticket=map_reset['ticket'] + 1, pending=True, error=None, started=time.monotonic())
+                    ticket = map_reset['ticket']
+            self.send(202, {'ticket': ticket})
             return
 
         action = self.path.removeprefix('/api/drive/')
         if action not in ('arm', 'cmd', 'stop', 'speed'):
             self.send(404, {'error': 'Not found'})
             return
-        host = self.headers.get('Host', '')
-        origin = self.headers.get('Origin', '')
-        local_host = f'{self.request.getsockname()[0]}:{self.server.server_port}'
-        if (origin != f'http://{host}'
-                or (host != local_host and origin not in self.server.origins)
-                or self.headers.get('X-DemoBot-Drive') != '1'
-                or self.headers.get_content_type() != 'application/json'):
+        if not self.valid_origin('X-DemoBot-Drive'):
             self.send(403, {'error': 'Open the dashboard directly to drive'})
             return
         try:
@@ -405,6 +806,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(pin, str) or not isinstance(source, str) or not re.fullmatch(r'[a-z0-9]{8,12}', source):
                 raise ValueError
             command = {'pin': pin, 'id': source}
+            if action == 'arm' and 'voice' in data and type(data['voice']) is not bool:
+                raise ValueError
             if action == 'cmd':
                 for key in ('v', 'w'):
                     value = data[key]
@@ -413,6 +816,11 @@ class Handler(BaseHTTPRequestHandler):
                     command[key] = value
                 if abs(command['v']) + abs(command['w']) > 1.000001:
                     raise ValueError
+                if command['v'] or command['w']:
+                    issued = data.get('time_ms')
+                    if type(issued) is not int or not -200 <= time.time() * 1000 - issued <= 475:
+                        self.send(409, {'error': 'Drive command expired. Release and press again.'})
+                        return
             elif action == 'speed':
                 level = data['level']
                 if type(level) is not int or not 0 <= level <= 2:
@@ -422,20 +830,122 @@ class Handler(BaseHTTPRequestHandler):
             self.send(400, {'error': 'Invalid drive request'})
             return
 
+        if action == 'cmd':
+            token = self.headers.get('X-DemoBot-Route')
+            if token is not None and self.client_address[0] != '127.0.0.1':
+                self.send(403, {'error': 'Onboard route commands require a local connection'})
+                return
+            self.send(*forward_motion(command, token))
+            return
         with drive_lock:
             if action == 'arm':
+                if map_library.loading or (data.get('voice') is True and map_library.blocked):
+                    self.send(409, {'error': 'Wait for map localization'})
+                    return
                 code, status = botdrive('/status')
                 if code != 200 or not status['online'] or status['estop'] or status['fault']:
                     self.send(409, {'error': 'Drive unavailable'})
                     return
-                if status['armed'] and not status['pin']:
-                    self.send(200, status)
-                    return
-                if status['armed'] and status['pin']:
-                    status_code, result = botdrive('/cmd', {**command, 'v': 0, 'w': 0})
-                    self.send(status_code, result)
-                    return
-            self.send(*botdrive('/' + action, command))
+                if data.get('voice') is True:
+                    reason = voice.arm_blocker(source, status, last_web_motion)
+                    if reason:
+                        self.send(409, {'error': reason})
+                        return
+                command['dashboard'] = True
+            if action == 'stop':
+                voice.cancel('Drive stopped', forget_arm=True)
+            elif action == 'speed':
+                voice.cancel('Drive speed changed')
+            code, result = botdrive('/' + action, command)
+            if code == 200 and action == 'arm':
+                voice.armed(source, pin)
+            if code == 200 and action in ('stop', 'speed'):
+                routes.stop('Drive stopped' if action == 'stop' else 'Route stopped · speed changed',
+                            block_zero=action == 'stop')
+            self.send(code, result)
+
+    def valid_origin(self, header):
+        host = self.headers.get('Host', '')
+        origin = self.headers.get('Origin', '')
+        local_host = f'{self.request.getsockname()[0]}:{self.server.server_port}'
+        return (origin == f'http://{host}'
+                and (host == local_host or origin in self.server.origins)
+                and self.headers.get(header) == '1'
+                and self.headers.get_content_type() == 'application/json')
+
+    def receive_bulk(self, data):
+        global bulk_revision
+        revision, ticket = data['revision'], data['ticket']
+        if type(revision) is not int or revision <= 0 or type(ticket) is not int:
+            raise ValueError('Invalid grid revision')
+        # Decode outside the sensor lock. A reset can occur during encoding.
+        tile = map_image(data['map']) if 'map' in data else None
+        points = data.get('trajectory')
+        if points is not None:
+            self.check_trajectory(points)
+        with lock:
+            accepted = (not map_reset['pending'] and ticket == map_reset['ticket'] and revision > bulk_revision)
+            if accepted:
+                if tile is not None:
+                    record('map', tile)
+                if points is not None:
+                    record('trajectory', points)
+                bulk_revision = revision
+        self.send(200, {'accepted': accepted})
+
+    @staticmethod
+    def check_trajectory(points):
+        if (not isinstance(points, list) or len(points) > 4001
+                or not all(len(p) == 2 and all(math.isfinite(v) for v in p) for p in points)):
+            raise ValueError('Invalid trajectory')
+
+    def receive_mapping(self, data, pose):
+        received = round(time.time() * 1000)
+        completed = data.get('reset_done')
+        info = {'pose': pose, 'wheels_online': bool(data['wheels_online']), 'pose_received_ms': received}
+        for key in ('pose_stamp_ms', 'map_odom_stamp_ms', 'pose_emitted_ms', 'odom_stamp_ms',
+                    'wheel_stamp_ms', 'wheel_sample_id'):
+            value = data.get(key)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError('Invalid pose metadata')
+            info[key] = value
+        odom = data.get('odom_pose')
+        if odom is not None and (len(odom) != 3 or not all(math.isfinite(v) for v in odom)):
+            raise ValueError('Invalid odometry')
+        info['odom_pose'] = odom
+        # Support older combined bridge packets during an update.
+        tile = map_image(data['map']) if 'map' in data else None
+        points = data.get('trajectory')
+        if points is not None:
+            self.check_trajectory(points)
+        with lock:
+            pending = map_reset['ticket'] if map_reset['pending'] else 0
+            reset_succeeded = False
+            if pending and completed and completed['ticket'] == pending:
+                if completed['ok']:
+                    reset_succeeded = True
+                    for key in ('map', 'map_pose', 'trajectory'):
+                        samples.pop(key, None)
+                map_reset.update(pending=False, error=None if completed['ok'] else 'SLAM reset failed')
+                pending = 0
+            elif pending and time.monotonic() - map_reset['started'] > 6:
+                map_reset.update(pending=False, error='SLAM reset timed out')
+                pending = 0
+            previous = samples.get('map_pose', (0, 0, {}))[2]
+            current_ticket = map_reset['ticket']
+            if (not pending and data.get('ticket', current_ticket) == current_ticket and
+                    (info['pose_emitted_ms'] or received) >= (previous.get('pose_emitted_ms') or 0)):
+                if points is not None:
+                    record('trajectory', points)
+                if tile is not None:
+                    record('map', tile)
+                record('map_pose', info)
+            reply = {'reset': pending, 'ticket': current_ticket, 'has_trajectory': 'trajectory' in samples,
+                     'has_map': 'map' in samples}
+        if reset_succeeded:
+            map_library.reset_done()
+        reply['map_operation'] = map_library.bridge(data.get('map_operation_result'), data.get('map_bridge_instance'))
+        self.send(200, reply)
 
     def log_message(self, _format, *args):
         pass
@@ -456,29 +966,40 @@ class DashboardServer(ThreadingHTTPServer):
         return not self.networks or any(peer in network and local in network for network in self.networks)
 
 def main():
-    global ros_token, ros_channels, robot_geometry
+    global ros_token, ros_channels, robot_geometry, drive_turn_gain
     parser = argparse.ArgumentParser()
     parser.add_argument('--listen', action='append', default=[])
     parser.add_argument('--origin', action='append', default=[])
     parser.add_argument('--network', action='append', type=ip_network, default=[])
     parser.add_argument('--port', type=int, default=8090)
     args = parser.parse_args()
+    wifi_networks = ROOT / 'wifi-networks.conf'
+    if wifi_networks.is_file():
+        args.network.extend(ip_network(line.strip()) for line in wifi_networks.read_text().splitlines() if line.strip())
     ros_token = (ROOT / 'ros-token').read_text().strip()
     ros_channels = list(json.loads((ROOT / 'ros-topics.json').read_text()).values())
     robot_geometry = json.loads((ROOT / 'geometry.json').read_text())
+    drive_config = Path.home() / 'botdrive/config.json'
+    if drive_config.exists():
+        config = json.loads(drive_config.read_text())
+        drive_turn_gain = config.get('turn_gain', .6) * (-1 if config.get('swap_turn') else 1)
     servers = [DashboardServer((address, args.port), Handler) for address in (args.listen or ['127.0.0.1'])]
     for server in servers:
         server.origins = frozenset(args.origin)
         server.networks = tuple(args.network)
-    with ThreadPoolExecutor(max_workers=len(servers) + 4) as pool:
-        for collector in (camera, lidar, measure_environment):
+    with ThreadPoolExecutor(max_workers=len(servers) + 8) as pool:
+        for collector in (camera, lidar, measure_ranges, measure_temperatures, measure_imu):
             pool.submit(repeat, collector)
         pool.submit(watch_hardware)
+        pool.submit(watch_drive)
+        pool.submit(asyncio.run, run_drive_stream(tuple(args.network), frozenset(args.origin), args.port, stop_event, forward_motion))
         for server in servers:
             pool.submit(server.serve_forever)
         signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
         signal.signal(signal.SIGINT, lambda *_: stop_event.set())
         stop_event.wait()
+        voice.cancel('Dashboard shutting down', forget_arm=True)
+        routes.stop('Dashboard shutting down')
         for server in servers:
             server.shutdown()
             server.server_close()

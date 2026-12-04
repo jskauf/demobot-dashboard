@@ -8,13 +8,22 @@ from urllib.request import Request, urlopen
 
 import rclpy
 from rclpy.node import Node
+from rclpy.time import Time
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage, LaserScan, Range, Temperature
 
 ROOT = Path(__file__).resolve().parent
 TOPICS = json.loads((ROOT / 'ros-topics.json').read_text())
+GEOMETRY = json.loads((ROOT / 'geometry.json').read_text())
+FOOTPRINT = GEOMETRY['footprint']
+FOOTPRINT_EDGES = list(zip(FOOTPRINT, FOOTPRINT[1:] + FOOTPRINT[:1]))
+LIDAR_MOUNT = GEOMETRY['lidar']
 TOKEN = (ROOT / 'ros-token').read_text().strip()
 DASHBOARD = 'http://127.0.0.1:8090'
+
+def in_footprint(x, y):
+    return all((bx - ax) * (y - ay) - (by - ay) * (x - ax) <= 0
+               for (ax, ay), (bx, by) in FOOTPRINT_EDGES)
 
 class DemoBotSensors(Node):
     def __init__(self):
@@ -26,10 +35,10 @@ class DemoBotSensors(Node):
         }
         self.seen = {}
         self.last_heartbeat = 0
-        self.create_timer(.1, self.publish_samples)
+        self.create_timer(.065, self.publish_samples)
 
-    def publish(self, key, sample_id, msg, frame):
-        msg.header.stamp = self.get_clock().now().to_msg()
+    def publish(self, key, sample_id, msg, frame, stamp=None):
+        msg.header.stamp = (self.get_clock().now() if stamp is None else stamp).to_msg()
         msg.header.frame_id = frame
         self.outputs[key].publish(msg)
         self.seen[key] = sample_id
@@ -47,18 +56,28 @@ class DemoBotSensors(Node):
         message.angle_min = -math.pi
         message.angle_increment = math.tau / bins
         message.angle_max = message.angle_min + (bins - 1) * message.angle_increment
-        message.range_min = .05
+        message.range_min = .12
         message.range_max = 12.
         message.ranges = [math.inf] * bins
         message.intensities = [0.] * bins
         for angle, meters, quality in scan['points']:
-            if message.range_min <= meters <= message.range_max:
-                # The SDK angles increase clockwise. ROS uses counterclockwise angles.
-                index = round((180 - angle) * bins / 360) % bins
-                if meters < message.ranges[index]:
-                    message.ranges[index] = meters
-                    message.intensities[index] = float(quality)
-        self.publish('lidar', scan['id'], message, 'lidar_frame')
+            if any(start <= angle <= end for start, end in LIDAR_MOUNT['wheel_masks_deg']):
+                continue
+            if not message.range_min <= meters <= message.range_max:
+                continue
+            # Dashboard bearings increase clockwise viewed from above.
+            yaw = math.radians(LIDAR_MOUNT['yaw_deg'] - angle)
+            x = LIDAR_MOUNT['x'] + meters * math.cos(yaw)
+            y = LIDAR_MOUNT['y'] + meters * math.sin(yaw)
+            if in_footprint(x, y):
+                continue
+            index = round((180 - angle) * bins / 360) % bins
+            if meters < message.ranges[index]:
+                message.ranges[index] = meters
+                message.intensities[index] = float(quality)
+        # Reordered angular bins describe one sweep at its acquisition midpoint.
+        message.scan_time = float(scan['period'])
+        self.publish('lidar', scan['id'], message, 'lidar_frame', Time(nanoseconds=round(scan['stamp'] * 1e9)))
 
     def publish_range(self, channel, reading):
         msg = Range()
