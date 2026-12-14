@@ -11,3 +11,7 @@ __pycache__/
 /lidar_capture
 
 /.voice-venv/
+
+/ros-token
+/wifi-networks.conf
+/backup-*/

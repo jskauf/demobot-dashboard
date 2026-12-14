@@ -10,6 +10,9 @@ import time
 import uuid
 
 
+REVISION_PREFIX = '@botbox-rev:'
+
+
 class NeedsSeed(Exception):
     pass
 
@@ -50,6 +53,7 @@ class MapLibrary:
         self.awaiting_restore = bool(self.selected_id)
         self.instance = None
         self.next_attempt = 0
+        self.sweep = None
 
     @property
     def loading(self):
@@ -67,15 +71,41 @@ class MapLibrary:
                 continue
             try:
                 meta = json.loads(path.read_text())
-                rows.append({k: meta[k] for k in ('id','name','savedMs','backup')})
+                row = {k: meta[k] for k in ('id','name','savedMs','backup')}
+                row['replaces'] = meta.get('replaces')
+                rows.append(row)
             except (KeyError, OSError, ValueError):
                 continue
-        return sorted(rows, key=lambda x: x['savedMs'], reverse=True)
+        # Older dashboards stored the parent ID in the only writable field
+        # (name). Resolve those revisions without renaming any graph files.
+        by_id = {row['id']: row for row in rows if not row['backup']}
+        replaced = set()
+        for row in rows:
+            parent_id = row.pop('replaces')
+            if row['backup']:
+                continue
+            current = row
+            seen = set()
+            while current['name'].startswith(REVISION_PREFIX):
+                if current['id'] in seen:
+                    break
+                seen.add(current['id'])
+                ancestor = current['name'][len(REVISION_PREFIX):]
+                if ancestor not in by_id:
+                    break
+                parent_id = parent_id or ancestor
+                current = by_id[ancestor]
+            else:
+                row['name'] = current['name']
+                if parent_id in by_id:
+                    replaced.add(parent_id)
+        return sorted((row for row in rows if row['id'] not in replaced),
+                      key=lambda x: x['savedMs'], reverse=True)
 
     def status(self):
         rows = self.rows()
         with self.condition:
-            return {'maps': rows, 'activeId': self.active_id, 'selectedId': self.selected_id, 'navigationBlocked': self.blocked,
+            return {'maps': rows, 'versionedSaves': True, 'activeId': self.active_id, 'selectedId': self.selected_id, 'navigationBlocked': self.blocked,
                     'operation': dict(self.operation)}
 
     def directory(self, identity):
@@ -93,8 +123,15 @@ class MapLibrary:
 
     def begin(self, action, data):
         name, identity, seed = data.get('name'), data.get('id'), data.get('seed')
-        if action == 'save':
-            if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 64 or
+        key = data.get('scanKey')
+        if key is not None and (not self.sweep or action != 'load' or seed is not None or
+                                not isinstance(key,str) or not re.fullmatch(r'[0-9a-f]{32}',key)):
+            raise ValueError('Invalid scan request')
+        if action == 'save' and identity is not None:
+            map_id(identity)
+            name, seed = None, None
+        elif action == 'save':
+            if (not isinstance(name, str) or name.strip().startswith(REVISION_PREFIX) or not 1 <= len(name.strip()) <= 64 or
                     not name.isprintable() or '/' in name or chr(92) in name):
                 raise ValueError('Enter a map name of 1 to 64 printable characters')
             name = name.strip()
@@ -112,13 +149,24 @@ class MapLibrary:
                 return 409, {'error': reason}
             if action == 'save' and self.unverified:
                 return 409, {'error': 'Relocalize or reset the map before saving'}
-            if name and any(row['name'].casefold() == name.casefold() for row in self.rows()):
+            if action == 'save' and identity is not None:
+                active = next((row for row in self.rows() if not row['backup'] and row['id'] == identity), None)
+                if (not active or identity != self.active_id or identity != self.selected_id
+                        or data.get('savedMs') != active['savedMs']):
+                    return 409, {'error': 'Map changed · check the map and save again'}
+                name = active['name']
+            elif name and any(row['name'].casefold() == name.casefold() for row in self.rows()):
                 return 409, {'error': 'That map name is already in use'}
             self.operation = {'state': 'working', 'action': action, 'id': identity,
                               'message': 'Saving map' if action == 'save' else 'Matching live LiDAR to the saved map'}
             if action == 'load':
                 self.awaiting_restore = False
-            threading.Thread(target=self.run, args=(action, identity, name, seed), daemon=True).start()
+            args = (action, identity, name, seed)
+            if key:
+                self.sweep.request(key)
+                self.operation['autoScan'] = True
+                args += (True,)
+            threading.Thread(target=self.run, args=args, daemon=True).start()
             return 202, dict(self.operation)
 
     def bridge(self, result, instance=None):
@@ -178,7 +226,7 @@ class MapLibrary:
         temp.write_text(json.dumps(data, allow_nan=False, separators=(',', ':')))
         temp.replace(path)
 
-    def save(self, name, backup=False):
+    def save(self, name, backup=False, replaces=None):
         tile, pose, *_ = self.snapshot()
         if not tile or not valid_pose(pose.get('pose')):
             raise RuntimeError('Wait for a current map and pose before saving')
@@ -194,6 +242,8 @@ class MapLibrary:
             if not tile or not nearby(pose['pose'], final.get('pose'), .04, .08):
                 raise RuntimeError('The robot moved during the snapshot; park and retry')
             meta = dict(id=identity, name=name, savedMs=round(time.time()*1000), backup=backup, pose=final['pose'])
+            if replaces:
+                meta['replaces'] = replaces
             self.write_json(path / 'preview.json', tile)
             self.write_json(path / 'meta.json', meta)
             return path, final['pose']
@@ -231,7 +281,43 @@ class MapLibrary:
             raise NeedsSeed(confirmation['reason'])
         return candidate
 
-    def restore(self, path, prepared, candidate):
+    def verify_sweep(self, prepared, evidence, after, restored=False):
+        from map_matching import sweep_support
+        # This reference belongs only to this load. Require three distinct,
+        # consecutive scans after disarm, and again after the ROS graph changes.
+        last = evidence.final_scan['id']
+        latest_stamp = after
+        hits = 0
+        deadline = time.monotonic() + (10 if restored else 3)
+        detail = 'waiting for current transforms'
+        while time.monotonic() < deadline:
+            tile, packet, scan, geometry = self.fresh_scan(last, latest_stamp)
+            last = scan['id']
+            latest_stamp = scan['stamp'] * 1000
+            if time.monotonic() - evidence.finished > 30:
+                raise NeedsSeed('360° result expired')
+            if (not tile or not packet.get('wheels_online') or
+                    (packet.get('odom_stamp_ms') or 0) <= after or
+                    (restored and min(packet.get(k) or 0 for k in
+                       ('pose_stamp_ms','pose_received_ms','map_odom_stamp_ms')) <= after)):
+                hits = 0
+                continue
+            if not nearby(evidence.odometry, packet.get('odom_pose'), .03, .04):
+                raise NeedsSeed('Position changed after the 360° scan')
+            position = packet.get('pose') if restored else evidence.pose
+            if not nearby(evidence.pose, position, .10, .09):
+                hits = 0
+                detail = 'restored transform disagrees with the turn'
+                continue
+            ok, detail = sweep_support(prepared, evidence, scan, geometry, position)
+            hits = hits + 1 if ok else 0
+            if hits >= 3:
+                print('360 verified', 'after load' if restored else 'before load', detail, flush=True)
+                return
+        print('360 verification failed', detail, flush=True)
+        raise NeedsSeed('Fresh LiDAR could not confirm the 360° position')
+
+    def restore(self, path, prepared, candidate, sweep_match=None):
         from map_matching import match_scan
         with self.drive_lock:
             reason = self.parked('load')
@@ -240,6 +326,9 @@ class MapLibrary:
         self.ros('load', path, candidate)
         self.invalidate()
         after = round(time.time()*1000)
+        if sweep_match is not None:
+            self.verify_sweep(prepared, sweep_match, after, restored=True)
+            return
         last = None
         matches = 0
         deadline = time.monotonic() + 10
@@ -257,18 +346,46 @@ class MapLibrary:
                 return
         raise RuntimeError('Restored pose could not be verified with fresh LiDAR and map transforms')
 
-    def run(self, action, identity, name, seed):
+    def run(self, action, identity, name, seed, auto_scan=False):
         try:
             if action == 'save':
-                path, _ = self.save(name)
-                self.write_json(self.selection, {'id': path.name})
-                self.selected_id = self.active_id = path.name
+                path, _ = self.save(name, replaces=identity)
+                try:
+                    with self.condition:
+                        if self.unverified or (identity and self.active_id != identity):
+                            raise RuntimeError('Map changed during save')
+                        self.write_json(self.selection, {'id': path.name})
+                        self.selected_id = self.active_id = path.name
+                except Exception:
+                    shutil.rmtree(path, ignore_errors=True)
+                    raise
                 self.operation_update(id=path.name, state='done', message='Map saved')
                 return
             from map_matching import prepare_map
             target = self.directory(identity)
             saved = prepare_map(self.preview(identity))
-            candidate = self.localize(saved, seed)
+            sweep_match = None
+            try:
+                candidate = self.localize(saved, seed)
+            except NeedsSeed:
+                if not auto_scan:
+                    raise
+                self.operation_update(message='Checking clearance…')
+                try:
+                    sweep_match = self.sweep.run(saved)
+                except NeedsSeed as exc:
+                    self.operation_update(scanReason=str(exc))
+                    raise
+                # A narrow scan should corroborate the full turn, not solve the
+                # whole map again with most of the field of view missing.
+                limit = time.monotonic()+2.5
+                while self.parked('load') and time.monotonic()<limit:
+                    time.sleep(.08)
+                self.operation_update(message='Confirming 360° position…')
+                self.verify_sweep(saved, sweep_match, round(time.time()*1000))
+                candidate = sweep_match.pose
+            if self.sweep and auto_scan:
+                self.sweep.cancel()
             previous_id = self.active_id
             previously_unverified = self.unverified
             if self.recovery.exists():
@@ -284,7 +401,7 @@ class MapLibrary:
                 self.unverified = True
             try:
                 self.operation_update(message='Restoring graph and verifying live LiDAR')
-                self.restore(target, saved, candidate)
+                self.restore(target, saved, candidate, sweep_match=sweep_match)
             except Exception as error:
                 self.operation_update(message='Restoring the previous map')
                 try:
@@ -302,8 +419,12 @@ class MapLibrary:
             self.unverified = self.awaiting_restore = False
             self.operation_update(state='done', message='Map loaded and position verified')
         except NeedsSeed as error:
+            if auto_scan:
+                self.sweep.cancel()
             self.operation_update(state='needs_seed', message=str(error)[:220])
         except Exception as error:
+            if auto_scan:
+                self.sweep.cancel()
             self.operation_update(state='error', message=str(error)[:220])
         finally:
             with self.condition:

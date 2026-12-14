@@ -157,3 +157,43 @@ def match_scan(grid, lidar, geometry, seed=None, verify=False):
     else:
         result.update(status='matched', pose=world(*best[1:]), reason='LiDAR matched the saved map')
     return result
+
+
+def sweep_support(grid, evidence, lidar, geometry, pose):
+    """Test a known full-sweep solution against a fresh partial field of view."""
+    points = scan_points(lidar, geometry)
+    final = scan_points(evidence.final_scan, geometry)
+    if min(len(points), len(final)) < 15:
+        return False, 'too few independent returns'
+
+    # Require overlap in both directions. A smaller subset or a changed scene
+    # must not validate a cached panorama just because the robot stayed parked.
+    delta = points[:, None, :] - final[None, :, :]
+    shared = (delta * delta).sum(axis=2) <= .10 ** 2
+    if min(shared.any(axis=0).mean(), shared.any(axis=1).mean()) < .70:
+        return False, 'scene changed since the turn'
+
+    # Keep the original global score and uniqueness checks. Recheck its full
+    # field of view at the proposed (or actually restored) map transform.
+    full = match_scan(grid, evidence.panorama, evidence.geometry, seed=pose, verify=True)
+    if full['status'] != 'matched':
+        return False, 'panorama disagrees with transform (score %.3f)' % full['score']
+
+    # Independently require fresh, distributed wall hits at that same transform.
+    # Distances use the matcher’s existing 12 cm endpoint tolerance.
+    x, y, yaw = pose
+    ox, oy, rotation = grid['origin']
+    c, s = math.cos(yaw - rotation), math.sin(yaw - rotation)
+    dx, dy = x - ox, y - oy
+    offset = [dx*math.cos(rotation) + dy*math.sin(rotation),
+              dy*math.cos(rotation) - dx*math.sin(rotation)]
+    cells = np.floor((points @ np.array([[c,s],[-s,c]]) + offset) / grid['res']).astype(int)
+    ix, iy = cells.T
+    h, w = grid['distance'].shape
+    inside = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+    hit = inside & (grid['distance'][iy.clip(0,h-1), ix.clip(0,w-1)] <= max(.12, 2*grid['res']))
+    sectors = np.floor(np.arctan2(points[hit,1], points[hit,0]) / (math.pi/4)).astype(int) % 8
+    spread = np.count_nonzero(np.bincount(sectors, minlength=8) >= 2)
+    ok = hit.sum() >= 15 and hit.mean() >= .60 and spread >= 3
+    return bool(ok), 'panorama %.3f, live hits %d/%d across %d sectors' % (
+        full['score'], hit.sum(), len(points), spread)

@@ -27,43 +27,51 @@
     <div class="map-slot">
     <section class="card map-card" aria-labelledby="map-title">
       <div class="card-head">
-        <div class="map-heading"><h2 id="map-title">LiDAR map</h2><span class="tag" id="mapStatus" data-state="waiting">Waiting for SLAM</span></div>
+        <div class="map-heading"><h2 id="map-title">LiDAR map</h2><span class="tag" id="savedMapMode" hidden></span><span class="tag" id="mapStatus" data-state="waiting">Waiting for SLAM</span></div>
         <div class="map-controls" aria-label="Map controls">
           <button type="button" id="mapZoomOut" aria-label="Zoom out">−</button>
           <button type="button" id="mapZoomIn" aria-label="Zoom in">+</button>
-          <button type="button" id="savedMapsOpen">Saved maps</button>
+          <div class="map-select"><select id="savedMapChoice" aria-label="Saved maps" aria-describedby="scanNote" disabled><option value="">Saved maps</option></select><small id="scanNote">May turn 360°</small></div>
+          <button type="button" id="savedMapNew" aria-expanded="false" aria-controls="savedMapSaveForm">Save map</button>
           <button type="button" id="mapReset" disabled>Reset map</button>
           <button type="button" id="mapFollow" aria-pressed="false">Follow robot</button>
+          <button type="button" id="mapPeople" aria-pressed="false" aria-controls="slamMap" aria-describedby="mapPeopleStatus" title="Show estimated positions from camera and LiDAR">Show people</button>
         </div>
       </div>
-      <p id="savedMapBanner" class="saved-map-banner" aria-live="polite" hidden></p>
-      <dialog id="savedMapsDialog" class="saved-maps" aria-labelledby="savedMapsTitle">
-        <div class="card-head"><h2 id="savedMapsTitle">Saved maps</h2><button type="button" id="savedMapsClose" aria-label="Close saved maps">Close</button></div>
-        <div class="saved-map-body">
-          <form id="savedMapSaveForm">
-            <label for="savedMapName">Save current map</label>
-            <div class="saved-map-fields"><input id="savedMapName" placeholder="Map name" autocomplete="off" maxlength="64" required><button type="submit" id="savedMapSave" disabled>Save</button></div>
-          </form>
-          <div>
-            <label for="savedMapChoice">Load a saved map</label>
-            <div class="saved-map-fields"><select id="savedMapChoice" disabled></select><button type="button" id="savedMapLoad" disabled>Load</button></div>
-            <button type="button" id="savedMapPickPose" class="saved-map-pick" disabled>Set approximate pose</button>
-          </div>
-          <p id="savedMapMessage" role="status">Reading saved maps…</p>
-          <div id="savedMapSeed" hidden>
-            <p id="savedMapSeedHint"></p>
-            <div class="saved-map-preview"><canvas id="savedMapPreview" aria-label="Saved floor map for choosing the robot position and heading"></canvas></div>
-            <div class="saved-map-fields"><button type="button" id="savedMapSeedReset">Pick again</button><button type="button" id="savedMapSeedLoad" disabled>Check this pose</button></div>
-          </div>
+      <form id="savedMapSaveForm" class="map-controls map-inline" hidden>
+        <input id="savedMapName" aria-label="Map name" placeholder="Map name" maxlength="64" autocomplete="off" required>
+        <button type="submit" id="savedMapSave" disabled>Save</button>
+        <button type="button" id="savedMapCancel">Cancel</button>
+      </form>
+      <div class="saved-map-banner">
+        <span id="savedMapBanner" role="status"></span>
+        <button id="savedMapStop" type="button" hidden>Stop scan</button>
+        <button type="button" id="savedMapPickPose" hidden>Locate robot</button>
+      </div>
+      <div id="savedMapSeed" hidden>
+        <div class="map-controls map-inline">
+          <span id="savedMapSeedHint" aria-live="polite"></span>
+          <button type="button" id="savedMapSeedReset">Pick again</button>
+          <button type="button" id="savedMapSeedLoad" disabled>Check position</button>
+          <button type="button" id="savedMapSeedCancel">Live map</button>
         </div>
-      </dialog>
-      <div class="map-view"><canvas id="slamMap" aria-label="SLAM area map with DemoBot pose and ultrasonic range overlays"></canvas></div>
+        <div class="saved-map-preview"><canvas id="savedMapPreview" aria-label="Mark the robot position and heading"></canvas></div>
+      </div>
+      <div class="map-view">
+        <canvas id="slamMap" aria-label="SLAM area map with DemoBot pose and ultrasonic range overlays"></canvas>
+        <span id="mapPeopleStatus" role="status" hidden></span>
+      </div>
       <div class="route-tools map-controls" aria-label="Waypoint navigation">
         <button type="button" id="waypointEdit" aria-pressed="false">Add waypoints</button>
         <button type="button" id="waypointUndo" disabled>Undo</button>
         <button type="button" id="waypointClear" disabled>Clear</button>
         <button type="button" id="loopToStart" aria-pressed="false">Loop to start</button>
         <button type="button" id="routeStart" disabled>Start route</button>
+        <button type="button" id="comeHome" disabled data-home-session='[8495.204470204, 1, -0.993, 3.481]'>
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M2 9 10 2l8 7M4 7v10h4v-6h4v6h4V7"/></svg>
+          Come home
+        </button>
+        <button type="button" id="followPerson" aria-pressed="false" title="Arm web controls on Slow to follow the first person in view">Follow person</button>
         <button type="button" id="routeStop" disabled>Stop route</button>
         <span id="routeStatus" aria-live="polite">No waypoints</span>
       </div>
@@ -79,11 +87,16 @@
       <section class="card camera-card" aria-labelledby="camera-title">
         <div class="card-head">
           <h2 id="camera-title">Camera</h2>
+          <button type="button" id="cameraPeople" aria-pressed="true" aria-label="People" title="Show people in the camera">
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="6" r="3"/><path d="M2 17v-1a6 5 0 0 1 12 0v1M14 4a3 3 0 0 1 0 5.6M16 12a5 5 0 0 1 2 4v1"/></svg>
+            People <span id="peopleCount">–</span>
+          </button>
           <span class="tag" id="cameraState" data-state="waiting">Waiting</span>
         </div>
         <div class="camera-view" id="cameraView">
           <div class="camera-empty" id="cameraEmpty">Waiting for camera frames</div>
           <img id="cameraImage" alt="Live view from the DemoBot camera" hidden>
+          <div id="personBoxes" aria-hidden="true"></div>
         </div>
         <div class="card-foot"><span>Arducam</span><span id="cameraResolution">—</span></div>
       </section>
@@ -118,7 +131,12 @@
           </div>
           <p id="voiceRoute">Microphones on BotBox</p>
           <p id="voiceFeedback" role="status"></p>
-          <p class="voice-phrases">Voice control arms the parked drive. Say <strong>“Hey BotBox”</strong> for a brief wake wiggle when clear, then <strong>“follow waypoints”</strong> or <strong>“go to waypoint”</strong> to start the selected route. <span id="voiceContinuity">Checking onboard listening support…</span> <strong>“Cancel”</strong> dismisses the wake command. <strong>Stop route</strong> ends navigation.</p>
+          <p id="voiceContinuity"></p>
+          <details class="voice-phrases">
+            <summary>Voice commands</summary>
+            <p>Say <strong>“Hey BotBox”</strong>, then <strong>“follow waypoints”</strong> or <strong>“go to waypoint”</strong> to start the selected route.</p>
+            <p><strong>“Cancel”</strong> dismisses the wake prompt. Press <strong>Stop route</strong> to end navigation.</p>
+          </details>
         </div>
         <div class="voice-monitor">
           <div class="voice-meters" aria-label="Microphone input levels">

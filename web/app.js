@@ -94,6 +94,7 @@ async function routeRequest(action, options) {
   const state = await response.json();
   if (!response.ok) throw new Error(state.error || 'Waypoint service unavailable');
   if (revision === routeRevision) {
+    followRouteAt = performance.now();
     setRouteLink(true);
     window.dispatchEvent(new CustomEvent('demobot-route', {detail: state}));
   }
@@ -102,6 +103,7 @@ async function routeRequest(action, options) {
 
 let routeActions = 0;
 async function changeRoute(action, options) {
+  window.personFollow?.cancel('Route selected');
   routeActions++;
   try {
     return await routeRequest(action, options);
@@ -223,11 +225,10 @@ function renderVoice() {
   const enrolled = voiceSession?.count;
   const savedSelection = enrolled ? enrolled + (enrolled === 1 ? ' waypoint' : ' waypoints') + (voiceSession.loop ? ' · loop to start' : '') : 'Route';
   const routeLabel = state.routeSelected ? (otherPage ? 'Route selected on another page' : savedSelection + ' on BotBox') : selection;
-  let detail = !on ? 'Microphones on BotBox' : 'Listening only';
-  if (!on) detail = canDrive() ? 'Voice control uses this tab’s armed drive' : 'Voice control arms the parked drive';
+  let detail = on ? 'Listening only' : 'Voice arms the drive. “Hey BotBox” can cause movement.';
   if (on && activeHere && voiceNeedsBinding && canAuthorize) detail = 'Updating voice selection';
-  if (state.driveAuthorized) detail = 'Wake wiggle enabled when clear';
-  display('voiceRoute', routeLabel + ' · ' + detail);
+  if (state.driveAuthorized) detail = '“Hey BotBox” can move the robot.';
+  display('voiceRoute', (count || state.routeSelected || on) ? routeLabel + ' · ' + detail : detail);
   display('voiceFeedback', voiceError);
   for (const [i, name] of ['Left', 'Right'].entries()) {
     const db = voiceConnected && on ? state.levels?.[i] : null;
@@ -238,8 +239,8 @@ function renderVoice() {
   display('voicePhrase', on ? (state.phrase || 'Waiting for speech…') : '—');
   const continuity = element('voiceContinuity');
   if (continuity) continuity.textContent = state.persistent || state.supportsOnboardVoice
-    ? 'BotBox keeps listening when you close this page. Disable voice control or press Stop to end it.'
-    : 'Keep this tab visible while speaking. Once started, the route runs on BotBox.';
+    ? 'Listens after this tab closes. Press Stop to end listening.'
+    : 'Keep this tab visible. Routes continue if you close it.';
   const event = typeof state.lastEvent === 'string' ? state.lastEvent : state.lastEvent?.message;
   display('voiceEvent', [event, state.reason].filter((item, i, items) => item && items.indexOf(item) === i).join(' · '));
 }
@@ -382,6 +383,7 @@ async function prepareVoiceDrive(epoch) {
 }
 
 async function changeVoice(mode = 'control', rebind = false) {
+  window.personFollow?.cancel('Voice selected');
   if (voiceBusy) return;
   const epoch = voiceOperatorEpoch;
   voiceBusy = true;
@@ -436,6 +438,7 @@ async function pollVoice() {
       const state = renew ? (s.onboard ? await voiceRequest('refresh', authFields(s)) : await renewVoice(s)) : await voiceRequest('status');
       if (epoch === voicePollEpoch) {
         voiceConnected = true;
+        window.followDrive?.voiceUpdate();
         voiceStatus = state;
         if (s?.onboard && state.persistent) {
           s.authorized = Boolean(state.driveAuthorized);
@@ -584,6 +587,7 @@ function connectDrive() {
     const packet = JSON.parse(event.data);
     observeClock(packet.clock_ms);
     if (packet.error) {
+      window.personFollow?.cancel(packet.error);
       if (packet.error.startsWith('Ultrasonic stop')) clearDirections();
       display('driveFeedback', packet.error);
       return;
@@ -593,6 +597,7 @@ function connectDrive() {
     driveStale = false;
     if (!actionPending && !stopPending) showDrive(packet.status);
     if (packet.status.mine === false && sentMotion) {
+      window.personFollow?.cancel('Drive in use');
       display('driveFeedback', 'Another controller currently has the drive.');
     } else if (enabledHere) {
       display('driveFeedback', '');
@@ -600,6 +605,7 @@ function connectDrive() {
   };
   socket.onclose = () => {
     driveSocket = null;
+    window.personFollow?.cancel('Drive link lost');
     if (opened && sentMotion) {
       driveStale = true;
       sentMotion = false;
@@ -610,12 +616,60 @@ function connectDrive() {
   };
 }
 
+let followRouteAt = -Infinity, followVoiceAt = -Infinity;
+window.followDrive = {
+  medium: () => changeSpeed(1, true),
+  voiceUpdate() { followVoiceAt = performance.now(); },
+  issue(start = false) {
+    const t = performance.now();
+    if (!canDrive() || !webArmSession || drive.web_arm_session !== webArmSession || stopPending)
+      return 'Arm web controls first';
+    if (!start && drive.level !== 1) return 'Follow requires Medium';
+    if (drive.driver && drive.driver !== 'web:' + controllerId) return 'Drive already in use';
+    if (start && (sentMotion || drive.rpm?.length !== 2 || !drive.rpm.every(r => r === 0))) return 'Park before following';
+    if (heldDirections().size || commandPending || actionPending) return 'Manual control active';
+    if (ultrasonicStop) return ultrasonicStop;
+    if (driveSocket?.readyState !== WebSocket.OPEN || driveOffset === null || driveSocket.bufferedAmount ||
+        t-driveReceived > 550 || t-telemetryReceived > 300) return 'Drive link delayed';
+    if (!routeLink || routeActions || t-followRouteAt > 1250 || window.waypointNavigation?.isRunning()) return 'Route unavailable';
+    if (!voiceConnected || t-followVoiceAt > 2700 || voiceStatus?.enabled || voiceSession || voiceBusy || voiceWanted)
+      return 'Check voice control is off';
+    return '';
+  },
+  brake() {
+    // A zero bypasses movement gating. It uses the existing controller ID, so
+    // it cannot take motion ownership away from a different operator.
+    if (!sentMotion) return;
+    sentMotion = false;
+    if (driveSocket?.readyState === WebSocket.OPEN) {
+      driveSocket.send(JSON.stringify({id:controllerId,pin,v:0,w:0,time_ms:Math.round(Date.now()+(driveOffset||0))}));
+    } else {
+      lastRequest = driveRequest('cmd',{v:0,w:0}).catch(() => display('driveFeedback','Stop unconfirmed'));
+    }
+  }
+};
+
 function tickDrive() {
   if (commandPending || actionPending || stopPending) return;
   const direction = heldDirections();
+  let followMotion = null;
+  if (window.personFollow?.active()) {
+    const issue = window.followDrive.issue();
+    if (issue || direction.size) {
+      window.personFollow.cancel(issue || 'Manual control');
+    } else {
+      try {
+        followMotion = window.personFollow.command();
+      } catch {
+        window.personFollow.cancel('Follow controller error');
+      }
+    }
+  }
   let v = 0;
   let w = 0;
-  if (canDrive()) {
+  if (followMotion) {
+    ({v,w} = followMotion);
+  } else if (canDrive()) {
     v = Number(direction.has('ArrowUp')) - Number(direction.has('ArrowDown'));
     w = Number(direction.has('ArrowRight')) - Number(direction.has('ArrowLeft'));
     const divisor = Math.max(1, Math.abs(v) + Math.abs(w));
@@ -627,7 +681,14 @@ function tickDrive() {
   if (driveSocket?.readyState === WebSocket.OPEN && driveOffset !== null) {
     if (moving && driveSocket.bufferedAmount) return;
     sentMotion = moving;
-    driveSocket.send(JSON.stringify({id: controllerId, pin, v, w, time_ms: Math.round(Date.now() + driveOffset)}));
+    // The server checks command age. Never make an old observation look
+    // fresh by dating an autonomous command at the time of the control tick.
+    const stamp = moving && followMotion ? followMotion.stamp - 67 : Math.round(Date.now() + driveOffset);
+    driveSocket.send(JSON.stringify({id: controllerId, pin, v, w, time_ms: stamp}));
+    return;
+  }
+  if (followMotion) {
+    window.personFollow.cancel('Drive link lost');
     return;
   }
   sentMotion = moving;
@@ -678,9 +739,11 @@ async function arm(forVoice = false) {
       status = await getJSON('/api/drive/status');
     }
     if (interrupted()) return 'Drive was stopped';
-    if (!session || status.web_arm_session !== session || !status.armed || status.estop || status.fault) throw new Error(status.message || 'Motor controller did not arm');
+    if (!status.armed || status.estop || status.fault) throw new Error(status.message || 'Motor controller did not arm');
+    if (!session || status.web_arm_session !== session) throw new Error('Motor armed, but web control was not confirmed. Press Stop.');
     webArmSession = session;
     enabledHere = true;
+    if (window.personFollow) window.dispatchEvent(new CustomEvent('demobot-armed'));
     voiceSelectionChanged();
     display('driveFeedback', '');
     showDrive(status);
@@ -694,7 +757,8 @@ async function arm(forVoice = false) {
   }
 }
 
-async function changeSpeed(level) {
+async function changeSpeed(level, forFollow = false) {
+  if (!forFollow) window.personFollow?.cancel('Speed changed');
   if (!canDrive() || stopPending || !await revokeVoiceMotion()) return;
   actionPending = true;
   clearDirections();
@@ -717,6 +781,7 @@ async function changeSpeed(level) {
 async function stop() {
   if (stopPending) return;
   stopPending = true;
+  window.personFollow?.cancel('Following stopped');
   voiceOperatorEpoch++;
   voiceWanted = voiceNeedsBinding = false;
   if (voiceSession) void endVoice().catch(() => {});
@@ -736,6 +801,7 @@ async function stop() {
 }
 
 function releaseDirections() {
+  window.personFollow?.cancel('Following stopped');
   clearDirections();
   tickDrive();
 }
@@ -789,7 +855,11 @@ window.addEventListener('keyup', event => {
     tickDrive();
   }
 });
-window.addEventListener('blur', releaseDirections);
+window.addEventListener('blur', () => {
+  window.personFollow?.pauseForFocus();
+  clearDirections();
+  tickDrive();
+});
 window.addEventListener('pagehide', releaseDirections);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) releaseDirections();
@@ -925,7 +995,80 @@ function showTelemetry(data) {
   }
 }
 
-async function showCameraFrame(frame, jpeg) {
+const peopleButton = element('cameraPeople');
+let peopleEnabled = Boolean(peopleButton);
+let boxesExpiry;
+
+function parsePersonBoxes(json) {
+  try {
+    const boxes = JSON.parse(json);
+    if (!Array.isArray(boxes)) return null;
+    const rectangles = boxes.filter(box => Array.isArray(box) && box.length === 5 &&
+      box.every(n => Number.isFinite(n) && n >= 0 && n <= 1) &&
+      box[0] < box[2] && box[1] < box[3]);
+    const meta = boxes.at(-1);
+    if (Number.isSafeInteger(meta?.poseMs) && Array.isArray(meta.legs) &&
+        meta.legs.length === rectangles.length && boxes.length === rectangles.length + 1) {
+      rectangles.poseMs = meta.poseMs;
+      rectangles.legs = meta.legs;
+    }
+    return rectangles;
+  } catch { return null; }
+}
+
+function unpackCameraFrame(payload, annotated) {
+  if (!annotated) return {jpeg: payload, boxes: null};
+  const size = payload[0] * 256 + payload[1];
+  if (payload.length < 3 || size + 2 >= payload.length) throw new Error('Invalid camera metadata');
+  const json = new TextDecoder().decode(payload.subarray(2, 2 + size));
+  return {jpeg: payload.subarray(2 + size), boxes: parsePersonBoxes(json)};
+}
+
+function renderPersonBoxes(boxes = null) {
+  if (!peopleButton) return;
+  clearTimeout(boxesExpiry);
+  const overlay = element('personBoxes');
+  overlay.replaceChildren();
+  const count = element('peopleCount');
+  if (!peopleEnabled || !boxes) {
+    count.textContent = '–';
+    return;
+  }
+  count.textContent = String(boxes.length);
+  // All camera modes use an uncropped 16:9 image. Percentages track its size.
+  for (const [x0, y0, x1, y1, score] of boxes) {
+    const box = document.createElement('span');
+    box.className = 'person-box';
+    box.style.left = x0 * 100 + '%';
+    box.style.top = y0 * 100 + '%';
+    box.style.width = (x1 - x0) * 100 + '%';
+    box.style.height = (y1 - y0) * 100 + '%';
+    const label = document.createElement('span');
+    label.className = 'person-label';
+    label.textContent = 'Person ' + Math.round(score * 100) + '%';
+    label.style.left = 'clamp(0px, ' + x0 * 100 + '%, 100% - 6rem)';
+    label.style.top = y0 * 100 + '%';
+    if (y0 > 0.15) label.style.transform = 'translateY(-100%)';
+    overlay.append(box, label);
+  }
+  boxesExpiry = setTimeout(() => renderPersonBoxes(), cameraPreview ? 500 : 1000);
+}
+
+function resetCameraStream() {
+  renderPersonBoxes();
+  cameraStream?.abort();
+}
+
+if (peopleButton) peopleButton.onclick = () => {
+  peopleEnabled = !peopleEnabled;
+  peopleButton.setAttribute('aria-pressed', String(peopleEnabled));
+  resetCameraStream();
+  if (!cameraStream) connectCamera();
+};
+
+async function showCameraFrame(frame, jpeg, boxes, signal) {
+  if (!signal.aborted && !document.hidden && cameraVisible && boxes?.poseMs && typeof window !== 'undefined' && window.dispatchEvent)
+    window.dispatchEvent(new CustomEvent('botbox-person-frame', {detail: {frame, boxes}}));
   const newPixels = URL.createObjectURL(new Blob([jpeg], {type: 'image/jpeg'}));
   const candidate = new Image();
   candidate.src = newPixels;
@@ -935,12 +1078,17 @@ async function showCameraFrame(frame, jpeg) {
     URL.revokeObjectURL(newPixels);
     return;
   }
+  if (signal.aborted || document.hidden || !cameraVisible) {
+    URL.revokeObjectURL(newPixels);
+    return;
+  }
   const img = element('cameraImage');
   img.src = newPixels;
   if (cameraPixels) URL.revokeObjectURL(cameraPixels);
   cameraPixels = newPixels;
   cameraFrame = frame;
   cameraReceived = performance.now();
+  renderPersonBoxes(boxes);
   img.hidden = false;
   element('cameraEmpty').hidden = true;
   display('cameraState', 'Live', 'live');
@@ -953,18 +1101,21 @@ async function connectCamera() {
   cameraStream = controller;
   cameraStreamActivity = performance.now();
   const started = cameraStreamActivity;
+  const options = {cache: 'no-store', priority: 'low', signal: controller.signal,
+    headers: peopleEnabled ? {'X-BotBox-People': '1'} : {}};
   let retryDelay = 550;
   let snapshot = false;
   try {
-    cameraPreview = enabledHere || Boolean(window.waypointNavigation?.isRunning());
+    const preview = enabledHere || Boolean(window.waypointNavigation?.isRunning());
+    if (cameraPreview !== preview) renderPersonBoxes();
+    cameraPreview = preview;
     drivingStream = cameraPreview && started >= cameraBackoffUntil && started - telemetryReceived < 500;
     snapshot = cameraPreview ? !drivingStream : started < parkedCameraBackoffUntil;
     if (snapshot) {
-      const response = await fetch('/api/camera-preview.jpg?after=' + cameraFrame, {
-        cache: 'no-store', priority: 'low', signal: controller.signal,
-      });
+      const response = await fetch('/api/camera-preview.jpg?after=' + cameraFrame, options);
       if (response.ok && response.status !== 204) {
-        await showCameraFrame(Number(response.headers.get('X-Frame-Id')), await response.arrayBuffer());
+        const boxes = parsePersonBoxes(response.headers.get('X-Person-Boxes'));
+        await showCameraFrame(Number(response.headers.get('X-Frame-Id')), await response.arrayBuffer(), boxes, controller.signal);
       }
       // One low-priority frame in flight. Leave bandwidth for drive and telemetry
       // when the last frame took a long time or sensor packets have gone quiet.
@@ -978,7 +1129,8 @@ async function connectCamera() {
     }
     parkedHD = !cameraPreview;
     const path = drivingStream ? '/api/camera-stream?driving=1' : '/api/camera-stream';
-    const response = await fetch(path, {cache: 'no-store', priority: 'low', signal: controller.signal});
+    const response = await fetch(path, options);
+    const annotated = response.headers.get('X-BotBox-People') === '1';
     if (!response.ok || !response.body) throw new Error('Camera stream unavailable');
     const reader = response.body.getReader();
     let pending = new Uint8Array(0);
@@ -997,15 +1149,19 @@ async function connectCamera() {
         const size = view.getUint32(offset + 4);
         if (size > 1_000_000) throw new Error('Invalid camera frame');
         if (bytes.length - offset - 8 < size) break;
-        if (size) newest = {id, jpeg: bytes.subarray(offset + 8, offset + 8 + size)};
+        if (size) newest = {id, payload: bytes.subarray(offset + 8, offset + 8 + size)};
         offset += size + 8;
       }
       pending = bytes.slice(offset);
-      if (newest && newest.id !== cameraFrame) await showCameraFrame(newest.id, newest.jpeg);
+      if (newest && newest.id !== cameraFrame) {
+        const {jpeg, boxes} = unpackCameraFrame(newest.payload, annotated);
+        await showCameraFrame(newest.id, jpeg, boxes, controller.signal);
+      }
     }
   } catch {
     if (drivingStream && !controller.signal.aborted) cameraBackoffUntil = performance.now() + 3000;
     if (parkedHD && !controller.signal.aborted) parkedCameraBackoffUntil = performance.now() + 10000;
+    renderPersonBoxes();
     // The most recent frame stays visible until the camera reconnects.
   } finally {
     controller.abort();
@@ -1025,13 +1181,13 @@ function checkParkedCamera(now) {
   const limit = now < parkedCameraBackoffUntil ? 250 : 350;
   if (Math.max(gap, packetAge) <= (telemetryReceived ? limit : 1000)) return;
   parkedCameraBackoffUntil = now + 10000;
-  if (parkedHD) cameraStream?.abort();
+  if (parkedHD) resetCameraStream();
 }
 
 new IntersectionObserver(([entry]) => {
   cameraVisible = entry.isIntersecting;
   if (cameraVisible) connectCamera();
-  else cameraStream?.abort();
+  else resetCameraStream();
 }).observe(element('cameraImage').parentElement);
 
 function connectTelemetry() {
@@ -1092,10 +1248,10 @@ async function refreshRouteTelemetry() {
 
 function checkFreshness() {
   const now = performance.now();
-  if (cameraStream && cameraPreview !== (enabledHere || Boolean(window.waypointNavigation?.isRunning()))) cameraStream.abort();
+  if (cameraStream && cameraPreview !== (enabledHere || Boolean(window.waypointNavigation?.isRunning()))) resetCameraStream();
   if (drivingStream && now - telemetryReceived > 850) {
     cameraBackoffUntil = now + 3000;
-    cameraStream?.abort();
+    resetCameraStream();
   }
   if (cameraReceived && now - cameraReceived > 1600) {
     display('cameraState', now - cameraReceived > 9000 ? 'Last frame' : 'Delayed', 'waiting');
@@ -1111,7 +1267,7 @@ function checkFreshness() {
     display('driveState', 'Link delayed', 'waiting');
     display('driveHint', 'Waiting for fresh motor status.');
   }
-  if (!document.hidden && cameraStream && now - cameraStreamActivity > 5600) cameraStream.abort();
+  if (!document.hidden && cameraStream && now - cameraStreamActivity > 5600) resetCameraStream();
   if (!document.hidden && telemetryStream && now - Math.max(telemetryConnecting, telemetryReceived) > 5200) {
     telemetryStream.close();
     telemetryStream = null;
@@ -1120,7 +1276,7 @@ function checkFreshness() {
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
-    cameraStream?.abort();
+    resetCameraStream();
     driveSocket?.close();
     telemetryStream?.close();
     telemetryStream = null;

@@ -13,13 +13,40 @@ function savedMapPose(tile, position, heading) {
           Math.atan2(Math.sin(direction), Math.cos(direction))];
 }
 
+// Existing dashboard processes require unique snapshot names. A revision
+// references its predecessor so old graphs stay recoverable but appear only once.
+const revisionPrefix = '@botbox-rev:';
+function mapList(data) {
+  if (data.versionedSaves) return data.maps;
+  const entries = new Map(data.maps.map(row => [row.id, row]));
+  const replaced = new Set();
+  const rows = data.maps.map(row => {
+    if (row.backup || !row.name.startsWith(revisionPrefix)) return row;
+    const seen = new Set();
+    let parent = row;
+    while (parent.name.startsWith(revisionPrefix)) {
+      if (seen.has(parent.id)) return row;
+      seen.add(parent.id);
+      const id = parent.name.slice(revisionPrefix.length);
+      parent = entries.get(id);
+      if (!parent || parent.backup || !/^[0-9a-f]{32}$/.test(id)) return row;
+    }
+    replaced.add(row.name.slice(revisionPrefix.length));
+    return {...row, name: parent.name};
+  });
+  return rows.filter(row => !replaced.has(row.id));
+}
+
 function mountSavedMaps() {
   const el = id => document.getElementById(id);
-  const dialog = el('savedMapsDialog'), banner = el('savedMapBanner'), message = el('savedMapMessage');
-  const choice = el('savedMapChoice'), name = el('savedMapName'), save = el('savedMapSave'), load = el('savedMapLoad');
+  const banner = el('savedMapBanner'), pickPose = el('savedMapPickPose');
+  const form = el('savedMapSaveForm'), newMap = el('savedMapNew');
+  const choice = el('savedMapChoice'), name = el('savedMapName'), save = el('savedMapSave');
   const seed = el('savedMapSeed'), hint = el('savedMapSeedHint'), canvas = el('savedMapPreview');
   const seedLoad = el('savedMapSeedLoad'), ctx = canvas.getContext('2d');
   let state = null, available = false, sending = '', feedback = '', querying = false, revision = 0, timer;
+  // Only open the preview in the tab that requested this load.
+  let requestedMap = '', checkingHint = false;
   let chosenSeed = '', preview = null, previewId = '', pendingPreview = false, previewRequest = 0;
   let position = null, heading = null, cursor = null, routeRunning = false, listing = '';
   const access = window.savedMaps = {navigationBlocked: false};
@@ -33,6 +60,39 @@ function mountSavedMaps() {
     return data;
   }
 
+  const stopScan = el('savedMapStop');
+  let scanKey = '', heartbeat;
+  function endScan(cancel = false) {
+    const key = scanKey;
+    scanKey = '';
+    clearInterval(heartbeat);
+    stopScan.hidden = true;
+    if (key && cancel) {
+      void fetch('/api/maps/cancel', {method:'POST', keepalive:true,
+        headers:{'Content-Type':'application/json','X-DemoBot-Map':'1'},
+        body:JSON.stringify({scanKey:key})}).catch(()=>{});
+    }
+  }
+  function startScan(key) {
+    let pending = false;
+    scanKey = key;
+    stopScan.hidden = false;
+    heartbeat = setInterval(async () => {
+      if (scanKey !== key || pending) return;
+      if (document.hidden) { endScan(true); return; }
+      pending = true;
+      try {
+        const reply = await api('/api/maps/heartbeat',{scanKey:key});
+        if (!reply.active && !sending && scanKey === key) endScan();
+      } catch {
+        if (scanKey === key) endScan(true);
+      } finally { pending = false; }
+    }, 200);
+  }
+  stopScan.onclick = () => endScan(true);
+  window.addEventListener('pagehide', () => endScan(true));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) endScan(true); });
+
   function updateAccess(blocked) {
     if (access.navigationBlocked === blocked) return;
     access.navigationBlocked = blocked;
@@ -43,8 +103,10 @@ function mountSavedMaps() {
     ++previewRequest;
     pendingPreview = false;
     previewId = '';
+    preview?.image.close();
     preview = position = heading = cursor = null;
     seed.hidden = true;
+    el('savedMapMode').hidden = true;
   }
 
   function renderPreview() {
@@ -72,7 +134,11 @@ function mountSavedMaps() {
     }
     if (position) point(position, '#78ebca');
     if (cursor) point(cursor, '#f2cb82');
-    hint.textContent = !position ? 'Tap the robot’s center on the saved map.' : !heading ? 'Tap a point ahead of the robot to set its heading.' : 'Check this pose against the live LiDAR scan.';
+    const instruction = !position ? (checkingHint ? 'No match. Tap BotBox’s location again.' : 'Tap where BotBox is.') :
+      !heading ? 'Tap a point straight ahead of BotBox.' : 'Check the position with LiDAR.';
+    if (hint.textContent !== instruction) hint.textContent = instruction;
+    el('savedMapSeedReset').hidden = !position;
+    seedLoad.hidden = !heading;
     seedLoad.disabled = !position || !heading || !available || Boolean(sending) || state?.operation?.state === 'working' || routeRunning;
     el('savedMapSeedReset').disabled = !position;
   }
@@ -84,19 +150,26 @@ function mountSavedMaps() {
     previewId = id;
     pendingPreview = true;
     seed.hidden = false;
+    const mode = el('savedMapMode');
+    mode.textContent = (state.maps.find(m => m.id === id)?.name || 'Map') + ' · Preview';
+    mode.hidden = false;
     canvas.hidden = true;
+    seedLoad.hidden = el('savedMapSeedReset').hidden = true;
     seedLoad.disabled = true;
     el('savedMapSeedReset').disabled = true;
     hint.textContent = 'Loading the saved floor map…';
     try {
       const tile = await api('/api/maps/preview?id=' + encodeURIComponent(id));
-      const image = new Image();
-      image.src = 'data:image/png;base64,' + tile.png;
-      await image.decode();
       if (rev !== previewRequest) return;
-      if (image.naturalWidth !== tile.width || image.naturalHeight !== tile.height ||
-          !Number.isFinite(tile.resolution) || tile.resolution <= 0 || !Array.isArray(tile.origin) ||
+      if (!Number.isFinite(tile.resolution) || tile.resolution <= 0 || !Array.isArray(tile.origin) ||
           tile.origin.length !== 3 || !tile.origin.every(Number.isFinite)) throw new Error('Invalid saved map geometry');
+      const bytes = Uint8Array.from(atob(tile.png), c => c.charCodeAt(0));
+      const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
+      if (rev !== previewRequest) { image.close(); return; }
+      if (image.width !== tile.width || image.height !== tile.height) {
+        image.close();
+        throw new Error('Saved map dimensions do not match');
+      }
       canvas.width = tile.width;
       canvas.height = tile.height;
       canvas.hidden = false;
@@ -111,53 +184,56 @@ function mountSavedMaps() {
     }
   }
 
+  function showForm(open) {
+    form.hidden = !open;
+    newMap.setAttribute('aria-expanded', String(open));
+    if (open) name.focus();
+  }
+
   function render() {
     const op = state?.operation || {};
-    const maps = state?.maps || [];
-    const signature = JSON.stringify(maps.map(m => [m.id, m.name, m.backup, m.savedMs]));
+    const maps = (state?.maps || []).filter(m => !m.backup).sort((a,b) => b.savedMs - a.savedMs);
+    const signature = JSON.stringify(maps.map(m => [m.id, m.name]));
     if (listing !== signature) {
       listing = signature;
-      const selected = choice.value;
-      choice.replaceChildren(...maps.map(m => {
-        const date = Number.isFinite(m.savedMs) ? new Date(m.savedMs).toLocaleString(undefined, {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}) : '';
-        return new Option([m.name, m.backup && 'Backup', date].filter(Boolean).join(' · '), m.id);
-      }));
-      if (!maps.length) choice.add(new Option('No saved maps', ''));
-      if (maps.some(m => m.id === selected)) choice.value = selected;
-      else if (op.state === 'needs_seed' && maps.some(m => m.id === op.id)) choice.value = op.id;
+      const placeholder = new Option(maps.length ? 'Saved maps' : 'No saved maps', '');
+      placeholder.disabled = true;
+      choice.replaceChildren(placeholder, ...maps.map(m => new Option(m.name, m.id)));
+      choice.value = '';
     }
     const busy = Boolean(sending) || op.state === 'working';
-    choice.disabled = busy || !available || !maps.length;
-    save.disabled = busy || !available || routeRunning || !name.value.trim();
-    load.disabled = busy || !available || routeRunning || !choice.value;
-    el('savedMapPickPose').disabled = load.disabled;
+    if (scanKey && available && !busy) endScan();
+    const locked = busy || !available || routeRunning;
+    choice.disabled = locked || !maps.length;
     const active = maps.find(m => m.id === state?.activeId);
-    let text = active ? 'Saved map · ' + active.name : '';
-    let health = '';
-    if (sending === 'load' || (op.action === 'load' && op.state === 'working')) {
-      text = op.state === 'working' && op.message || 'Checking robot position against the saved map…';
-      health = 'waiting';
-    } else if (state?.navigationBlocked) {
-      text = op.message || 'Waiting for a verified map position';
-      health = 'waiting';
-    } else if (op.state === 'needs_seed') {
-      text = 'Map match uncertain · open Saved maps to set the robot pose';
-      health = 'waiting';
-    } else if (active && op.action === 'load' && op.state === 'done' && active.id === op.id) {
-      text = active.name + ' · Position verified on load';
+    newMap.disabled = locked || Boolean(state?.navigationBlocked || (state?.activeId && !active));
+    newMap.title = active ? 'Update ' + active.name : 'Save a new map';
+    if (active && !form.hidden) showForm(false);
+    save.disabled = newMap.disabled || Boolean(active) || !name.value.trim();
+    const target = maps.find(m => m.id === op.id);
+    const uncertain = op.state === 'needs_seed' && target;
+    if (requestedMap && !busy && available) {
+      if (uncertain && op.id === requestedMap && !routeRunning) chosenSeed = requestedMap;
+      requestedMap = '';
     }
-    if (!available && state && (text || state.navigationBlocked)) {
-      text = 'Saved map status delayed';
-      health = 'waiting';
-    }
-    banner.textContent = text;
-    banner.hidden = !text;
-    banner.dataset.state = health;
-    message.textContent = feedback || (!available && !sending ? 'Saved map status unavailable' : '') || (routeRunning ? 'Stop the route to save or load a map.' : op.message) ||
-      (active ? 'Current map · ' + active.name : 'Park BotBox before saving or loading.');
-    message.dataset.state = feedback || op.state === 'error' ? 'fault' : '';
-    if (dialog.open && !busy && choice.value && (choice.value === chosenSeed || (op.state === 'needs_seed' && choice.value === op.id))) {
-      if (!pendingPreview) void getPreview(choice.value);
+    if (chosenSeed && (!uncertain || chosenSeed !== op.id || busy || routeRunning)) chosenSeed = '';
+    pickPose.hidden = !uncertain || busy || Boolean(chosenSeed);
+    if (!pickPose.hidden) pickPose.textContent = 'Locate on ' + target.name;
+    pickPose.disabled = locked;
+    let text = '';
+    if (busy) text = (sending || op.action) === 'save' ? 'Saving map…' :
+      (!sending && op.autoScan && op.message || 'Checking position…');
+    else if (feedback) text = feedback;
+    else if (!available) text = 'Saved maps unavailable';
+    else if (op.state === 'error') text = op.message || 'Map unavailable';
+    else if (uncertain) text = op.scanReason || (chosenSeed ? '' : 'LiDAR couldn’t confirm the position.');
+    else if (state?.navigationBlocked) text = op.message || 'Waiting for position';
+    else if (active) text = active.name + (op.state !== 'done' ? '' :
+      op.action === 'save' ? ' · Saved' : op.action === 'load' ? ' · Position verified' : '');
+    if (banner.textContent !== text) banner.textContent = text;
+    banner.dataset.state = feedback || op.state === 'error' ? 'fault' : state?.navigationBlocked || busy ? 'waiting' : '';
+    if (chosenSeed) {
+      if (!pendingPreview) void getPreview(chosenSeed);
       renderPreview();
     } else if (previewId || !seed.hidden) resetPreview();
   }
@@ -177,7 +253,7 @@ function mountSavedMaps() {
       if (!Array.isArray(data.maps) || !data.operation || typeof data.navigationBlocked !== 'boolean') {
         throw new Error('Invalid saved map status');
       }
-      state = data;
+      state = {...data, maps: mapList(data)};
       available = true;
       updateAccess(Boolean(sending === 'load' || data.navigationBlocked));
     } catch {
@@ -185,12 +261,14 @@ function mountSavedMaps() {
     } finally {
       querying = false;
       render();
-      schedule(generation !== revision ? 0 : (dialog.open || access.navigationBlocked || state?.operation?.state === 'working') ? 1000 : 5000);
+      schedule(generation !== revision ? 0 : (access.navigationBlocked || state?.operation?.state === 'working') ? 1000 : 5000);
     }
   }
 
   async function submit(action, body) {
     if (sending || !available || state?.operation?.state === 'working' || routeRunning) return;
+    requestedMap = '';
+    checkingHint = Boolean(body.seed);
     sending = action;
     chosenSeed = '';
     feedback = '';
@@ -198,11 +276,21 @@ function mountSavedMaps() {
     if (action === 'load') updateAccess(true);
     render();
     try {
+      if (action === 'save' && body.id) {
+        const fresh = await api('/api/maps');
+        const active = mapList(fresh).find(row => !row.backup && row.id === fresh.activeId);
+        if (routeRunning || fresh.navigationBlocked || fresh.operation.state === 'working' ||
+            !active || active.id !== body.id || active.savedMs !== body.savedMs)
+          throw new Error('Map changed · check the map and save again');
+        if (!fresh.versionedSaves) body.name = revisionPrefix + active.id;
+      }
       const reply = await api('/api/maps/' + action, body);
       if (reply.operation && Array.isArray(reply.maps)) state = reply;
       else if (reply.state) state = {...state, operation: reply};
-      if (action === 'save') name.value = '';
+      if (action === 'save') { name.value = ''; showForm(false); }
+      else requestedMap = body.id;
     } catch (error) {
+      endScan(true);
       feedback = error.message;
     } finally {
       sending = '';
@@ -238,24 +326,58 @@ function mountSavedMaps() {
       renderPreview();
     } else pick(cursor);
   };
-  el('savedMapsOpen').onclick = () => { feedback = ''; dialog.showModal(); render(); void refresh(); };
-  el('savedMapsClose').onclick = () => dialog.close();
-  // Map names and pose-picker keys stay inside the modal. Escape still reaches the dashboard Stop shortcut.
-  dialog.addEventListener('keydown', event => { if (event.key !== 'Escape') event.stopPropagation(); });
-  dialog.addEventListener('close', () => { chosenSeed = ''; resetPreview(); });
-  choice.onchange = () => { feedback = ''; chosenSeed = ''; resetPreview(); render(); };
-  el('savedMapPickPose').onclick = () => { if (!load.disabled) { chosenSeed = choice.value; render(); } };
-  name.oninput = render;
-  el('savedMapSaveForm').onsubmit = event => {
-    event.preventDefault();
-    if (!save.disabled) void submit('save', {name: name.value.trim()});
+  // Map input must never activate keyboard driving. Escape still reaches Stop.
+  for (const control of [choice, form, seed]) {
+    control.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') event.stopPropagation();
+    });
+  }
+  choice.onchange = () => {
+    const id = choice.value;
+    // Reset so choosing the same map again retries localization.
+    choice.value = '';
+    if (!id || choice.disabled) return;
+    showForm(false);
+    if (document.hidden) return;
+    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,'0')).join('');
+    startScan(key);
+    void submit('load', {id,scanKey:key});
   };
-  load.onclick = () => { if (!load.disabled) void submit('load', {id: choice.value}); };
+  newMap.onclick = () => {
+    if (newMap.disabled || !state) return;
+    const active = state.maps.find(row => !row.backup && row.id === state.activeId);
+    if (active) return submit('save', {id: active.id, savedMs: active.savedMs});
+    feedback = '';
+    chosenSeed = '';
+    showForm(form.hidden);
+    render();
+  };
+  el('savedMapCancel').onclick = () => { showForm(false); feedback = ''; render(); };
+  pickPose.onclick = () => {
+    if (pickPose.disabled || pickPose.hidden) return;
+    showForm(false);
+    feedback = '';
+    checkingHint = false;
+    chosenSeed = state.operation.id;
+    render();
+  };
+  el('savedMapSeedCancel').onclick = () => { chosenSeed = ''; requestedMap = ''; render(); };
+  name.oninput = render;
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    if (name.value.trim().startsWith(revisionPrefix)) {
+      feedback = 'Choose another map name';
+      render();
+      return;
+    }
+    void submit('save', {name: name.value.trim()});
+  };
   el('savedMapSeedReset').onclick = () => { position = heading = cursor = null; renderPreview(); };
   seedLoad.onclick = () => {
-    if (seedLoad.disabled || !preview || previewId !== choice.value) return;
+    if (seedLoad.disabled || !preview || previewId !== chosenSeed) return;
     const pose = savedMapPose(preview.tile, position, heading);
-    if (pose) void submit('load', {id: choice.value, seed: pose});
+    if (pose) void submit('load', {id: chosenSeed, seed: pose});
   };
   window.addEventListener('demobot-route', ({detail}) => {
     const running = Boolean(detail.running);

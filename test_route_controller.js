@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {createWaypointPlanner, createRouteController} = require('./web/map.js');
+const {createWaypointPlanner, createRouteController, gridFromPixels} = require('./web/map.js');
 const layout = require('./geometry.json');
 
 function fixture(goal = [1, 0], home = null, initialPose = [0, 0, 0]) {
@@ -32,10 +32,10 @@ function fixture(goal = [1, 0], home = null, initialPose = [0, 0, 0]) {
     planner.prepare(map);
     controller.setGridId(map.id, map);
   }
-  function answer() {
+  function answer(result) {
     const q = request;
     request = null;
-    controller.acceptPlan({...planner.plan(q), mapId: q.mapId, generation: q.generation});
+    controller.acceptPlan({...(result ?? planner.plan(q)), mapId: q.mapId, generation: q.generation});
   }
   observe({pose: initialPose});
   controller.start({level: 0, goals: [goal], loopToStart: Boolean(home), first: home ? 1 : 0, startPose: home});
@@ -239,4 +239,91 @@ test('heading jitter alone cannot disguise a blocked forward command', () => {
     f.controller.command();
   }
   assert.match(f.controller.status().reason,/did not advance while driving/);
+});
+
+test('a single missing centimeter inside known free floor permits a home turn on both grid decoders', () => {
+  const width = 660, height = 300;
+  const pose = [0, 0, 0], goal = [-1, 0];
+  const request = {pose, goals: [goal], first: 0, returnIndex: -1, footprint: layout.footprint,
+    radius: Math.max(...layout.footprint.map(p => Math.hypot(...p))) + .055, obstacles: []};
+  for (const channels of [1, 4]) {
+    const raw = new Uint8Array(width * height * channels).fill(177);
+    const at = (x, y) => ((height - y - 1) * width + x) * channels;
+    const plan = () => {
+      const planner = createWaypointPlanner();
+      planner.prepare(gridFromPixels(raw, width, height, {resolution: .01, origin: [-3.3,-1.5,0]}, channels));
+      return planner;
+    };
+    raw[at(359, 124)] = 18;
+    raw[at(328, 109)] = 18;
+    const planner = plan();
+    assert.deepEqual(planner.plan(request).pivotOrigin, [0, 0]);
+    assert.deepEqual(planner.plan(request).legs[0].at(-1), goal);
+    assert.match(planner.plan({...request, obstacles: [[.29, -.26, 0, 'LiDAR']]}).error, /LiDAR/);
+    raw[at(360, 125)] = 18;
+    assert.match(plan().plan(request).error, /unmapped/);
+    raw[at(360, 125)] = 177;
+    raw[at(359, 124)] = 40;
+    assert.match(plan().plan(request).error, /mapped obstacle/);
+  }
+});
+
+test('unknown near an edge, another gap, uncertain terrain, or on a coarser map stays blocked', () => {
+  const w = 60, mid = w * 30 + 30;
+  const pixels = new Uint8Array(w * w).fill(177);
+  const read = (resolution = .01) => gridFromPixels(pixels, w, w, {resolution}, 1);
+  const source = w * 29 + 30;
+  pixels[source] = pixels[w * 59 + 9] = 18;
+  assert.equal(read().free[mid], 1);
+  assert.equal(read().free[9], 0);
+  assert.equal(read(.02).free[mid], 0);
+  for (const value of [18, 40, 165]) {
+    pixels[source + 5] = value;
+    assert.equal(read().unknown[mid], 1);
+  }
+});
+
+test('map updates may move isolated gaps without blocking the pivot, but adjacent gaps remain unknown', () => {
+  const w = 150;
+  const pixels = new Uint8Array(w*w).fill(177);
+  const a = 70*w + 70, b = a + 6;
+  const read = () => gridFromPixels(pixels, w, w, {resolution: .01}, 1);
+  pixels[a] = pixels[b] = 18;
+  assert.equal(read().unknown.some(Boolean), false);
+  pixels[a + 1] = 18;
+  assert.equal(read().unknown.filter(Boolean).length, 3);
+});
+
+test('a coarse cell straddling the turn is checked at 1 cm resolution and replanned on changes', () => {
+  for (const channels of [1, 4]) {
+    const width = 1320, height = 300, geometry = {resolution: .01, origin: [-6.60, -1.50, 0]};
+    const raw = new Uint8Array(width * height * channels).fill(177);
+    const at = (x,y) => ((height - y - 1) * width + x) * channels;
+    const grid = () => gridFromPixels(raw, width, height, geometry, channels);
+    const planner = createWaypointPlanner();
+    const request = {pose: [0,0,0], goals: [[-1,0]], first: 0, returnIndex: -1, footprint: layout.footprint,
+      radius: Math.max(...layout.footprint.map(p => Math.hypot(...p))) + .055, obstacles: []};
+    // The cell starts at 45 cm, but both missing samples are outside the 45.18 cm disk.
+    raw[at(706,150)] = raw[at(707,150)] = 18;
+    const outside = grid();
+    planner.prepare(outside);
+    const result = planner.plan(request);
+    assert(result.legs?.length, result.error);
+    assert.equal(result.usedDetail, true);
+    assert.equal(result.pivotOrigin, null); // the larger alignment disk still intersects
+    const f = fixture([-1,0]);
+    f.controller.setGridId(50, outside);
+    f.answer(result);
+    assert(f.controller.status().legs.length);
+    raw[at(705,150)] = 18;
+    const inside = grid();
+    assert.deepEqual(inside.free, outside.free);
+    f.controller.setGridId(51, inside);
+    assert.equal(f.controller.status().legs.length, 0);
+    planner.prepare(inside);
+    assert.match(planner.plan(request).error, /unmapped/);
+    raw[at(706,150)] = 40;
+    planner.prepare(grid());
+    assert.match(planner.plan(request).error, /mapped obstacle/);
+  }
 });

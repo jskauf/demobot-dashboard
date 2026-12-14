@@ -29,8 +29,10 @@ from smbus2 import SMBus, i2c_msg
 
 from drive_stream import PORT as DRIVE_STREAM_PORT, run_drive_stream
 from map_library import MapLibrary
+from map_sweep import MapSweep, NeedsSeed
 from route_service import RouteService
 from voice_service import VoiceService
+from person_detector import People
 
 ROOT = Path(__file__).resolve().parent
 CAMERA = '/dev/v4l/by-id/usb-Arducam_Technology_Co.__Ltd._Arducam_1080P_Low_Light_UC684-video-index0'
@@ -55,6 +57,7 @@ voice = VoiceService(
     lambda command: forward_motion(command, voice_ack=True),
     lambda: (map_reset['ticket'], map_reset['pending'] or map_library.blocked),
 )
+people = People()
 stop_event = threading.Event()
 ros_token = ''
 ros_channels = []
@@ -110,12 +113,29 @@ def invalidate_loaded_map():
 
 def map_restarted():
     with drive_lock:
+        sweep.cancel()
         voice.cancel('ROS mapping restarted')
         routes.stop('ROS mapping restarted', block_zero=True)
         invalidate_loaded_map()
 
 map_library = MapLibrary(Path.home()/'demobot-maps'/'library', drive_lock, map_snapshot, map_parked,
                          invalidate_loaded_map, map_restarted)
+
+def sweep_inputs():
+    if (stop_event.is_set() or not map_library.loading or routes.proc is not None
+            or voice.status()['enabled'] or sonar_stops or abs(drive_turn_gain-.6) > 1e-6
+            or not scan_speed_ok):
+        raise NeedsSeed('Scan unavailable. Check drive settings, route and voice control.')
+    for channel in channels:
+        if not sample(f'ultrasonic_{channel}',1.25)[1]:
+            raise NeedsSeed('Waiting for fresh distance readings')
+    return telemetry(),sample('gyro',.15)[1],robot_geometry
+
+sweep = MapSweep(drive_lock, sweep_inputs, lambda *args: botdrive(*args),
+                 lambda owner,w: forward_motion({'id':owner,'v':0,'w':w},spin=True),
+                 map_library.operation_update)
+map_library.sweep = sweep
+scan_speed_ok = False
 
 def hardware_process(key, args):
     proc = subprocess.Popen(args, stdout=subprocess.PIPE)
@@ -230,7 +250,8 @@ def read_range(bus, channel):
             raise OSError('Sonar bus unavailable during read')
         return {'state': 'no_echo', 'meters': None}
     if not .02 <= distance <= 4.5:
-        return {'state': 'out_of_range', 'meters': None}
+        return {'state': 'out_of_range', 'meters': None,
+                'limit': 'near' if distance < .02 else 'far', 'raw_um': int.from_bytes(bytes(message), 'big')}
     return {'state': 'live', 'meters': distance}
 
 def close_echo(reading):
@@ -403,15 +424,18 @@ def botdrive(path, data=None):
         return 503, {'error': 'Drive service unreachable'}
 
 
-def forward_motion(data, route_token=None, *, voice_ack=False):
+def forward_motion(data, route_token=None, *, voice_ack=False, spin=False):
     global last_web_motion
     with drive_lock:
         moving = bool(data['v'] or data['w'])
-        if moving and (map_library.loading or ((route_token is not None or voice_ack) and map_library.blocked)):
+        if spin:
+            if (not sweep.started or not map_library.loading or data['v'] != 0 or data['w'] not in (0,-.25,-.5)):
+                return 409, {'error':'Scan stopped'}
+        elif moving and (map_library.loading or ((route_token is not None or voice_ack) and map_library.blocked)):
             return 409, {'error': 'Wait for map localization'}
         if route_token is not None and not routes.valid_command(route_token, data['id'], moving):
             return 409, {'error': 'The onboard route has ended'}
-        if moving and route_token is None and not voice_ack:
+        if moving and route_token is None and not voice_ack and not spin:
             voice.cancel('Manual control')
         linear = data['v']
         yaw = -2 * drive_turn_gain * data['w'] / robot_geometry['wheel_track_m']
@@ -430,7 +454,7 @@ def forward_motion(data, route_token=None, *, voice_ack=False):
             if status.get('armed'):
                 last_web_motion = (time.monotonic(), linear, yaw)
             if moving:
-                if route_token is None and not voice_ack:
+                if route_token is None and not voice_ack and not spin:
                     routes.stop('Manual control', block_zero=True)
                 report_sonar(None)
         return code, status
@@ -569,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 self.close_connection = True
 
-    def stream(self, content_type, encoded=False):
+    def stream(self, content_type, encoded=False, with_people=False):
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 24 * 1024)
         self.connection.settimeout(3)
@@ -578,6 +602,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', content_type)
         self.send_header('Transfer-Encoding', 'chunked')
         self.send_header('Connection', 'close')
+        if with_people:
+            self.send_header('X-BotBox-People', '1')
         if encoded:
             self.send_header('Content-Encoding', 'gzip')
             self.send_header('Vary', 'Accept-Encoding')
@@ -598,7 +624,8 @@ class Handler(BaseHTTPRequestHandler):
             stop_event.wait(.075)
 
     def stream_camera(self, driving):
-        self.stream('application/octet-stream')
+        with_people = self.headers.get('X-BotBox-People') == '1'
+        self.stream('application/octet-stream', with_people=with_people)
         sent_id = 0
         next_frame = last_write = 0
         interval = .15 if driving else .067
@@ -612,6 +639,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     frame_id, frame = sample('camera')
                 if frame and frame_id != sent_id:
+                    # Always ship boxes and the exact input JPEG together.
+                    if with_people:
+                        boxes = people.boxes(frame)
+                        frame = struct.pack('!H', len(boxes)) + boxes + frame
                     self.write_chunk(struct.pack('!II', frame_id, len(frame)) + frame)
                     sent_id = frame_id
                     next_frame = now + max(interval, len(frame) / bytes_per_second)
@@ -678,6 +709,8 @@ class Handler(BaseHTTPRequestHandler):
                         output = BytesIO()
                         source.save(output, format='JPEG', quality=52)
                         frame = output.getvalue()
+                if self.headers.get('X-BotBox-People') == '1':
+                    headers['X-Person-Boxes'] = people.boxes(frame).decode('ascii')
                 self.send(200, frame, 'image/jpeg', headers)
         elif self.path == '/api/odometry-input':
             _, wheels = sample('drive_status', .55)
@@ -718,6 +751,30 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(400, {'error': 'Invalid map or pose'})
             return
 
+        if self.path in ('/api/maps/heartbeat', '/api/maps/cancel'):
+            if not self.valid_origin('X-DemoBot-Map'):
+                self.send(403, {'error':'Invalid dashboard origin'})
+                return
+            try:
+                n = int(self.headers.get('Content-Length', 0))
+                if not 0 < n <= 128:
+                    raise ValueError
+                key = json.loads(self.rfile.read(n))['scanKey']
+                if not isinstance(key,str) or not re.fullmatch('[0-9a-f]{32}',key):
+                    raise ValueError
+            except (TypeError,KeyError,ValueError):
+                self.send(400, {'error':'Invalid key'})
+                return
+            with drive_lock:
+                if self.path.endswith('/cancel'):
+                    if sweep.key == key:
+                        sweep.cancel()
+                    active = False
+                else:
+                    active = sweep.beat(key)
+            self.send(200, {'active':active})
+            return
+
         if self.path in ('/api/maps/save', '/api/maps/load'):
             if not self.valid_origin('X-DemoBot-Map'):
                 self.send(403, {'error': 'Open the dashboard directly to manage maps'})
@@ -755,6 +812,13 @@ class Handler(BaseHTTPRequestHandler):
                         if self.path == '/api/route/start' and map_library.blocked:
                             self.send(409, {'error': 'Verify the loaded map position before starting a route'})
                             return
+                        if self.path == '/api/route/start' and 'homeTicket' in data:
+                            _, current = sample('map_pose', .75)
+                            if (map_reset['pending'] or data['homeTicket'] != map_reset['ticket']
+                                    or not current or not current.get('home') or current['home_ticket'] != map_reset['ticket']
+                                    or data.get('goals') != [current['home']]):
+                                self.send(409, {'error': 'Home changed · check the map again'})
+                                return
                         voice.cancel('Route controlled manually')
                         response = (routes.operator_stop(botdrive) if self.path == '/api/route/stop'
                                     else routes.start(data, botdrive))
@@ -838,6 +902,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send(*forward_motion(command, token))
             return
         with drive_lock:
+            if action == 'speed' and sweep.key:
+                self.send(409, {'error':'Stop the scan first'})
+                return
             if action == 'arm':
                 if map_library.loading or (data.get('voice') is True and map_library.blocked):
                     self.send(409, {'error': 'Wait for map localization'})
@@ -853,6 +920,7 @@ class Handler(BaseHTTPRequestHandler):
                         return
                 command['dashboard'] = True
             if action == 'stop':
+                sweep.cancel()
                 voice.cancel('Drive stopped', forget_arm=True)
             elif action == 'speed':
                 voice.cancel('Drive speed changed')
@@ -918,6 +986,8 @@ class Handler(BaseHTTPRequestHandler):
         points = data.get('trajectory')
         if points is not None:
             self.check_trajectory(points)
+        # A saved graph also contains earlier runs. Anchor home only after localization.
+        verified = not map_library.blocked
         with lock:
             pending = map_reset['ticket'] if map_reset['pending'] else 0
             reset_succeeded = False
@@ -939,6 +1009,10 @@ class Handler(BaseHTTPRequestHandler):
                     record('trajectory', points)
                 if tile is not None:
                     record('map', tile)
+                home = previous.get('home') if previous.get('home_ticket') == current_ticket else None
+                if home is None and verified and 'map' in samples and pose and info['wheels_online']:
+                    home = pose[:2]
+                info.update(home=home, home_ticket=current_ticket)
                 record('map_pose', info)
             reply = {'reset': pending, 'ticket': current_ticket, 'has_trajectory': 'trajectory' in samples,
                      'has_map': 'map' in samples}
@@ -979,9 +1053,11 @@ def main():
     ros_token = (ROOT / 'ros-token').read_text().strip()
     ros_channels = list(json.loads((ROOT / 'ros-topics.json').read_text()).values())
     robot_geometry = json.loads((ROOT / 'geometry.json').read_text())
+    global scan_speed_ok
     drive_config = Path.home() / 'botdrive/config.json'
     if drive_config.exists():
         config = json.loads(drive_config.read_text())
+        scan_speed_ok = config.get('speed_levels_rpm',[20])[0] == 20
         drive_turn_gain = config.get('turn_gain', .6) * (-1 if config.get('swap_turn') else 1)
     servers = [DashboardServer((address, args.port), Handler) for address in (args.listen or ['127.0.0.1'])]
     for server in servers:
@@ -998,6 +1074,8 @@ def main():
         signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
         signal.signal(signal.SIGINT, lambda *_: stop_event.set())
         stop_event.wait()
+        people.close()
+        sweep.cancel()
         voice.cancel('Dashboard shutting down', forget_arm=True)
         routes.stop('Dashboard shutting down')
         for server in servers:
