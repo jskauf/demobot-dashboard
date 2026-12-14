@@ -1,0 +1,181 @@
+'use strict';
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const source = require('node:fs').readFileSync(require.resolve('./web/map.js'), 'utf8');
+const layout = require('./geometry.json');
+
+async function fixture({blocked = false, armed = true, legacy = false, finishedMap = null} = {}) {
+  const controls = {}, events = {}, starts = [], stopped = [];
+  function element(id) {
+    return controls[id] ??= {
+      dataset: {}, setAttribute(name, value) { this[name] = value; }, getAttribute(name) { return this[name]; },
+      querySelector() {}, setPointerCapture() {},
+      addEventListener(name, action, options) { this[name] = action; this[name + 'Options'] = options; },
+      getBoundingClientRect: () => ({width: 500, height: 500, left: 10, top: 30}),
+      getContext: () => ({drawImage() {}, getImageData: () => ({
+        data: new Uint8Array(200 * 200 * 4).fill(blocked ? 18 : 220),
+      })}),
+    };
+  }
+  if (legacy) element('comeHome').dataset.homeSession = '[77,1,1.1,0.5]';
+  const emit = (name, detail) => events['demobot-' + name]({detail});
+  const context = {
+    document: {getElementById: element, createElement: element, readyState: 'complete'},
+    performance: {now: () => 5000}, requestAnimationFrame() {}, ResizeObserver: class { observe() {} },
+    addEventListener(name, action) { events[name] = action; }, dispatchEvent() {}, CustomEvent: class {},
+    Worker: class {
+      constructor() {
+        this.self = {postMessage: data => this.onmessage({data})};
+        vm.runInNewContext(source, {self: this.self});
+      }
+      postMessage(data) { this.self.onmessage({data}); }
+    },
+    setTimeout, clearTimeout, AbortSignal, atob, Blob, console,
+    createImageBitmap: async () => ({width: 200, height: 200, close() {}}),
+    fetch: async url => ({ok: true, json: async () => ({
+      '/api/layout': layout, '/api/odometry-input': {gyro: {epoch: 77}},
+      '/api/map': {id: 5, width: 200, height: 200, origin: [-2,-2,0], resolution: .02, png: ''},
+    })[url]}),
+    canDrive: () => armed, drive: {level: 0, rpm: [0,0]}, sentMotion: false,
+    stopPending: false, heldDirections: () => new Set(), savedMaps: {navigationBlocked: false},
+    robotRoute: {
+      start(options) {
+        starts.push(JSON.parse(JSON.stringify(options)));
+        emit('route', {...options, running: true, routeId: 'home', legs: [options.goals]});
+      },
+      stop() { stopped.push(true); emit('route', {running: false, routeId: 'home', reason: 'Stopped'}); },
+    },
+  };
+  context.window = context;
+  vm.runInNewContext(source, context);
+  const tick = (mapping = {}) => emit('telemetry', {
+    clock_ms: 1000, lidar: {points: []}, drive: context.drive, ultrasonic: {},
+    mapping: {id: 5, pose: [0,0,0], odom_pose: [finishedMap === 3 ? .102 : .4,0,0], pose_stamp_ms: 990, wheels_online: true, reset: {ticket: 1},
+      ...legacy ? {} : {home: [1,0], home_ticket: 1}, ...mapping},
+  });
+  const finished = {running: false, routeId: 'finished', goals: [[0,1]], loopToStart: true,
+    mapId: finishedMap, pose: [0,0,0], odomPose: [0.1,0,0], nextGoal: 2, startPose: [0,0,0], reason: 'Returned to start'};
+  if (finishedMap) emit('route', finished);
+  for (let i = 0; i < 3; i++) { tick(); await new Promise(setImmediate); }
+  emit('route', finishedMap ? finished : {running: false, routeId: 'draft', goals: [[0,1]], loopToStart: true});
+  return {context, tick, emit, controls, starts, stopped, events};
+}
+
+test('home uses the mapping origin and preserves the loop draft and stop command', async () => {
+  const {context, controls, starts, stopped} = await fixture();
+  assert.equal(controls.comeHome.disabled, false);
+  await controls.comeHome.onclick();
+  assert.deepEqual(starts, [{goals: [[1,0]], first: 0, loopToStart: false, level: 0, startPose: [0,0,0], homeTicket: 1}]);
+  assert.equal(controls.comeHome.disabled, true);
+  await controls.comeHome.onclick();
+  assert.equal(starts.length, 1);
+  await controls.routeStop.onclick();
+  assert.equal(stopped.length, 1);
+  const selection = context.waypointNavigation.voiceSelection();
+  assert.equal(selection.loopToStart, true);
+  assert.equal(JSON.stringify(selection.options.goals), '[[0,1]]');
+});
+test('no motion request if disarmed or the planner cannot find a path', async () => {
+  for (const setup of [{armed: false}, {blocked: true}]) {
+    const {controls, starts} = await fixture(setup);
+    await controls.comeHome.onclick();
+    assert.match(controls.routeStatus.textContent, setup.blocked ? /unmapped/ : /Arm web/);
+    assert.equal(starts.length, 0);
+  }
+});
+test('home cannot carry over a map change, missing pose or unverified map', async () => {
+  const {context, controls, tick, starts} = await fixture();
+  for (const state of [{pose: null}, {wheels_online: false}, {pose: [1,0,0]}, {reset: {ticket: 2}}]) {
+    tick(state);
+    assert.equal(controls.comeHome.disabled, true);
+    await controls.comeHome.onclick();
+  }
+  context.savedMaps.navigationBlocked = true;
+  tick();
+  await controls.comeHome.onclick();
+  assert.equal(starts.length, 0);
+});
+test('a map change during the voice handoff cancels dispatch', async () => {
+  const {context, tick, controls, starts} = await fixture();
+  context.robotVoice = {revokeMotion: () => {tick({reset: {ticket: 2}}); return true; }, discardDraft() {}};
+  await controls.comeHome.onclick();
+  assert.equal(starts.length, 0);
+});
+test('running pre-upgrade dashboard uses the scoped starting location', async () => {
+  const {controls, starts} = await fixture({legacy: true});
+  await controls.comeHome.onclick();
+  assert.deepEqual(starts[0].goals, [[1.1,0.5]]);
+});
+
+async function gestureFixture() {
+  const {controls, context, events} = await fixture();
+  const map = controls.slamMap;
+  await controls.waypointClear.onclick();
+  controls.waypointEdit.onclick();
+  const point = (name, pointerId, clientX, clientY) =>
+    map[name]({button: 0, pointerId, clientX, clientY, preventDefault() {}});
+  const selection = () => context.waypointNavigation.voiceSelection();
+  async function readPoint(x, y) {
+    point('pointerdown', 1, x, y);
+    await point('pointerup', 1, x, y);
+    const goal = selection().options.goals[0];
+    await controls.waypointClear.onclick();
+    return goal;
+  }
+  return {map, controls, events, point, selection, readPoint};
+}
+
+test('wheel zoom stays local to the canvas and preserves the point under the cursor', async () => {
+  const {map, events, controls, readPoint} = await gestureFixture();
+  assert.equal(events.wheel, undefined);
+  assert.equal(map.wheelOptions.passive, false);
+  const before = await readPoint(340, 340);
+  let prevented = false;
+  controls.mapFollow.onclick();
+  map.wheel({clientX: 340, clientY: 340, deltaX: 0, deltaY: -140, deltaMode: 0,
+    preventDefault() { prevented = true; }});
+  assert(prevented);
+  assert.equal(controls.mapFollow['aria-pressed'], 'false');
+  const after = await readPoint(340, 340);
+  assert(Math.hypot(before[0] - after[0], before[1] - after[1]) < 1e-6);
+  const center = await readPoint(260, 280);
+  assert(Math.abs(center[0]) > 0.1 && Math.abs(center[0]) < Math.abs(before[0]));
+});
+
+test('pinch, drag, and canceled touches never create waypoints, and panning survives button zoom', async () => {
+  const {point, controls, selection, readPoint} = await gestureFixture();
+  point('pointerdown', 1, 210, 280);
+  point('pointerdown', 2, 310, 280);
+  point('pointermove', 1, 160, 280);
+  point('pointermove', 2, 360, 280);
+  point('pointerup', 2, 360, 280);
+  point('pointermove', 1, 200, 300);
+  point('pointerup', 1, 200, 300);
+  point('pointerdown', 3, 250, 260);
+  point('pointercancel', 3, 250, 260);
+  assert.equal(selection().count, 0);
+  const center = await readPoint(260, 280);
+  assert(Math.abs(center[0] - 20 / 226) < 1e-6);
+  assert(Math.abs(center[1] - 40 / 226) < 1e-6);
+  controls.mapZoomOut.onclick();
+  assert.deepEqual(await readPoint(260, 280), center);
+});
+
+test('horizontal two-finger swipe pans without zooming', async () => {
+  const {map, readPoint} = await gestureFixture();
+  map.wheel({clientX: 260, clientY: 280, deltaX: 55, deltaY: 0, deltaMode: 0, preventDefault() {}});
+  const center = await readPoint(260, 280);
+  assert(Math.abs(center[1] + 55 / 113) < 1e-6);
+});
+
+test('a completed loop received before telemetry restores markers only on its own map and stays stopped', async () => {
+  for (const finishedMap of [5, 4, 3]) {
+    const {context, controls, starts} = await fixture({finishedMap});
+    assert.equal(context.waypointNavigation.voiceSelection().count, finishedMap === 4 ? 0 : 1);
+    assert.equal(context.waypointNavigation.voiceSelection().options, null);
+    assert.equal(controls.routeStart.disabled, true);
+    assert.equal(controls.routeStop.disabled, true);
+    assert.equal(starts.length, 0);
+  }
+});

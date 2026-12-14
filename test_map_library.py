@@ -50,6 +50,48 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(new.blocked)
         self.assertEqual(new.rows()[0]['name'], 'Main floor')
 
+    def test_updates_keep_one_name_and_retain_original_graph(self):
+        original = self.start('save', {'name':'Floor'})['id']
+        previous = self.library.rows()[0]
+        old_request = {'id':original, 'savedMs':previous['savedMs']}
+        self.assertEqual(self.library.begin('save', dict(old_request, savedMs=-1))[0],409)
+        for n in range(2):
+            self.snapshot.return_value = ({'png':str(n)}, {'pose':[0,0,0]}, {'id':1}, {})
+            latest = self.start('save', {'id':previous['id'], 'savedMs':previous['savedMs']})
+            self.assertEqual(latest['state'],'done',latest)
+            previous, = self.library.rows()
+            self.assertEqual((previous['id'],previous['name']), (latest['id'],'Floor'))
+            self.assertEqual(self.open().selected_id,latest['id'])
+            self.assertEqual(self.library.preview(latest['id']),{'png':str(n)})
+            self.assertEqual(self.library.begin('save',old_request)[0],409)
+        self.assertEqual(self.library.preview(original),{'png':'grid'})
+
+    def test_legacy_revisions_survive_restart(self):
+        original = self.start('save', {'name':'Floor'})['id']
+        latest = original
+        for _ in range(2):
+            path, _ = self.library.save('@botbox-rev:'+latest)
+            latest = path.name
+        self.library.write_json(self.library.selection,{'id':latest})
+        reopened = self.open()
+        row, = reopened.status()['maps']
+        self.assertEqual((row['name'],row['id']),('Floor',latest))
+        self.assertEqual(reopened.selected_id,latest)
+
+    def test_update_failure_preserves_previous_map(self):
+        original = self.start('save', {'name':'Floor'})['id']
+        previous = self.library.rows()[0]
+        write = self.library.write_json
+        def fail_selection(path, data):
+            if path == self.library.selection:
+                raise OSError('Disk full')
+            write(path,data)
+        self.library.write_json = fail_selection
+        result = self.start('save', {'id':original, 'savedMs':previous['savedMs']})
+        self.assertEqual(result['state'],'error')
+        self.assertEqual(self.open().selected_id,original)
+        self.assertEqual(self.library.rows(),[previous])
+
     def test_unsaved_partial_graph_is_never_listed(self):
         self.library.ros = Mock(return_value={'ok':True})
         self.assertEqual(self.start('save',{'name':'Floor'})['state'],'error')

@@ -21,8 +21,9 @@ function createWaypointPlanner() {
       s = Math.sin(map.origin[2]);
     return [map.origin[0] + c * x - s * y, map.origin[1] + s * x + c * y];
   }
-  function prepare(input) {
+  function prepare(input, followOnly = false) {
     map = input;
+    if (followOnly) return; // Direct checks read native occupancy, never the A* cost grid.
     const { width: w, height: h, free } = map;
     clearance = new Float32Array(w * h);
     for (let y = 0; y < h; y++)
@@ -53,8 +54,8 @@ function createWaypointPlanner() {
   function plan(request) {
     const { width: w, height: h, step } = map;
     const radius = request.radius / step;
-    const open = Uint8Array.from(clearance, (d) => d > radius * 1.083 + 0.71);
-    for (const obstacle of [...request.obstacles, ...(request.remembered || [])]) {
+    const open = request.directOnly ? null : Uint8Array.from(clearance, (d) => d > radius * 1.083 + 0.71);
+    if (!request.directOnly) for (const obstacle of [...request.obstacles, ...(request.remembered || [])]) {
       const [cx, cy] = cell(obstacle);
       const inflation = Math.max(radius, (obstacle[2] || 0) / step) + 1;
       const r = Math.ceil(inflation);
@@ -164,6 +165,24 @@ function createWaypointPlanner() {
       reachable = closed;
       return null;
     }
+    // A coarse planning cell can straddle the pivot disk. For unknown pixels,
+    // check each native square against the disk, including its nearest edge.
+    // Obstacles and the search grid retain their full conservative inflation.
+    let usedDetail = false;
+    function unknownInDisk(mask, x, y, gx, gy, cells) {
+      const n = map.detail || 1;
+      if (n === 1) return true;
+      const cx = (gx - x) * n, cy = (gy - y) * n;
+      for (let bit = 0; mask; bit++, mask >>>= 1) {
+        if (!(mask & 1)) continue;
+        const u = bit % n, v = Math.floor(bit / n);
+        const dx = Math.max(u - cx, cx - u - 1, 0);
+        const dy = Math.max(v - cy, cy - v - 1, 0);
+        if (dx * dx + dy * dy <= (cells * n) ** 2) return true;
+      }
+      usedDetail = true;
+      return false;
+    }
     // Check the physical turning circle at the real coordinates, including occupied cell edges.
     function blocker(point, extra = 0) {
       const r = request.radius + extra;
@@ -183,7 +202,8 @@ function createWaypointPlanner() {
           const dx = Math.max(x - gx, gx - x - 1, 0), dy = Math.max(y - gy, gy - y - 1, 0);
           if (dx * dx + dy * dy > cells * cells) continue;
           const i = index([x, y]);
-          if (i < 0 || map.unknown?.[i]) unmapped = true;
+          if (i < 0) unmapped = true;
+          else if (map.unknown?.[i]) unmapped ||= unknownInDisk(map.unknown[i], x, y, gx, gy, cells);
           else if (!map.free[i]) return 'a mapped obstacle is inside the turning circle';
         }
       }
@@ -228,7 +248,7 @@ function createWaypointPlanner() {
       const length = Math.hypot(bx - ax, by - ay);
       if (length < 0.02 / step) return false;
       const ux = (bx - ax) / length, uy = (by - ay) / length;
-      const pad = 0.031;
+      const pad = request.directOnly ? .055 : .031;
       const back = (Math.min(...request.footprint.map(p => p[0])) - pad) / step;
       const front = length + (Math.max(...request.footprint.map(p => p[0])) + pad) / step;
       const side = (Math.max(...request.footprint.map(p => Math.abs(p[1]))) + pad) / step;
@@ -242,6 +262,11 @@ function createWaypointPlanner() {
           const i = index([x, y]);
           if (i >= 0 && map.free[i]) continue;
           const dx = x + 0.5 - mx, dy = y + 0.5 - my;
+          // The rectangular sweep has square rear corners that extend past
+          // the padded chassis radius. A cell wholly behind the axle and
+          // outside that radius only gets farther away on a straight move.
+          if (request.directOnly && (x+.5-ax)*ux + (y+.5-ay)*uy + cellProjection < 0 &&
+              (Math.hypot(x+.5-ax,y+.5-ay)-Math.SQRT1_2)*step > request.radius) continue;
           if (Math.abs(dx * ux + dy * uy) <= half + cellProjection &&
               Math.abs(dy * ux - dx * uy) <= side + cellProjection) return false;
         }
@@ -254,6 +279,55 @@ function createWaypointPlanner() {
         if (hit[2] && Math.hypot(along - Math.max(0, Math.min(length, along)), across) * step <= hit[2]) return false;
       }
       return true;
+    }
+    if (request.directOnly) {
+      // A moving turn needs its own swept-area grant. Straight and pivot
+      // permissions remain mutually exclusive when that area is tight.
+      const origin = request.pose.slice(), aim = request.aim;
+      const ahead = d => robotPoint(d,0,origin);
+      const grant = (kind,d=0) => ({legs:[[ahead(d)]],straight:[true], usedDetail,
+        adjusted:[], followStep:{kind,origin,d,aim}, pivotOrigin:kind==='center'?origin.slice(0,2):null});
+      const budget = request.advance;
+      if (![-1,0,1].includes(aim) || !Number.isFinite(budget) || budget<0 || budget>.85)
+        return {error:'Invalid follow plan'};
+      // Include the same pivot drift allowance at prospective turning points.
+      const turnBlock = point => {
+        const reason = blocker(point,.03);
+        if (reason) return reason;
+        if (request.remembered?.some(hit=>distance(hit,point)<=Math.max(request.radius+.03,hit[2]||0)))
+          return 'recent LiDAR return';
+        return '';
+      };
+      const clear = d => straightCorridor(origin,ahead(d+.13));
+      // Cover every steering direction. Reserve 8 cm of center travel
+      // and the same 13 cm stopping allowance as a straight approach.
+      const sweep = .08 + .13;
+      if (request.tracking && !blocker(origin,sweep) &&
+          ![...request.obstacles,...(request.remembered || [])].some(hit =>
+            distance(origin,hit) <= request.radius+sweep+(hit[2]||0)))
+        return grant('track',.08);
+      if (aim) {
+        const blocked = turnBlock(origin);
+        if (!blocked) return grant('center');
+        const source = blocked.includes('unmapped') ? 'unmapped space' :
+          blocked.includes('mapped obstacle') ? 'mapped obstacle' : 'LiDAR';
+        // Only approach a confirmed, forward target. The stopping point must
+        // itself have room for a complete pivot. No detours or reverse.
+        if (request.allowApproach) {
+          for (let i=0;i<=22;i++) {
+            const d = .10+i*.025;
+            if (turnBlock(ahead(d))) continue;
+            if (!clear(d)) return {error:'Path blocked · no clear approach'};
+            // The room to turn must fit before the following gap, with
+            // extra distance to settle. Remain stationary if it doesn't.
+            if (budget < d+.12) return grant('wait');
+            return grant('advance',d);
+          }
+        }
+        return {error:'Turn blocked · '+source};
+      }
+      if (budget < .10 || !clear(budget)) return {error:'Path blocked · straight ahead'};
+      return grant('forward',budget);
     }
     let start = endpoint(request.pose);
     let segmentStart = request.pose;
@@ -321,7 +395,7 @@ function createWaypointPlanner() {
       }
       if (!path) {
         const reason = goal.reason ? label + ' needs a clear stopping spot · ' + goal.reason : 'No clear route to ' + (returning ? 'start' : label.toLowerCase()) + '.';
-        if (returning && legs.length) return { legs, straight, pivotOrigin, adjusted, pendingReturn: reason };
+        if (returning && legs.length) return { legs, straight, pivotOrigin, usedDetail, adjusted, pendingReturn: reason };
         return { error: reason };
       }
       const leg = path.slice(1, -1).map(world);
@@ -333,7 +407,7 @@ function createWaypointPlanner() {
       segmentStart = destination;
       start = goal;
     }
-    return { legs, straight, pivotOrigin, adjusted };
+    return { legs, straight, pivotOrigin, usedDetail, adjusted };
   }
   return {prepare, plan};
 }
@@ -379,21 +453,41 @@ function gridFromPixels(pixels, imageWidth, imageHeight, geometry, channels = 4)
   const width = Math.floor(imageWidth / stride),
     height = Math.floor(imageHeight / stride);
   const free = new Uint8Array(width * height).fill(1);
-  const unknown = new Uint8Array(width * height);
+  // Keep native unknown locations within each planning cell. The dashboard
+  // accepts images up to 2048 px (at most 4x4 samples per cell).
+  const detail = geometry.resolution === 0.01 && stride <= 4 ? stride : 1;
+  const unknown = new Uint16Array(width * height);
+  // Only interpolate isolated 1 cm pinholes surrounded by 5 cm of fully free
+  // cells. Inspect raw samples so a cluster can never disappear in stages.
+  function isolatedGap(x, y, offset) {
+    const border = 5;
+    if (geometry.resolution !== 0.01 || x < border || y < border ||
+        x + border >= imageWidth || y + border >= imageHeight) return false;
+    if (pixels[offset - channels] !== 177 || pixels[offset + channels] !== 177) return false;
+    for (let dy = -border; dy <= border; dy++) {
+      const row = offset + dy * imageWidth * channels;
+      for (let dx = -border; dx <= border; dx++) {
+        if ((dx || dy) && pixels[row + dx * channels] !== 177) return false;
+      }
+    }
+    return true;
+  }
   for (let y = 0; y < height * stride; y++)
     for (let x = 0; x < width * stride; x++) {
       // The dashboard palette maps known free cells to light grey and unknown cells to dark blue.
-      const red = pixels[((imageHeight - y - 1) * imageWidth + x) * channels];
-      if (red >= 155) continue;
+      const offset = ((imageHeight - y - 1) * imageWidth + x) * channels;
+      const red = pixels[offset];
+      if (red >= 155 || (red === 18 && isolatedGap(x, y, offset))) continue;
       const i = Math.floor(y / stride) * width + Math.floor(x / stride);
       if (red === 18) {
-        if (free[i]) unknown[i] = 1;
+        // Occupied pixels always win, regardless of scan order.
+        if (free[i] || unknown[i]) unknown[i] |= 1 << ((y % detail) * detail + x % detail);
       } else {
         unknown[i] = 0;
       }
       free[i] = 0;
     }
-  return {id: geometry.id, origin: geometry.origin, step: geometry.resolution * stride, width, height, free, unknown};
+  return {id: geometry.id, origin: geometry.origin, step: geometry.resolution * stride, width, height, free, unknown, detail};
 }
 
 // Every previously free cell in the conservative swept envelope must remain free.
@@ -433,10 +527,12 @@ function legClearanceUnchanged(previous, next, pose, leg, radius) {
   return true;
 }
 
-function createRouteController({requestPlan, now = () => performance.now(), wallClock = () => Date.now()}) {
+function createRouteController({requestPlan, directOnly = false, now = () => performance.now(), wallClock = () => Date.now()}) {
   let running = false, goals = [], legs = [], nextGoal = 0, loopToStart = false, startPose = null, routeLevel = 0;
   let sensorData = null, layout = null, pose = null, bodyHits = [], obstacles = [], resetTicket = null;
   let mapId = null, generation = 0, pending = false, planningAt = -Infinity, plannedAt = -Infinity;
+  let usedDetail = false;
+  let followStep = null;
   let straightLeg = false, pivotOrigin = null, planMessage = '', planError = '', guardMessage = '';
   let lastHealthyAt = 0, updatedAt = -Infinity, lastProgress = null;
   let aligningStart = false, recapturingStart = false, arrivalStamp = null, arrivalSince = 0;
@@ -481,10 +577,19 @@ function createRouteController({requestPlan, now = () => performance.now(), wall
     invalidateRoute();
     planRoute();
   }
+  function retarget(goal) {
+    if (!running || !directOnly || !Array.isArray(goal) || goal.length !== 2 || !goal.every(Number.isFinite))
+      throw new Error('Invalid follow target');
+    goals = [goal.slice()];
+    invalidateRoute();
+    planRoute();
+  }
   function setGridId(id, nextGrid) {
     if (mapId === id) return;
     if (mapId !== null && id < mapId) stopRoute('Route stopped · map restarted');
-    const carry = running && layout && now() - plannedAt <= 1200 && !holdReason && legs.length &&
+    // A coarse free-cell comparison cannot detect changes within a mixed cell.
+    // Require a new plan if turning clearance depended on native pixels.
+    const carry = running && !usedDetail && layout && now() - plannedAt <= 1200 && !holdReason && legs.length &&
       legClearanceUnchanged(grid, nextGrid, pose, legs[0], Math.max(...layout.footprint.map(p => Math.hypot(...p))) + 0.055);
     mapId = id;
     grid = nextGrid;
@@ -519,6 +624,7 @@ function createRouteController({requestPlan, now = () => performance.now(), wall
     generation++;
     pending = false;
     awaitingReplan = false;
+    followStep = null;
     legs = [];
     planError = '';
     plannedAt = -Infinity;
@@ -534,7 +640,7 @@ function createRouteController({requestPlan, now = () => performance.now(), wall
       !goals.length ||
       nextGoal >= targets.length ||
       pending ||
-      now() - planningAt < 200
+      now() - planningAt < (directOnly ? 110 : 200)
     )
       return;
     pending = true;
@@ -548,7 +654,7 @@ function createRouteController({requestPlan, now = () => performance.now(), wall
     }
     const radius = Math.max(...layout.footprint.map(([x, y]) => Math.hypot(x, y))) + 0.055;
     requestPlan({
-      generation,
+      directOnly, generation,
       mapId,
       pose,
       goals: targets.slice(nextGoal),
@@ -567,6 +673,8 @@ function createRouteController({requestPlan, now = () => performance.now(), wall
     legs = data.legs || [];
     straightLeg = data.straight?.[0] === true;
     pivotOrigin = data.pivotOrigin;
+    followStep = data.followStep || null;
+    usedDetail = data.usedDetail === true;
     plannedAt = planningAt; // Freshness starts with the pose and scan used to request this plan.
     planError = data.error || '';
     planMessage = planError || (loopToStart && nextGoal === goals.length ? 'Returning to start' : 'Navigating to waypoint ' + (nextGoal + 1) + ' of ' + goals.length);
@@ -617,7 +725,51 @@ function createRouteController({requestPlan, now = () => performance.now(), wall
     lastProgress = {at: tick, pose: pose.slice(), mode, threshold, direction: -Math.sign(w)};
     return [v, w];
   }
-  function command() {
+  function followCommand(intent) {
+    function hold(reason) {
+      lastProgress = null;
+      guardMessage = reason;
+      return [0,0];
+    }
+    const wait = 'Holding · waiting for a fresh route';
+    if (planError) return hold(planError);
+    if (!intent || !followStep || !legs.length || now()-plannedAt > 365) return hold(wait);
+    const {kind,origin,d,aim} = followStep;
+    const steer = intent.aim ? -intent.aim * Math.min(intent.tracking ? .38 : .24,
+      Math.max(.16,Math.abs(intent.error)*(intent.tracking ? 1.45 : 1.1))) : 0;
+    if (kind === 'track' && intent.tracking) {
+      if (distance(pose,origin) > .055 || now()-plannedAt > 280) return hold(wait);
+      const radius = Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055+.13;
+      if (bodyHits.some(p=>Math.hypot(...p)<radius)) return hold('Turn blocked · LiDAR');
+      const v = intent.allowApproach && intent.advance >= .17 ?
+        Math.min(.52, intent.advance, .52-.8*Math.abs(steer)) : 0;
+      if (!v && !steer) return hold(wait);
+      guardMessage = '';
+      return checkedMotion(v,steer);
+    }
+    if (aim !== intent.aim) return hold(wait);
+    guardMessage = '';
+    if (kind === 'wait') return hold('Waiting for turning room');
+    if (kind === 'center') {
+      if (!aim || !pivotOrigin || distance(pose,pivotOrigin) > .03) return hold(wait);
+      if (bodyHits.some(p => Math.hypot(...p) < Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055))
+        return hold('Turn blocked · LiDAR');
+      return checkedMotion(0,steer);
+    }
+    if (kind !== 'forward' && kind !== 'advance') return hold(wait);
+    if (kind === 'advance' && (!intent.allowApproach || !aim || intent.advance < .17)) return hold(wait);
+    if (kind === 'forward' && aim) return hold(wait);
+    const dx=pose[0]-origin[0],dy=pose[1]-origin[1], c=Math.cos(origin[2]),s=Math.sin(origin[2]);
+    const progress=dx*c+dy*s;
+    if (Math.abs(angleDiff(pose[2],origin[2])) > .025 || Math.abs(dy*c-dx*s) > .015 ||
+        progress < -.015 || progress >= d-.045 || intent.advance < .10) return hold(wait);
+    if (bodyHits.some(([x,y])=>x>.1 && x<.42 && Math.abs(y)<.28))
+      return hold('Path blocked · LiDAR ahead');
+    // Forward permission is never steering permission, even if the person
+    // changes direction while this reply is in flight.
+    return checkedMotion(Math.min(kind==='advance' ? .32 : .52,Math.max(.22,Math.min(d-progress,intent.advance)*1.9)),0);
+  }
+  function command(intent) {
     if (!running) return null;
     const drive = sensorData?.drive;
     if (drive && (!drive.armed || drive.estop || drive.fault || drive.level !== routeLevel)) {
@@ -661,6 +813,7 @@ function createRouteController({requestPlan, now = () => performance.now(), wall
       planRoute();
     }
     lastHealthyAt = now();
+    if (directOnly) return followCommand(intent);
     const returning = loopToStart && nextGoal === goals.length;
     const homeDistance = returning ? distance(pose, startPose) : Infinity;
     const atStart = homeDistance <= 0.05;
@@ -745,8 +898,8 @@ function createRouteController({requestPlan, now = () => performance.now(), wall
     const forward = Math.abs(angle) > 0.16 ? Math.min(approach, 0.22 / speedRatio) : approach;
     return checkedMotion(Math.min(0.58, forward), -angle * 0.75 / speedRatio);
   }
-  return {start, update, setGridId, acceptPlan, command, stop: stopRoute, status: () => ({
-    running, reason: guardMessage || planMessage, nextGoal, legs, goals, loopToStart, startPose,
+  return {start, retarget, update, setGridId, acceptPlan, command, stop: stopRoute, status: () => ({
+    running, maneuver:followStep?.kind, reason: guardMessage || planMessage, nextGoal, legs, goals, loopToStart, startPose,
     rpmStampMs: sensorData?.drive?.rpm_stamp_ms ?? null,
     rpmSampleId: sensorData?.drive?.rpm_sample_id ?? null,
     rpmAgeMs: Number.isFinite(sensorData?.drive?.rpm_stamp_ms) ? Math.round(wallClock() - sensorData.drive.rpm_stamp_ms) : null,
@@ -764,13 +917,13 @@ function createRouteController({requestPlan, now = () => performance.now(), wall
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = {createWaypointPlanner, createRouteController, gridFromPixels};
+  module.exports = {createPersonFollower, personProjection, ankleClusters, locatePeople, cameraPeople, smoothPeople, getPeopleMap, createWaypointPlanner, createRouteController, gridFromPixels};
 } else if (!globalThis.BOTBOX_ROUTE_LIBRARY && typeof document === 'undefined') {
   const planner = createWaypointPlanner();
   let currentId;
   self.onmessage = ({data}) => {
     if (data.map) { planner.prepare(data.map); currentId = data.map.id; }
-    else if (data.mapId === currentId) self.postMessage({...planner.plan(data), generation: data.generation, mapId: currentId});
+    else if (data.mapId === currentId) self.postMessage({...planner.plan(data), generation: data.generation, mapId: currentId, homeCheck: data.homeCheck, personPlan:data.personPlan});
   };
 } else if (!globalThis.BOTBOX_ROUTE_LIBRARY)
   (() => {
@@ -797,13 +950,17 @@ if (typeof module !== 'undefined' && module.exports) {
     let wantedTrail = 0;
     let loadingTrail = false;
     let lastTrailAttempt = -Infinity;
-    let drag = null;
+    const pointers = new Map();
+    let tap = null, manualView = false, fitScale = scale;
     let resetTicket = 0;
     let resetRequest = false;
     const resetButton = find('mapReset');
 
     const planner = new Worker('/map.js');
     let routeRequest = false, routeLink = false, latestRouteId = null;
+    const homeButton = find('comeHome');
+    let home = null, homeCheck = null, homeSequence = 0, homeTrip = null;
+    let telemetryAt = -Infinity;
     const loopButton = find('loopToStart');
     let loopToStart = false;
     let startPose = null;
@@ -826,11 +983,182 @@ if (typeof module !== 'undefined' && module.exports) {
     let mapBounds = null,
       zoomBias = 1;
     const now = () => performance.now();
+    const followButton = find('followPerson');
+    // Direct Follow checks are bounded local footprint tests. Run them
+    // on the current grid in this tick, leaving global A* on the worker.
+    const localFollow = createWaypointPlanner();
+    const follower = createPersonFollower({
+      now, wallClock: () => routePacketAge(0),
+      requestPlan: q => {
+        if (!tile || q.mapId !== tile.id) throw new Error('Map changed');
+        follower.acceptPlan({...localFollow.plan(q),generation:q.generation,mapId:q.mapId});
+      }
+    });
+    const following = () => follower.status().active;
+    let followMessage = '', pendingFollow = null, focusPaused = false;
+    window.addEventListener('demobot-armed', () => { followMessage = ''; routeControls(); });
+    function followUI() {
+      if (!followButton) return;
+      const active = following();
+      const caption = active ? 'Stop following' : 'Follow person';
+      if (followButton.textContent !== caption) followButton.textContent = caption;
+      followButton.setAttribute('aria-pressed', String(active));
+      followButton.title = active ? 'Stop following immediately' : 'Follow the first person in view on Medium';
+      if (active) {
+        homeButton.disabled = run.disabled = edit.disabled = loopButton.disabled = resetButton.disabled = true;
+        cancel.disabled = false;
+        routeStatus.textContent = follower.status().reason;
+      } else if (followMessage && !running) routeStatus.textContent = followMessage;
+    }
+    function finishFollowing(message, brake = true) {
+      if (pendingFollow) {
+        pendingFollow = null;
+        followButton.disabled = false;
+        followMessage = message;
+        followUI();
+      }
+      if (!followButton || followButton.getAttribute('aria-pressed') !== 'true') return;
+      focusPaused = false;
+      follower.stop(message);
+      followMessage = message;
+      followButton.setAttribute('aria-pressed','false');
+      if (brake) window.followDrive?.brake();
+      routeControls();
+      redraw();
+    }
+    function followIssue() {
+      if (running || routeRequest || !routeLink) return 'Wait for an idle route';
+      if (editing) return 'Finish editing waypoints first';
+      if (!peopleVisible || document.hidden) return 'Keep the map visible';
+      if (resetRequest || !layout || !peopleLocalized(tile?.id))
+        return 'Waiting for map position';
+      return '';
+    }
+    if (followButton) followButton.onclick = async () => {
+      if (pendingFollow) return;
+      if (following()) return finishFollowing('Following stopped');
+      const issue = followIssue() || window.followDrive?.issue(true);
+      if (issue || !window.followDrive) {
+        followMessage = issue || 'Drive unavailable';
+        followUI();
+        return;
+      }
+      try {
+        followMessage = '';
+        if (sensorData.drive.level !== 1) {
+          const token = pendingFollow = {};
+          followButton.disabled = true;
+          try {
+            await window.followDrive.medium();
+            for(let i=0;i<12 && token===pendingFollow && sensorData.drive.level!==1;i++)
+              await new Promise(resolve=>setTimeout(resolve,40));
+            if (token!==pendingFollow) return;
+            const error = followIssue() || window.followDrive.issue(true);
+            if (error || sensorData.drive.level!==1) throw new Error(error || 'Medium unavailable');
+          } finally {
+            if (token===pendingFollow) pendingFollow = null;
+            followButton.disabled = false;
+          }
+        }
+        follower.start(sensorData, layout, tile.id);
+        if (!following()) throw new Error(follower.status().reason);
+        peopleEnabled = true;
+        peopleToggle.setAttribute('aria-pressed','true');
+        peopleRequest?.abort();
+        peopleRequest = null;
+        feed.last = feed.camera = null;
+        feed.lastFrame = null;
+        syncPeople();
+        followUI();
+      } catch (e) {
+        follower.stop();
+        followMessage = e.message;
+        followUI();
+      }
+    };
+    window.addEventListener('focus', () => {
+      if (!focusPaused) return;
+      focusPaused = false;
+      peopleRequest?.abort();
+      peopleRequest = null;
+      feed.last = feed.camera = null;
+      syncPeople();
+    });
+    window.personFollow = {
+      pauseForFocus() {
+        if (pendingFollow) finishFollowing('Start cancelled');
+        if (!following()) return;
+        focusPaused = true;
+        follower.miss();
+        window.followDrive.brake();
+        peopleRequest?.abort();
+        peopleRequest = null;
+        routeStatus.textContent = 'Paused · return to dashboard';
+      },
+      active: following,
+      cancel: finishFollowing,
+      command() {
+        if (!following()) return null;
+        const issue = followIssue();
+        if (issue) { finishFollowing(issue,false); return null; }
+        if (focusPaused) follower.miss();
+        const motion = follower.command();
+        const state = follower.status();
+        if (!motion || !state.active) { finishFollowing(state.reason,false); return null; }
+        if (focusPaused) {
+          routeStatus.textContent = 'Paused · return to dashboard';
+          return {v:0,w:0,stamp:state.stamp};
+        }
+        if (routeStatus.textContent !== state.reason) routeStatus.textContent = state.reason;
+        return {v:motion[0],w:motion[1],stamp:state.stamp};
+      },
+    };
+
     function routeTargets() {
       const start = startPose || pose;
       return loopToStart && goals.length && start ? [...goals, start] : goals;
     }
+    // During a rolling upgrade the existing process has no home field. Only trust
+    // the deployment snapshot for its original odometry session and reset ticket.
+    let legacyEpoch = null, legacyAttempt = -Infinity;
+    function legacyHome(mapping) {
+      if (!homeButton.dataset.homeSession || !Number.isInteger(resetTicket)) return;
+      if (legacyEpoch === null) {
+        if (now() - legacyAttempt < 2500) return;
+        legacyAttempt = now();
+        fetch('/api/odometry-input', {cache: 'no-store', signal: AbortSignal.timeout(2000)})
+          .then(r => r.json()).then(data => { legacyEpoch = data.gyro?.epoch ?? null; }).catch(() => {});
+        return;
+      }
+      const [epoch, ticket, x, y] = JSON.parse(homeButton.dataset.homeSession);
+      if (epoch !== legacyEpoch || resetTicket < ticket || !mapping.id || !tracked || !wheelsOnline ||
+          mapping.reset?.pending || window.savedMaps?.navigationBlocked) return;
+      if (resetTicket === ticket) {
+        home = [x, y];
+        return;
+      }
+      const key = 'botbox.home.' + epoch + '.' + resetTicket;
+      try {
+        const saved = JSON.parse(localStorage.getItem(key));
+        if (Array.isArray(saved) && saved.length === 2 && saved.every(Number.isFinite)) home = saved;
+        else if (drive?.rpm?.every(rpm => rpm === 0)) {
+          home = pose.slice(0, 2);
+          localStorage.setItem(key, JSON.stringify(home));
+        }
+      } catch { /* Storage can be unavailable in private windows. */ }
+    }
+    function homeIssue() {
+      if (!home || !tracked || !tile || !layout || !wheelsOnline || !routeLink ||
+          window.savedMaps?.navigationBlocked || resetRequest || sensorData?.mapping?.reset?.pending)
+        return 'Waiting for a verified position';
+      if (running) return 'Stop the current route first';
+      if (distance(pose, home) < 0.15) return 'Already home';
+      return '';
+    }
     function routeControls() {
+      const issue = homeIssue();
+      homeButton.disabled = Boolean(issue) || routeRequest;
+      homeButton.title = issue || 'Return to where mapping started · ' + distance(pose, home).toFixed(1) + ' m away';
       run.disabled = Boolean(window.savedMaps?.navigationBlocked) || !routeLink || routeRequest || running || !legs.length || nextGoal >= routeTargets().length || !tracked;
       const level = sensorData?.drive?.level;
       run.textContent = ['Start route · Slow', 'Start route · Medium', 'Start route · Fast'][level] ?? 'Start route';
@@ -845,8 +1173,9 @@ if (typeof module !== 'undefined' && module.exports) {
         routeStatus.textContent = 'Route status unavailable · last update: ' + (guardMessage || 'Navigating');
       } else {
         routeStatus.textContent = sensorData?.ultrasonic_stop || guardMessage || planMessage ||
-          (editing ? 'Tap explored floor to add waypoints.' : 'No waypoints');
+          (editing ? 'Tap explored floor to add waypoints.' : issue === 'Already home' ? issue : 'No waypoints');
       }
+      followUI();
     }
     function invalidateRoute() {
       generation++;
@@ -865,6 +1194,10 @@ if (typeof module !== 'undefined' && module.exports) {
       invalidateRoute();
       routeControls();
     }
+    function requestPlan(options) {
+      const radius = Math.max(...layout.footprint.map(([x, y]) => Math.hypot(x, y))) + 0.055;
+      planner.postMessage({mapId: tile.id, pose, obstacles, remembered: [], radius, footprint: layout.footprint, ...options});
+    }
     function planRoute() {
       const targets = routeTargets();
       if (
@@ -881,21 +1214,17 @@ if (typeof module !== 'undefined' && module.exports) {
         return;
       pending = true;
       planningAt = now();
-      const radius = Math.max(...layout.footprint.map(([x, y]) => Math.hypot(x, y))) + 0.055;
-      planner.postMessage({
-        generation,
-        mapId: tile.id,
-        pose,
-        goals: targets.slice(nextGoal),
-        first: nextGoal,
-        returnIndex: loopToStart ? goals.length : -1,
-        obstacles,
-        remembered: [],
-        radius,
-        footprint: layout.footprint,
-      });
+      requestPlan({generation, goals: targets.slice(nextGoal), first: nextGoal, returnIndex: loopToStart ? goals.length : -1});
     }
     planner.onmessage = ({ data }) => {
+      if (data.personPlan) {
+        follower.acceptPlan(data);
+        return;
+      }
+      if (data.homeCheck) {
+        if (homeCheck?.id === data.homeCheck) homeCheck.resolve(data);
+        return;
+      }
       if (running || data.generation !== generation || data.mapId !== tile?.id) return;
       pending = false;
       legs = data.legs || [];
@@ -906,6 +1235,7 @@ if (typeof module !== 'undefined' && module.exports) {
       redraw();
     };
     planner.onerror = () => {
+      finishFollowing('Planner unavailable');
       if (running) return;
       invalidateRoute();
       planMessage = 'Planner unavailable';
@@ -919,7 +1249,9 @@ if (typeof module !== 'undefined' && module.exports) {
       context.drawImage(image, 0, 0);
       const pixels = context.getImageData(0, 0, image.width, image.height).data;
       const map = gridFromPixels(pixels, image.width, image.height, geometry);
-      planner.postMessage({map}, [map.free.buffer, map.unknown.buffer]);
+      localFollow.prepare(map,true);
+      planner.postMessage({map});
+      if (following()) follower.setGrid(geometry.id);
       if (!running) {
         invalidateRoute();
         planRoute();
@@ -934,6 +1266,7 @@ if (typeof module !== 'undefined' && module.exports) {
       window.dispatchEvent(new CustomEvent('demobot-lidar-view', {detail: hits.polar}));
     }
     async function cancelRoute(reason) {
+      if (following()) return finishFollowing('Following stopped');
       try {
         await window.robotRoute.stop(typeof reason === 'string' ? reason : 'Route stopped');
       } catch (error) {
@@ -965,13 +1298,35 @@ if (typeof module !== 'undefined' && module.exports) {
       isRunning: () => running,
       hasRoute: () => routeTargets().length > nextGoal,
     };
-    window.addEventListener('demobot-map-access', routeControls);
+    window.addEventListener('demobot-map-access', () => {
+      if (window.savedMaps?.navigationBlocked) finishFollowing('Map unavailable');
+      routeControls();
+    });
     window.addEventListener('demobot-route-link', ({detail}) => {
       routeLink = detail.available;
+      if (!routeLink) finishFollowing('Route status unavailable');
       routeControls();
     });
     window.addEventListener('demobot-route', ({detail: state}) => {
       routeLink = true;
+      if (state.running) followMessage = '';
+      if (state.running) finishFollowing('Route active');
+      // A finished route can arrive before the first map packet on refresh.
+      // Wait for a matching map before restoring its markers. Leave it complete.
+      const finished = !state.running && state.goals?.length &&
+        state.nextGoal >= state.goals.length + Number(Boolean(state.loopToStart));
+      if (!running && finished && state.mapId && state.routeId !== latestRouteId) {
+        const mapping = sensorData?.mapping;
+        if (!mapping?.id || !mapping.pose || mapping.reset?.pending) return;
+        // SLAM can publish another grid as the wheels settle. Confirm the same
+        // stopped pose independently in the map and odometry frames.
+        const samePose = (a, b) => a && b && distance(a, b) < 0.05 && Math.abs(angleDiff(a[2], b[2])) < 0.1;
+        const settled = samePose(mapping.pose, state.pose) && samePose(mapping.odom_pose, state.odomPose);
+        if (mapping.id !== state.mapId && !settled) {
+          latestRouteId = state.routeId;
+          return;
+        }
+      }
       const unseen = state.routeId && state.routeId !== latestRouteId;
       if (state.routeId) latestRouteId = state.routeId;
       if (!state.running && !running && !(unseen && !editing && !goals.length && state.goals?.length)) {
@@ -979,6 +1334,21 @@ if (typeof module !== 'undefined' && module.exports) {
         return;
       }
       if (state.running && !running) invalidateRoute();
+      // Keep the operator's waypoint selection separate from the temporary trip home.
+      if (homeTrip && !homeTrip.id && state.running && !state.loopToStart &&
+          state.goals?.length === 1 && distance(state.goals[0], homeTrip.target) < 0.001)
+        homeTrip.id = state.routeId;
+      if (homeTrip?.id && state.routeId === homeTrip.id && !state.running) {
+        running = false;
+        ({goals, nextGoal, loopToStart, startPose} = homeTrip);
+        homeTrip = null;
+        guardMessage = state.reason?.startsWith('Arrived') ? 'Arrived home' : state.reason || 'Route stopped';
+        invalidateRoute();
+        planRoute();
+        routeControls();
+        redraw();
+        return;
+      }
       running = state.running;
       editing = false;
       if (Array.isArray(state.goals)) goals = state.goals;
@@ -987,6 +1357,7 @@ if (typeof module !== 'undefined' && module.exports) {
       loopToStart = Boolean(state.loopToStart);
       startPose = state.startPose || null;
       guardMessage = state.reason || (running ? 'Navigating' : 'Route stopped');
+      if (homeTrip?.id && running) guardMessage = 'Coming home · ' + guardMessage;
       if (!running) { invalidateRoute(); planRoute(); }
       routeControls();
       redraw();
@@ -1004,6 +1375,7 @@ if (typeof module !== 'undefined' && module.exports) {
       redraw();
     };
     edit.onclick = () => {
+      followMessage = '';
       editing = !editing;
       guardMessage = '';
       routeControls();
@@ -1028,6 +1400,50 @@ if (typeof module !== 'undefined' && module.exports) {
       redraw();
     };
     cancel.onclick = cancelRoute;
+    homeButton.onclick = async () => {
+      if (routeRequest || homeIssue()) return;
+      const ticket = resetTicket, target = home.slice(), level = drive?.level;
+      const checkReady = () => {
+        const issue = homeIssue();
+        if (issue) throw new Error(issue);
+        if (ticket !== resetTicket || distance(home, target) > 0.001) throw new Error('Home changed · try again');
+        if (!canDrive() || stopPending) throw new Error('Arm web controls to come home.');
+        if (sentMotion || heldDirections().size || drive.rpm?.length !== 2 || !drive.rpm.every(rpm => rpm === 0))
+          throw new Error('Park BotBox before coming home.');
+        if (![0, 1, 2].includes(level) || drive.level !== level) throw new Error('Check drive speed.');
+        if (!Number.isFinite(sensorData.mapping.pose_stamp_ms) || now() - telemetryAt > 600 || sensorData.clock_ms - sensorData.mapping.pose_stamp_ms > 600)
+          throw new Error('Waiting for a fresh position.');
+      };
+      routeRequest = true;
+      guardMessage = 'Checking route home…';
+      routeControls();
+      let timeout;
+      try {
+        checkReady();
+        const result = await new Promise((resolve, reject) => {
+          homeCheck = {id: ++homeSequence, resolve};
+          timeout = setTimeout(() => reject(new Error('Home check timed out · try again')), 2500);
+          requestPlan({homeCheck: homeCheck.id, goals: [target], first: 0, returnIndex: -1});
+        });
+        if (!result.legs?.length) throw new Error(result.error || 'No clear route home');
+        if (distance(result.legs[0].at(-1), target) > 0.1) throw new Error('Home is blocked · clear the starting spot');
+        if (result.mapId !== tile?.id) throw new Error('Map changed · try again');
+        checkReady();
+        if (window.robotVoice && !await window.robotVoice.revokeMotion()) throw new Error('Voice selection is still active');
+        checkReady();
+        homeTrip = {target, goals, nextGoal, loopToStart, startPose};
+        await window.robotRoute.start({goals: [target], first: 0, loopToStart: false, level,
+          startPose: pose.slice(), homeTicket: ticket});
+      } catch (error) {
+        if (!homeTrip?.id) homeTrip = null;
+        guardMessage = error.message;
+      } finally {
+        clearTimeout(timeout);
+        homeCheck = null;
+        routeRequest = false;
+        routeControls();
+      }
+    };
     run.onclick = async () => {
       if (window.savedMaps?.navigationBlocked || !routeLink || running || routeRequest || !legs.length) return;
       if (!canDrive()) {
@@ -1054,6 +1470,22 @@ if (typeof module !== 'undefined' && module.exports) {
         routeControls();
       }
     };
+    function drawHome(width, height) {
+      if (!home || !tile || window.savedMaps?.navigationBlocked) return;
+      const [x, y] = screen(...home, width, height);
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#101b23';
+      ctx.fillStyle = '#78ebca';
+      ctx.beginPath();
+      ctx.arc(0, 0, 11, 0, 2 * Math.PI);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#101b23';
+      ctx.fill(new Path2D('M-7 0 L0 -6 L7 0 H5 V5 H1.5 V1 H-1.5 V5 H-5 V0 Z'));
+      ctx.restore();
+    }
     function drawRoute(width, height) {
       if (!pose || !goals.length) return;
       ctx.save();
@@ -1099,7 +1531,7 @@ if (typeof module !== 'undefined' && module.exports) {
       ctx.restore();
     }
     function frameMap() {
-      if (!mapBounds) return;
+      if (!mapBounds || manualView) return;
       const { width, height } = canvas.getBoundingClientRect();
       if (!width || !height) return;
       const [x0, y0, x1, y1] = mapBounds;
@@ -1108,10 +1540,8 @@ if (typeof module !== 'undefined' && module.exports) {
       center.y = following ? pose[1] : (y0 + y1) / 2;
       const rangeX = 2 * Math.max(x1 - center.x, center.x - x0, 0.5),
         rangeY = 2 * Math.max(y1 - center.y, center.y - y0, 0.5);
-      scale = Math.max(
-        0.1,
-        Math.min(260, Math.min((width - 48) / rangeY, (height - 48) / rangeX) * zoomBias),
-      );
+      fitScale = Math.max(0.1, Math.min((width - 48) / rangeY, (height - 48) / rangeX));
+      scale = Math.min(260, fitScale * zoomBias);
     }
     function expandMap(tile) {
       const w = tile.width * tile.resolution,
@@ -1133,7 +1563,7 @@ if (typeof module !== 'undefined' && module.exports) {
       }
       const grew = !mapBounds || next.some((v, i) => Math.abs(v - mapBounds[i]) > 0.015);
       mapBounds = next;
-      if (grew && !drag) frameMap();
+      if (grew) frameMap();
     }
 
     function screen(x, y, width, height) {
@@ -1198,6 +1628,151 @@ if (typeof module !== 'undefined' && module.exports) {
         if (x >= 0 && y >= 0 && x <= width && y <= height) ctx.fillRect(x - 1, y - 1, 2, 2);
       }
       ctx.globalAlpha = 1;
+    }
+
+    // People are a display layer only. Their coordinates are already in the map frame.
+    const peopleToggle = find('mapPeople'), peopleStatus = find('mapPeopleStatus');
+    let peopleVisible = false, peopleEnabled = false, people = null;
+    let peopleRequest = null, peopleTimer, peopleExpiry;
+    const peopleActive = () => peopleEnabled && peopleVisible && !document.hidden;
+    const feed = {history:[], last:null, camera:null, lastFrame:null};
+    window.addEventListener('botbox-person-frame', ({detail}) => {
+      if (!peopleActive()) return;
+      feed.camera = detail;
+      if (following() && !peopleRequest && detail.frame > (feed.lastFrame || 0)) {
+        clearTimeout(peopleTimer);
+        void pollPeople();
+      }
+    });
+    function peopleLocalized(id) {
+      const mapping = sensorData?.mapping;
+      const poseAge = sensorData?.clock_ms - mapping?.pose_stamp_ms + (now() - telemetryAt);
+      return id > 0 && tile && tracked && wheelsOnline && !window.savedMaps?.navigationBlocked &&
+        !resetRequest && !mapping?.reset?.pending && mapping?.id && poseAge >= -200 && poseAge < 600 &&
+        (id === mapping.id || id === tile.id);
+    }
+    function showPeople(message, sample = null) {
+      clearTimeout(peopleExpiry);
+      people = sample;
+      peopleStatus.hidden = !message;
+      if (peopleStatus.textContent !== message) peopleStatus.textContent = message;
+      peopleStatus.dataset.dots = String(Boolean(sample?.points.length));
+      if (sample) {
+        peopleExpiry = setTimeout(() => showPeople('People · Delayed'), sample.expires - now());
+      }
+      redraw();
+    }
+    async function pollPeople() {
+      if (!peopleActive() || peopleRequest) return;
+      const started = now(), ticket = resetTicket;
+      let retrySoon = false;
+      const request = peopleRequest = new AbortController();
+      const timeout = setTimeout(() => request.abort(), following() ? 350 : 1200);
+      try {
+        const {state, points, mapId, ageMs, stamp, oldest, raw, boxCount} = await getPeopleMap(request.signal, feed, layout);
+        if (request !== peopleRequest || !peopleActive() || ticket !== resetTicket) return;
+        if (following() && !focusPaused && state !== 'unchanged') {
+          if (state === 'unlocalized') follower.stop('Position lost');
+          else if ((state === 'ok' || raw?.length || (state === 'missed' && boxCount === 0)) && peopleLocalized(mapId))
+            follower.observe(points,stamp,oldest,raw,boxCount);
+          else follower.miss();
+          if (!following()) finishFollowing(follower.status().reason);
+          else if (follower.status().paused) window.followDrive?.brake();
+        }
+        retrySoon = state === 'unchanged';
+        if (retrySoon || state === 'missed') return;
+        if (state !== 'ok') {
+          const messages = {checking:'Checking…', uncertain: 'Location uncertain', unlocalized: 'Waiting for position', calibrating: 'Calibrating'};
+          showPeople('People · ' + (messages[state] || 'Unavailable'));
+          return;
+        }
+        if (!peopleLocalized(mapId)) return showPeople('People · Waiting for position');
+        // Include request latency in the age budget. Expire even if the next fetch stalls.
+        const expires = started + 500 - ageMs;
+        if (!Number.isFinite(ageMs) || ageMs < 0 || expires <= now()) return showPeople('People · Delayed');
+        if (!Array.isArray(points) || !points.every(p => p && Number.isFinite(p.x) &&
+            Number.isFinite(p.y) && Number.isFinite(p.radius) && p.radius > 0)) {
+          return showPeople('People · Location uncertain');
+        }
+        const label = points.length === 1 ? '1 person' : points.length + ' people';
+        showPeople(points.length ? label + ' · Estimated' : 'No people located', {points, mapId, expires});
+      } catch {
+        if (request === peopleRequest) {
+          if (following()) {
+            follower.miss();
+            window.followDrive?.brake();
+            if (!following()) finishFollowing(follower.status().reason);
+          }
+          showPeople('People · Unavailable');
+        }
+      } finally {
+        clearTimeout(timeout);
+        if (request === peopleRequest) {
+          peopleRequest = null;
+          if (peopleActive()) {
+            const newFrame = feed.camera?.frame > (feed.lastFrame || 0) && routePacketAge(feed.camera.boxes.poseMs) < 240;
+            const delay = following() && (retrySoon || newFrame) ? 35 : Math.max(0, (following() ? 145 : 180) - (now() - started));
+            peopleTimer = setTimeout(pollPeople, delay);
+          }
+        }
+      }
+    }
+    function syncPeople() {
+      clearTimeout(peopleTimer);
+      if (!peopleActive()) {
+        finishFollowing('Map hidden');
+        feed.history.length = 0;
+        feed.camera = feed.last = feed.lastFrame = null;
+        peopleRequest?.abort();
+        peopleRequest = null;
+        showPeople('');
+      } else {
+        if (!people) showPeople('People · Checking…');
+        void pollPeople();
+      }
+    }
+    if (peopleToggle && peopleStatus && typeof IntersectionObserver !== 'undefined') {
+      peopleToggle.onclick = () => {
+        peopleEnabled = !peopleEnabled;
+        peopleToggle.setAttribute('aria-pressed', String(peopleEnabled));
+        syncPeople();
+      };
+      new IntersectionObserver(([entry]) => {
+        peopleVisible = entry.isIntersecting;
+        syncPeople();
+      }).observe(canvas);
+      document.addEventListener('visibilitychange', syncPeople);
+    }
+    function drawPeople(width, height) {
+      if (!people || !peopleActive()) return;
+      if (now() >= people.expires) return showPeople('People · Delayed');
+      if (!peopleLocalized(people.mapId)) return showPeople('People · Waiting for position');
+      ctx.save();
+      for (const point of people.points) {
+        const [x, y] = screen(point.x, point.y, width, height);
+        ctx.beginPath();
+        ctx.arc(x, y, Math.max(8, point.radius * scale), 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(240, 31, 161, .20)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(193, 22, 128, .65)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.beginPath();
+        if (follower.status().target === point) {
+          ctx.arc(x, y, 10, 0, Math.PI*2);
+          ctx.strokeStyle = '#581137';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.beginPath();
+        }
+        ctx.arc(x, y, 5, 0, Math.PI * 2);
+        ctx.fillStyle = '#ff6dca';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#39162e';
+        ctx.stroke();
+      }
+      ctx.restore();
     }
 
     function shortLabel(sensor, reading) {
@@ -1327,6 +1902,7 @@ if (typeof module !== 'undefined' && module.exports) {
       drawTile(width, height);
       drawTrail(width, height);
       drawRoute(width, height);
+      drawHome(width, height);
       if (layout) {
         const robot = pose || [0, 0, 0];
         if (tracked) drawScan(robot, width, height);
@@ -1334,6 +1910,7 @@ if (typeof module !== 'undefined' && module.exports) {
         const labels = drawSonar(robot, width, height);
         drawLabels(labels, width, height);
       }
+      drawPeople(width, height);
       const ruler = scale > 120 ? 0.5 : scale < 45 ? 2 : 1;
       ctx.fillStyle = '#101b23';
       ctx.fillRect(9, height - 27, ruler * scale + 18, 20);
@@ -1352,65 +1929,122 @@ if (typeof module !== 'undefined' && module.exports) {
 
     function setFollow(on) {
       follow.setAttribute('aria-pressed', String(on));
-      if (on && pose) frameMap();
+      if (on) {
+        manualView = false;
+        frameMap();
+      }
       redraw();
     }
 
+    // Screen axes are swapped on the LiDAR canvas. Preserve the point under the
+    // pointer or pinch midpoint while changing scale and applying translation.
+    function mapPoint(bounds, x, y) {
+      return [
+        center.x + (bounds.top + bounds.height / 2 - y) / scale,
+        center.y + (bounds.left + bounds.width / 2 - x) / scale,
+      ];
+    }
     function zoom(factor) {
-      zoomBias = Math.max(0.3, Math.min(6, zoomBias * factor));
-      frameMap();
+      const min = Math.max(0.1, Math.min(260, fitScale * 0.3));
+      const max = Math.max(min, Math.min(260, fitScale * 6));
+      scale = Math.max(min, Math.min(max, scale * factor));
+      zoomBias = scale / fitScale;
       redraw();
+    }
+    function moveView(from, to, factor = 1) {
+      const bounds = canvas.getBoundingClientRect();
+      const anchor = mapPoint(bounds, from.x, from.y);
+      manualView = true;
+      if (follow.getAttribute('aria-pressed') === 'true') setFollow(false);
+      zoom(factor);
+      const point = mapPoint(bounds, to.x, to.y);
+      center.x += anchor[0] - point[0];
+      center.y += anchor[1] - point[1];
     }
 
     find('mapZoomOut').onclick = () => zoom(1 / 1.3);
     find('mapZoomIn').onclick = () => zoom(1.3);
     follow.onclick = () => setFollow(follow.getAttribute('aria-pressed') !== 'true');
-    canvas.addEventListener('pointerdown', async (event) => {
-      if (event.button !== 0) return;
-      if (editing) {
-        if (!tile || running || routeRequest || goals.length >= 24) return;
-        const b = canvas.getBoundingClientRect();
-        const point = [
-          center.x + (b.height / 2 - event.clientY + b.top) / scale,
-          center.y + (b.width / 2 - event.clientX + b.left) / scale,
-        ];
-        if (!await canEditDraft() || !editing || !tile || goals.length >= 24) return;
-        goals.push(point);
-        window.robotVoice?.selectionChanged();
-        startPose = null;
-        nextGoal = 0;
-        guardMessage = '';
-        planMessage = 'Planning…';
-        invalidateRoute();
-        planRoute();
-        routeControls();
-        redraw();
-        return;
+
+    // Keep the decision stable through the inertial tail of a trackpad swipe.
+    let wheelAt = -Infinity, horizontal = false;
+    canvas.addEventListener('wheel', event => {
+      event.preventDefault();
+      if (!mapBounds) return;
+      tap = null;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+      const dx = event.deltaX * unit, dy = event.deltaY * unit;
+      if (now() - wheelAt > 160) horizontal = Math.abs(dx) > Math.abs(dy);
+      wheelAt = now();
+      const cursor = {x: event.clientX, y: event.clientY};
+      if (!event.ctrlKey && (event.shiftKey || horizontal)) {
+        moveView(cursor, {x: cursor.x - dx, y: cursor.y - dy});
+      } else {
+        const delta = dy * (event.ctrlKey ? 0.01 : 0.003);
+        moveView(cursor, cursor, Math.exp(-Math.max(-0.7, Math.min(0.7, delta))));
       }
-      if (event.pointerType !== 'touch') event.preventDefault();
-      canvas.setPointerCapture(event.pointerId);
-      drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
-      canvas.dataset.dragging = 'true';
-      setFollow(false);
-    });
-    canvas.addEventListener('pointermove', (event) => {
-      if (drag?.id !== event.pointerId) return;
-      center.x += (event.clientY - drag.y) / scale;
-      center.y += (event.clientX - drag.x) / scale;
-      drag.x = event.clientX;
-      drag.y = event.clientY;
+    }, {passive: false});
+
+    async function addWaypoint(x, y) {
+      if (!tile || running || routeRequest || goals.length >= 24) return;
+      const ticket = resetTicket;
+      const point = mapPoint(canvas.getBoundingClientRect(), x, y);
+      if (!await canEditDraft() || !editing || !tile || ticket !== resetTicket || goals.length >= 24) return;
+      goals.push(point);
+      window.robotVoice?.selectionChanged();
+      startPose = null;
+      nextGoal = 0;
+      guardMessage = '';
+      planMessage = 'Planning…';
+      invalidateRoute();
+      planRoute();
+      routeControls();
       redraw();
+    }
+    function gesture() {
+      const [a, b] = pointers.values();
+      if (!b) return a;
+      return {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, span: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y))};
+    }
+    canvas.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      canvas.setPointerCapture(event.pointerId);
+      const point = {x: event.clientX, y: event.clientY};
+      pointers.set(event.pointerId, point);
+      // Defer waypoint creation until release. A second finger or drag cancels the tap.
+      tap = pointers.size === 1 ? point : null;
+    });
+    canvas.addEventListener('pointermove', event => {
+      if (!pointers.has(event.pointerId)) return;
+      const point = {x: event.clientX, y: event.clientY};
+      if (tap && Math.hypot(point.x - tap.x, point.y - tap.y) < 5) return;
+      tap = null;
+      const before = gesture();
+      pointers.set(event.pointerId, point);
+      const after = gesture();
+      canvas.dataset.dragging = 'true';
+      moveView(before, after, before.span ? after.span / before.span : 1);
     });
     for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-      canvas.addEventListener(name, (event) => {
-        if (drag?.id === event.pointerId) {
-          drag = null;
-          canvas.dataset.dragging = 'false';
-        }
+      canvas.addEventListener(name, event => {
+        if (!pointers.delete(event.pointerId)) return;
+        const start = tap;
+        tap = null;
+        if (!pointers.size) canvas.dataset.dragging = 'false';
+        if (name === 'pointerup' && editing && start &&
+            Math.hypot(event.clientX - start.x, event.clientY - start.y) < 5)
+          return addWaypoint(start.x, start.y);
       });
     }
 
     function clearMap() {
+      if (people) showPeople('People · Waiting for position');
+      manualView = false;
+      pointers.clear();
+      tap = null;
+      canvas.dataset.dragging = 'false';
+      home = homeTrip = null;
       clearGoals();
       mapBounds = null;
       zoomBias = 1;
@@ -1470,7 +2104,7 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     async function loadMap() {
-      if (!wantedMap || wantedMap === tile?.id || loadingMap || performance.now() - lastMapAttempt < 500)
+      if (!wantedMap || wantedMap === tile?.id || loadingMap || performance.now() - lastMapAttempt < (following() ? 90 : 500))
         return;
       loadingMap = true;
       const ticket = resetTicket;
@@ -1488,6 +2122,7 @@ if (typeof module !== 'undefined' && module.exports) {
         if (tile && geometry.id < tile.id) {
           clearGoals();
           mapBounds = null;
+          manualView = false;
         }
         tile?.image.close();
         tile = { ...geometry, image };
@@ -1502,9 +2137,17 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     window.addEventListener('demobot-telemetry', ({ detail: data }) => {
+      telemetryAt = now();
+      if (peopleActive() && data.lidar?.stamp && data.mapping?.pose && !data.mapping.reset?.pending) {
+        feed.history.push(data);
+        if (feed.history.length > 7) feed.history.shift();
+      }
       const lastPose = pose;
       const reset = data.mapping?.reset;
       if (reset && reset.ticket !== resetTicket) {
+        finishFollowing('Map changed');
+        feed.history.length = 0;
+        feed.camera = feed.last = feed.lastFrame = null;
         resetTicket = reset.ticket;
         clearMap();
       }
@@ -1516,6 +2159,11 @@ if (typeof module !== 'undefined' && module.exports) {
         pose = data.mapping.pose;
         if (follow.getAttribute('aria-pressed') === 'true') [center.x, center.y] = pose;
       }
+      const origin = data.mapping?.home;
+      if (data.mapping?.home_ticket === resetTicket && !reset?.pending)
+        home = Array.isArray(origin) && origin.length === 2 && origin.every(Number.isFinite) ? origin : null;
+      else if (!home && data.mapping && !('home_ticket' in data.mapping)) legacyHome(data.mapping);
+      if (guardMessage === 'Arrived home' && home && tracked && distance(pose, home) >= 0.2) guardMessage = '';
       wantedTrail = data.mapping?.trajectory_id || 0;
       if (!wantedTrail && trailId) {
         trail = [];
@@ -1537,6 +2185,10 @@ if (typeof module !== 'undefined' && module.exports) {
         guardMessage = 'Pose changed · select waypoints again';
       }
       sense(data);
+      if (following()) {
+        follower.update(data,layout,tile?.id);
+        if (!following()) finishFollowing(follower.status().reason);
+      }
       planRoute();
       routeControls();
       wantedMap = nextMap;
@@ -1590,3 +2242,493 @@ if (typeof module !== 'undefined' && module.exports) {
     if (document.readyState === 'complete') loadLayout();
     else window.addEventListener('DOMContentLoaded', loadLayout, { once: true });
   })();
+
+
+// The C1 samples a horizontal slice 109 mm above the floor. This approximate
+// radial fit is specific to the R1's uncropped 16:9 Arducam. Fit from the
+// camera mount and LiDAR/visible landmarks (post, cabinet, wheel, cone and
+// bucket). Refit if the mount, lens or crop changes. Output in 1280x720 px.
+function personProjection(x, y) {
+  const dx = x - .080, dy = .017 - y;
+  const angle = Math.atan2(dy, dx);
+  const f = 685 * (1 + .048 * angle * angle);
+  const scale = f / Math.hypot(dx, dy);
+  return {u: 602 + f * angle, floor: 386 + .168 * scale, ankle: 386 + .059 * scale, scale};
+}
+
+function ankleClusters(scan) {
+  const groups = [];
+  // Unwrap the scan through zero so directly forward legs aren't split.
+  for (const p of scan.map(([x, y]) => ({x, y, a: Math.atan2(y, x)})).sort((a, b) => a.a - b.a)) {
+    const group = groups.at(-1), last = group?.at(-1);
+    if (last && p.a - last.a < .043 && Math.hypot(p.x - last.x, p.y - last.y) < .105) group.push(p);
+    else groups.push([p]);
+  }
+  const clusters = [];
+  for (const group of groups) {
+    if (group.length < 3) continue;
+    const a = group[0], b = group.at(-1);
+    const size = Math.hypot(a.x - b.x, a.y - b.y);
+    if (size < .025 || size > .26) continue;
+    const x = group.reduce((s,p) => s + p.x, 0) / group.length;
+    const y = group.reduce((s,p) => s + p.y, 0) / group.length;
+    const range = Math.hypot(x, y);
+    if (x < .35 || range > 4.5 || group.some(p => Math.abs(Math.hypot(p.x,p.y) - range) > .105)) continue;
+    clusters.push({x, y, range, ...personProjection(x, y)});
+  }
+  return clusters;
+}
+
+// Match only observed ankles. Box centers can land on chair wheels or a wall.
+// Ignore uncertain depth and contested associations rather than picking the
+// closest return in a person's entire camera frustum.
+function locatePeople(boxes, legs, scan, pose) {
+  const clusters = ankleClusters(scan);
+  const guesses = [];
+  boxes.forEach(([x0,y0,x1,y1,score], i) => {
+    const joints = legs?.[i];
+    if (score < .60 || y1 > .99 || !Array.isArray(joints) || joints.length !== 6) return;
+    const valid = j => Array.isArray(j) && j.length === 3 && j.every(v => Number.isFinite(v) && v >= 0 && v <= 1);
+    const matches = [];
+    for (const side of [0,1]) {
+      const foot = joints[4 + side], knee = joints[2 + side];
+      if (!valid(foot) || foot[2] < .45 || !valid(knee) || knee[2] < .35 ||
+          foot[1] < knee[1] || foot[0] < x0 - .025 || foot[0] > x1 + .025 ||
+          foot[1] < y0 + (y1-y0)*.62 || foot[1] > y1 + .02) continue;
+      const candidates = [];
+      for (const c of clusters) {
+        const du = Math.abs(c.u - foot[0]*1280);
+        const dv = Math.abs(c.ankle - foot[1]*720);
+        const floor = Math.abs(c.floor - y1*720);
+        if (du > 22 + .05*c.scale || dv > 24 + .06*c.scale || floor > 26 + .055*c.scale) continue;
+        const cost = Math.hypot(du/(18+.025*c.scale), dv/(19+.045*c.scale), floor/(22+.035*c.scale));
+        if (cost < 1.85) candidates.push({c, cost});
+      }
+      candidates.sort((a,b) => a.cost-b.cost);
+      if (!candidates.length) continue;
+      const best = candidates[0];
+      if (candidates.slice(1).some(other => other.cost < best.cost + .55 &&
+          Math.abs(best.c.range-other.c.range) > .24)) continue;
+      if (!matches.includes(best.c)) matches.push(best.c);
+    }
+    if (!matches.length) return;
+    if (matches.length === 2 && Math.hypot(matches[0].x-matches[1].x,matches[0].y-matches[1].y) > .77) return;
+    const center = key => matches.reduce((s,p) => s+p[key],0)/matches.length;
+    const [x,y] = robotPoint(center('x'),center('y'),pose);
+    guesses.push({x,y,imageX:(x0+x1)/2,imageYaw:pose[2],radius:(matches.length === 2 ? .16 : .32) + .055*center('range'), matches});
+  });
+  return guesses.filter(g => !guesses.some(h => g !== h && g.matches.some(c => h.matches.includes(c))))
+    .map(({matches,...point}) => point);
+}
+
+// Standing-person range is approximate. Prefer the longer visible shin
+// (less foreshortening) and bound it with the floor at the box bottom.
+// LiDAR can refine a compatible range, never create or veto a target.
+function cameraPeople(boxes,legs,scan,pose) {
+  const hints = scan?.length ? locatePeople(boxes,legs,scan,pose) : [];
+  const people = [];
+  boxes.forEach(([left,top,right,bottom,score],i)=>{
+    const j = legs?.[i], imageX = (left+right)/2;
+    if (!j || score < .60 || bottom >= .99 || bottom <= .56 || right-left < .04) return;
+    const valid = p => p?.length === 3 && p.every(v=>Number.isFinite(v) && v>=0 && v<=1);
+    let shin = 0;
+    for (const side of [0,1]) {
+      const knee = j[2+side], foot = j[4+side];
+      if (!valid(knee) || !valid(foot) || knee[2]<.4 || foot[2]<.45 ||
+          foot[0]<left-.025 || foot[0]>right+.025 || foot[1]>bottom+.02 ||
+          foot[1]<top+.75*(bottom-top) || knee[1]<top || foot[1]<=knee[1]) continue;
+      shin = Math.max(shin,720*(foot[1]-knee[1]));
+    }
+    if (shin < 50) return;
+    const u = imageX*1280-602;
+    let angle = u/685;
+    for(let k=0;k<3;k++) angle = u/(685*(1+.048*angle*angle));
+    const focal = 685*(1+.048*angle*angle);
+    // 37 cm nominal knee-to-ankle length. The second estimate uses an
+    // empirical box-bottom fit for this camera, including detector padding.
+    const range = Math.min(.37*focal/shin,.22*focal/(720*bottom-386));
+    if (!(range > 0 && range < 4.4)) return;
+    const at = r=>robotPoint(.080+r*Math.cos(angle),.017-r*Math.sin(angle),pose);
+    const point = at(range);
+    const hint = hints.find(h=>h.imageX===imageX && Math.hypot(h.x-point[0],h.y-point[1])<.45);
+    const cam = at(0);
+    const refined = hint ? range+.20*(Math.hypot(hint.x-cam[0],hint.y-cam[1])-range) : range;
+    const [x,y] = at(refined);
+    people.push({x,y,imageX,imageYaw:pose[2],radius:.40+.03*range});
+  });
+  return people;
+}
+
+function smoothPeople(last, points, frame, observation, stamp, ticket) {
+  const valid = last && ticket === last.ticket && stamp > last.stamp && stamp - last.stamp < 470;
+  const shown = [];
+  if (valid && frame !== last.frame && observation !== last.observation) {
+    const available = new Set(last.points);
+    for (const p of points) {
+      const distance = q => Math.hypot(p.x-q.x, p.y-q.y);
+      const prev = [...available].sort((a,b) => distance(a)-distance(b))[0];
+      if (!prev || distance(prev) > .18 + .00155*(stamp-last.stamp)) continue;
+      available.delete(prev);
+      shown.push({...p, x:.72*p.x+.28*prev.x, y:.72*p.y+.28*prev.y});
+    }
+  }
+  return {points, shown, frame, observation, stamp, ticket};
+}
+
+
+// Camera frames and scans arrive independently. Join on the Pi clock rather
+// than the time a video frame finished downloading to a particular browser.
+async function getPeopleMap(signal, feed, layout) {
+  const unavailable = {state:'unavailable'};
+  if (!layout || !feed.history.length) return {state:'checking'};
+  const head = feed.history.at(-1);
+  if (!head.mapping?.pose || !head.mapping?.wheels_online || head.mapping.reset?.pending ||
+      window.savedMaps?.navigationBlocked) return {state:'unlocalized'};
+  const started = performance.now();
+  let {frame, boxes} = feed.camera || {};
+  if (boxes && frame <= feed.lastFrame && routePacketAge(boxes.poseMs) < 265)
+    return {state:'unchanged'};
+  if (!boxes || frame <= feed.lastFrame || routePacketAge(boxes.poseMs) > 265) {
+    // Map-only views don't have a running video stream. Read one annotated
+    // frame, leaving camera visibility and its separate display toggle alone.
+    const r = await fetch('/api/camera.jpg', {
+      headers:{'X-BotBox-People':'1'}, cache:'no-store', priority:'low', signal
+    });
+    if (!r.ok) return unavailable;
+    frame = Number(r.headers.get('X-Frame-Id'));
+    boxes = parsePersonBoxes(r.headers.get('X-Person-Boxes'));
+    // Only headers are needed. Do not hold up a newer stream detection
+    // waiting for a full-resolution fallback JPEG to finish downloading.
+    void r.arrayBuffer().catch(()=>{});
+    if (feed.camera?.frame > (feed.lastFrame || 0) &&
+        (!boxes?.poseMs || feed.camera.frame >= frame)) ({frame,boxes}=feed.camera);
+  }
+  if (signal.aborted) return unavailable;
+  if (frame && frame <= feed.lastFrame) return {state:'unchanged'};
+  if (!boxes?.poseMs || !frame) {
+    if (feed.last && routePacketAge(feed.last.stamp) < 350) return {state:'missed'};
+    return unavailable;
+  }
+  const stamp = boxes.poseMs;
+  if (feed.last && stamp <= feed.last.stamp) return {state:'unchanged'};
+  const latest = feed.history.at(-1);
+  if (!latest || latest.mapping?.reset?.ticket !== head.mapping.reset?.ticket ||
+      latest.mapping?.reset?.pending || window.savedMaps?.navigationBlocked) return {state:'unlocalized'};
+  // The detector receives the most recent frame from a 15Hz source.
+  const when = stamp-33;
+  const t = feed.history.reduce((best,cur) =>
+    Math.abs(cur.mapping.pose_stamp_ms-when) < Math.abs(best.mapping.pose_stamp_ms-when) ? cur : best);
+  const m = t.mapping;
+  // A Medium steering command contributes up to +/-9 RPM. Use the matched
+  // pose yaw for these frames and omit any unaligned range hints.
+  const rpm = t.drive?.rpm;
+  const pivot = rpm?.length === 2 && rpm.every(Number.isFinite) && t.drive.level===1 &&
+    Math.abs(rpm[0]-rpm[1])<=20 && rpm.every(n=>Math.abs(n)<=24) &&
+    Math.abs(rpm[0]-rpm[1])>8;
+  // Wait briefly for matching pose telemetry instead of dropping this frame.
+  if (m.pose_stamp_ms < when-(pivot ? 125 : 210) && when-m.pose_stamp_ms < 300 && routePacketAge(stamp)<205)
+    return {state:'unchanged'};
+  const oldest = Math.min(m?.pose_stamp_ms,stamp-67);
+  const age = routePacketAge(oldest);
+  if (!Number.isFinite(age) || age < -60 || age > 460 ||
+      Math.abs(m.pose_stamp_ms-when)>(pivot ? 125 : 210) || !m.pose || !m.wheels_online || !m.id ||
+      m.reset?.ticket !== latest.mapping.reset?.ticket ||
+      !Array.isArray(rpm) || rpm.length!==2 || !rpm.every(Number.isFinite) || (!pivot && Math.abs(rpm[0]-rpm[1]) > 8)) {
+    feed.last = null;
+    return {state:'uncertain'};
+  }
+  feed.lastFrame = frame;
+  const scan = !pivot && t.lidar?.points?.length && Math.abs(t.lidar.stamp*1000-when)<=155
+    ? projectScan(t,layout,null).scan : [];
+  const points = cameraPeople(boxes,boxes.legs,scan,m.pose);
+  // Occupancy revisions within this reset share world coordinates.
+  // Retain the observation across a normal redraw, never a pose jump.
+  const mapId = latest.mapping.id;
+  if (!mapId || !latest.mapping.pose || m.id>mapId || distance(m.pose,latest.mapping.pose)>.30 ||
+      Math.abs(angleDiff(m.pose[2],latest.mapping.pose[2]))>.35) return {state:'uncertain'};
+  if (!points.length && feed.last?.shown.length && stamp-feed.last.stamp < 315)
+    return {state:'missed',stamp,oldest,mapId,points:[],raw:[],boxCount:boxes.length};
+  feed.last = smoothPeople(feed.last,points,frame,stamp,stamp,m.reset?.ticket);
+  return {
+    state:boxes.length && !feed.last.shown.length ? 'uncertain' : 'ok',
+    points:feed.last.shown, mapId, stamp, oldest, raw:points, boxCount:boxes.length,
+    ageMs:Math.max(0,age-(performance.now()-started))
+  };
+}
+
+
+// A short-lived moving waypoint. Never hand a person to the persistent route
+// service: the open page must continually confirm both sight and clearance.
+function createPersonFollower({requestPlan, now, wallClock}) {
+  let intent = null, lastMode = null, settleAt = null;
+  const route = createRouteController({requestPlan:q=>requestPlan({...q,...intent}), now, wallClock, directOnly:true});
+  let active = false, target = null, updated = 0, deadline = 0, ticket, waitingGrid = null;
+  let reason = '', current, gridId, lastTick, lastPose, segment, lastSeen, locked = false;
+  let gap = null, vx = 0, vy = 0;
+  let level, forward = null, dropout = null, frameStamp = 0;
+  function stop(message = 'Following stopped') {
+    route.stop(message);
+    active = false;
+    forward = dropout = gap = intent = null;
+    vx = vy = 0;
+    target = segment = null;
+    locked = false;
+    reason = message;
+    return null;
+  }
+  function start(data, geometry, id) {
+    if (active) return;
+    const m = data?.mapping;
+    if (!id || !m?.pose || !m.wheels_online || m.reset?.pending || !geometry ||
+        !data.drive?.armed || ![0,1].includes(data.drive.level) || !data.drive.rpm?.every(n => n === 0))
+      throw new Error('Park and arm web controls');
+    level = data.drive.level;
+    target = segment = null;
+    ticket = m.reset?.ticket;
+    lastPose = m.pose;
+    updated = lastTick = now();
+    lastSeen = 0;
+    lastMode = settleAt = null;
+    waitingGrid = null;
+    gridId = id;
+    deadline = frameStamp = 0;
+    locked = false;
+    active = true;
+    reason = 'Looking for a person…';
+    update(data, geometry, id);
+  }
+  function update(data, geometry, id) {
+    if (!active) return;
+    const m = data?.mapping, d = data?.drive;
+    if (!id || !m?.pose || !m.wheels_online || !m.id || m.reset?.ticket !== ticket || m.reset?.pending ||
+        distance(lastPose,m.pose) > .30 || Math.abs(angleDiff(lastPose[2],m.pose[2])) > .35 ||
+        gridId && id < gridId) return stop('Position lost');
+    if (!d?.armed || !d.online || d.level !== level || d.fault || d.estop || data.ultrasonic_stop)
+      return stop(data.ultrasonic_stop || 'Drive unavailable');
+    lastPose = m.pose;
+    current = data;
+    updated = now();
+    setGrid(id);
+    route.update(data, geometry);
+  }
+  function setGrid(id) {
+    if (!active || !current) return;
+    if (!id || id < gridId) return stop('Position lost');
+    if (id !== current.mapping.id) waitingGrid ??= now();
+    else waitingGrid = null;
+    gridId = id;
+    route.setGridId(id);
+  }
+  // Waiting preserves the operator's Follow session, never a motion plan.
+  function miss() {
+    if (!active || !locked) return;
+    if (!gap) {
+      gap = {until:Math.min(dropout?.start ?? now(),deadline)+1000, candidate:null};
+      route.stop('Waiting for person');
+      forward = dropout = segment = intent = null;
+    }
+    gap.candidate = null;
+    reason = 'Paused · looking for person';
+  }
+  function observe(points, stamp, oldest, allPoints, boxCount) {
+    if (!active) return;
+    const t = now(), age = wallClock()-oldest;
+    if (locked && !gap && (t >= deadline || stamp-lastSeen > 420 || wallClock()-lastSeen > 450)) miss();
+    const valid = p => p && [p.x,p.y,p.radius].every(Number.isFinite) && p.radius > 0;
+    if (!Number.isSafeInteger(stamp) || !Number.isFinite(oldest) || oldest > stamp ||
+        !Number.isFinite(age) || age < -50 || age >= 380 || stamp <= frameStamp ||
+        !Array.isArray(points) || !points.every(valid) ||
+        (allPoints && (!Array.isArray(allPoints) || !allPoints.every(valid)))) return miss();
+    frameStamp = stamp;
+    const raw = allPoints || points;
+    boxCount ??= raw.length;
+    // Only a successfully processed empty frame can bridge a detection gap.
+    // Leave the confirmed target, timestamp and waypoint untouched.
+    if (!points.length && !raw.length && !boxCount && forward && !gap &&
+        forward.stamp === lastSeen && t-forward.at <= 220 && waitingGrid === null &&
+        intent?.advance >= .45 && ['track','forward'].includes(route.status().maneuver)) {
+      dropout ??= {start:t,pose:lastPose.slice(),frames:0};
+      if (++dropout.frames <= 2) {
+        reason = 'Following · last position';
+        return;
+      }
+    }
+    const dist = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
+    const dt = (stamp-lastSeen)/1000;
+    let p;
+    if (gap) {
+      // For a short gap prefer the previous track. After that, require a
+      // single consistently localized person before acquiring a new track.
+      const nearbyOnly = t <= gap.until;
+      const horizon = Math.min(dt,.65);
+      const expected = {x:target.x+vx*horizon,y:target.y+vy*horizon};
+      const nearby = q => !nearbyOnly || (dist(q,expected) <= Math.min(.95,.26+dt*.94) &&
+        dist(q,target) <= Math.min(1.45,.22+dt*1.6));
+      const candidates = raw.filter(nearby);
+      if (candidates.length !== 1 || (!nearbyOnly && boxCount !== 1)) return miss();
+      const q = candidates[0];
+      if (raw.some(other=>other !== q && dist(q,other)<.90)) return miss();
+      const prev = gap.candidate;
+      const delta = stamp-(prev?.stamp ?? 0);
+      const count = prev && delta <= 400 && dist(prev.q,q) <= .16+.0016*delta ? prev.count+1 : 1;
+      gap.candidate = {q,stamp,count,nearby:nearbyOnly || (count>1 && prev.nearby)};
+      reason = 'Paused · confirming person';
+      if (count < (gap.candidate.nearby ? 2 : 3)) return;
+      const matches = points.filter(other=>dist(q,other)<.23 && nearby(other));
+      if (matches.length !== 1) return miss();
+      p = matches[0];
+      gap = null;
+      vx = vy = 0;
+    } else {
+      if (!points.length) return miss();
+      const candidates = locked ? points.filter(q => dist(target,q) <= .15+1.6*dt) : [points[0]];
+      if (candidates.length !== 1) return miss();
+      p = candidates[0];
+      if (points.some(q => q !== p && dist(p,q)<.90) ||
+          raw.filter(q => dist(p,q)<.80).length>1 ||
+          (dropout && (boxCount !== 1 || raw.length !== 1 || dist(p,raw[0]) >= .23))) return miss();
+      if (locked && dt >= .07) {
+        vx = .55*vx+.45*(p.x-target.x)/dt;
+        vy = .55*vy+.45*(p.y-target.y)/dt;
+      }
+    }
+    dropout = null;
+    target = p;
+    lastSeen = stamp;
+    deadline = t+Math.min(380,460-Math.max(age,0));
+    locked = true;
+  }
+  function acceptPlan(data) {
+    if (!active || !locked || gap) return;
+    route.acceptPlan(data);
+  }
+  function command() {
+    if (!active) return null;
+    const t = now();
+    if (t-lastTick > 320 || t-updated > 270) return stop('Updates delayed');
+    const previous = forward;
+    forward = null;
+    if (locked && !gap && t >= deadline) miss();
+    lastTick = t;
+    const m = current.mapping, d = current.drive;
+    if (![current.clock_ms, m.pose_stamp_ms,m.pose_received_ms,current.lidar?.stamp*1000]
+        .every(s => Number.isFinite(s) && wallClock()-s >= -100 && wallClock()-s < 430) ||
+        !current.ros?.online || !current.lidar?.id || !(current.lidar.points?.length >= 15))
+      return stop('Sensor data delayed');
+    // Wheel speed arrives on a separate ~500ms poll. Its age budget is
+    // independent of the faster scan/pose checks and target deadline.
+    const rpmAge = wallClock()-d.rpm_stamp_ms;
+    if (!Number.isFinite(d.rpm_stamp_ms) || rpmAge < -100 || rpmAge > 850 ||
+        d.rpm?.length !== 2 || !d.rpm.every(Number.isFinite)) return stop('Wheel feedback delayed');
+    if (waitingGrid !== null) {
+      if (dropout) miss();
+      if (t-waitingGrid > 450) return stop('Map delayed');
+      reason = 'Checking map…';
+      return [0,0];
+    }
+    if (!locked || gap) return [0,0];
+    const r = Math.hypot(target.x-lastPose[0],target.y-lastPose[1]);
+    const bearing = Math.atan2(target.y-lastPose[1],target.x-lastPose[0]);
+    if (r < .95) {
+      miss();
+      reason = 'Paused · person too close';
+      return [0,0];
+    }
+    if (r > 4.5 || Math.abs(angleDiff(bearing,lastPose[2])) > .89) {
+      miss();
+      return [0,0];
+    }
+    const floorAngle = angleDiff(bearing,lastPose[2]);
+    // Account for rotation since capture. Center the matched camera box,
+    // independently of the offset between the lens and the wheel axle.
+    const hasImage = Number.isFinite(target.imageX) && Number.isFinite(target.imageYaw);
+    const error = hasImage ? angleDiff(target.imageYaw + Math.atan((.5-target.imageX)*1280/685),lastPose[2]) : floorAngle;
+    const aim = Math.abs(error) > (intent?.aim ? .028 : .057) ? Math.sign(error) : 0;
+    const spacing = 1.50 + Math.max(0,target.radius-.35);
+    const projected = r*Math.cos(floorAngle);
+    const budget = Math.min(.85,Math.max(0,projected-spacing));
+    const allowApproach = Math.abs(floorAngle)<.35 && Math.abs(error)<.36 &&
+      Math.abs(r*Math.sin(floorAngle)) < .72;
+    if (dropout) {
+      // Never start, turn, extend the endpoint or bypass a clearance check
+      // based on a missing detection. Reuse the last good command timestamp.
+      const remaining = (segment[0]-lastPose[0])*Math.cos(lastPose[2]) +
+        (segment[1]-lastPose[1])*Math.sin(lastPose[2]);
+      if (previous && !aim && allowApproach && budget >= .40 && remaining > .10 &&
+          distance(dropout.pose,lastPose) < .04 && wallClock()-lastSeen < 390 &&
+          ['track','forward'].includes(route.status().maneuver)) {
+        const motion = route.command(intent);
+        if (motion?.[0] > 0 && motion[1] === 0) {
+          const speed = Math.min(level ? .14 : .28,previous.speed,motion[0]);
+          forward = {at:t,stamp:lastSeen,speed};
+          return [speed,0];
+        }
+        const state = route.status();
+        if (!state.running) return stop(state.reason);
+      }
+      miss();
+      return [0,0];
+    }
+    const movingForward = segment && (!intent?.aim || route.status().maneuver === 'advance');
+    const advance = budget >= (movingForward ? .17 : .32) && allowApproach ? budget : 0;
+    if (!aim && !advance) {
+      route.stop('Holding distance');
+      segment = intent = null;
+      reason = allowApproach ? 'Holding distance' : 'Waiting for alignment';
+      return [0,0];
+    }
+    const goal = robotPoint(advance,0,lastPose);
+    const changed = !intent || intent.advance-advance > .18 || aim !== intent.aim || allowApproach !== intent.allowApproach ||
+      Boolean(advance) !== Boolean(intent.advance);
+    intent = {aim, error, advance, allowApproach, tracking:level===1};
+    if (!segment) {
+      route.start({goals:[goal],level});
+      segment = goal;
+    } else if (route.status().maneuver === 'track') {
+      segment = goal;
+    } else if (changed || (aim && distance(segment,goal) > .075)) {
+      route.retarget(goal);
+      segment = goal;
+    }
+    // Straight steps already replan every 200 ms with the latest budget.
+    // A range update alone cannot extend the current clearance grant.
+    if (!aim) segment = goal;
+    const motion = route.command(intent), state = route.status();
+    if (!motion || !state.running) return stop(state.reason || 'Following stopped');
+    if (motion[0] === 0 && motion[1] === 0) {
+      if (state.reason === 'Waiting for turning room' || /^(Path|Turn) blocked/.test(state.reason)) {
+        reason = state.reason;
+        return [0,0];
+      }
+      if (state.reason !== 'Holding · waiting for a fresh route' && !state.reason.startsWith('Holding · waiting for verified turning'))
+        return stop(state.reason || 'Path blocked');
+      reason = 'Checking path…';
+      return [0,0];
+    }
+    const mode = motion[0] ? 'forward' : 'pivot';
+    if (state.maneuver !== 'track' && lastMode && mode !== lastMode) {
+      // Don't carry forward velocity into a pivot (or yaw into a nudge).
+      // Wait for stopped wheels and a plan from the settled pose.
+      settleAt ??= wallClock();
+      if (d.rpm_stamp_ms <= settleAt || d.rpm.some(n=>n!==0)) {
+        if (wallClock()-settleAt > 1300) return stop('Wheels did not settle');
+        reason = 'Waiting for wheels to stop';
+        return [0,0];
+      }
+      route.stop('Rechecking clearance');
+      segment = intent = lastMode = settleAt = null;
+      return [0,0];
+    }
+    if (['track','forward'].includes(state.maneuver) && motion[0]>0 && !motion[1]) forward = {at:t,stamp:lastSeen,speed:motion[0]};
+    lastMode = motion[0] && motion[1] ? 'curve' : mode;
+    settleAt = null;
+    reason = state.maneuver === 'center' ? 'Centering person' :
+      state.maneuver === 'advance' ? 'Moving to turning space' : 'Following · ' + r.toFixed(1) + ' m';
+    // Use Medium for tracking, retaining the slower turning-space nudge.
+    const scale = level ? 2 : 1;
+    const cap = state.maneuver === 'advance' ? .32/scale : Math.min(.52,Math.max(.18,budget));
+    return [Math.min(cap,Math.max(0,motion[0])),Math.max(-.38,Math.min(.38,motion[1]))];
+  }
+  return {start, stop, update, setGrid, observe, miss, command, acceptPlan,
+    status: () => ({active, target, reason, stamp:lastSeen, deadline, segment, paused:Boolean(gap)})};
+}
