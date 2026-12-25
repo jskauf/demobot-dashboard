@@ -778,7 +778,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let running = false, goals = [], legs = [], nextGoal = 0, loopToStart = false, startPose = null, routeLevel = 0;
   let sensorData = null, layout = null, pose = null, bodyHits = [], obstacles = [], resetTicket = null;
   let mapId = null, generation = 0, pending = false, planningAt = -Infinity, plannedAt = -Infinity;
-  let usedDetail = false, voiceMove = false;
+  let usedDetail = false, voiceMove = false, axial = null;
   let followStep = null;
   let plannedBlocker=null, guardBlocker=null, lastMotionWall=null, brakeWall=null;
   let exitRequired = false, exitWaitSince = null;
@@ -821,6 +821,16 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (![0, 1, 2].includes(params.level) || !Array.isArray(params.goals) || !params.goals.length || params.goals.length > 24 ||
         !params.goals.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) throw new Error('Invalid route');
     voiceMove = params.voiceMove === true;
+    axial = null;
+    if (voiceMove) {
+      const origin = params.startPose;
+      if (params.level!==0 || params.goals.length!==1 || params.loopToStart ||
+          origin?.length!==3 || !origin.every(Number.isFinite)) throw Error('Invalid voice movement');
+      const [x,y,h]=origin, dx=params.goals[0][0]-x, dy=params.goals[0][1]-y;
+      const along=dx*Math.cos(h)+dy*Math.sin(h);
+      if (Math.abs(dy*Math.cos(h)-dx*Math.sin(h))<1e-6)
+        axial={origin:origin.slice(),sign:Math.sign(along),length:Math.abs(along)};
+    }
     goals = params.goals.map(p => p.slice());
     loopToStart = Boolean(params.loopToStart);
     nextGoal = params.first ?? 0;
@@ -1012,7 +1022,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       obstacles,
       remembered: Array.from(detourHits.values(), hit => hit.point),
       radius,
-      footprint: layout.footprint,
+      footprint: axial?.sign===-1 ? layout.footprint.map(([x,y])=>[-x,y]) : layout.footprint,
     });
   }
   function acceptPlan(data) {
@@ -1124,13 +1134,13 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (pausedProgress) {
       const prior = pausedProgress;
       pausedProgress = null;
-      if (v > 0 && tick - prior.at <= 900 && m.odom_pose && prior.odom &&
+      if (v * prior.linearSign > 0 && tick - prior.at <= 900 && m.odom_pose && prior.odom &&
           m.odom_stamp_ms > prior.odomStamp && m.wheel_sample_id > prior.wheelSample &&
           m.pose_stamp_ms > prior.poseStamp && Math.abs(m.odom_stamp_ms - m.pose_stamp_ms) < 100 &&
           Math.abs(angleDiff(pose[2],prior.pose[2])) < .08 &&
           Math.abs(angleDiff(m.odom_pose[2],prior.odom[2])) < .08) {
-        const mapped = forwardDelta(prior.pose, pose);
-        const rolled = forwardDelta(prior.odom, m.odom_pose);
+        const mapped = prior.linearSign * forwardDelta(prior.pose, pose);
+        const rolled = prior.linearSign * forwardDelta(prior.odom, m.odom_pose);
         const agreed = Math.min(mapped, rolled);
         if (Math.abs(mapped - rolled) < .02 && Math.max(mapped, rolled) <= .10) {
           if (agreed >= prior.threshold) {
@@ -1161,7 +1171,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       if (previousMode === 'turning') {
         state.amount += angleDiff(pose[2], previous[2]) * lastProgress.direction;
       } else {
-        state.amount += forwardDelta(previous, pose);
+        state.amount += lastProgress.linearSign * forwardDelta(previous, pose);
       }
       if (state.amount >= lastProgress.threshold) {
         state.amount = state.elapsed = 0;
@@ -1184,7 +1194,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const mode = v && !pivot ? 'driving' : 'turning';
     const effort = Math.abs(mode==='driving' ? v : w) * ([1, 2, 5][routeLevel] ?? 1);
     const threshold = mode==='driving' ? (effort<=.30 ? .012 : .023) : (effort<=.30 ? .025 : .045);
-    return {mode, threshold, direction:-Math.sign(w)};
+    return {mode, threshold, linearSign:Math.sign(v), direction:-Math.sign(w)};
   }
   function followOutput(v,w) {
     if (!directOnly || !lastProgress) return;
@@ -1281,6 +1291,42 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // changes direction while this reply is in flight.
     const straightCap=kind==='forward' && intent.tag ? (intent.turnCap ?? .52) : .52;
     return checkedMotion(Math.min(straightCap,kind==='advance' ? .32 : .52,Math.max(.22,Math.min(d-progress,intent.advance)*1.9)),0);
+  }
+  function axialCommand() {
+    const {origin,sign,length}=axial;
+    const remaining=length-sign*forwardDelta(origin,pose);
+    const offset=(pose[1]-origin[1])*Math.cos(origin[2])-(pose[0]-origin[0])*Math.sin(origin[2]);
+    const stop = reason => { stopRoute('Voice move stopped · '+reason); return null; };
+    if (Math.abs(offset)>.04 || Math.abs(angleDiff(pose[2],origin[2]))>.08 ||
+        remaining>length+.04 || remaining<=0) return stop('heading or path changed');
+    if (!straightLeg || legs[0]?.length!==1 || !grid?.free || sensorData.mapping.id!==mapId ||
+        awaitingReplan || now()-plannedAt>650) {
+      guardMessage='Checking straight path';
+      return pauseForExitCheck();
+    }
+    const reverse=sign<0;
+    if (reverse) {
+      // The tail masks the central rear laser sector. Require live rear echoes.
+      const rear=layout.ultrasonic.filter(s=>Math.cos(s.yaw_deg*Math.PI/180)<0);
+      if (rear.length<2 || rear.some(s=>{
+        const r=sensorData.ultrasonic?.[s.channel];
+        return r?.state!=='live' || !Number.isFinite(r.meters) || r.meters<.30;
+      })) return stop('rear clearance unverified');
+    }
+    const footprint=reverse ? layout.footprint.map(([x,y])=>[-x,y]) : layout.footprint;
+    const lead=Math.max(...footprint.map(p=>p[0]));
+    if (bodyHits.some(([x,y])=>sign*x>0 && sign*x<lead+.30 && Math.abs(y)<.28))
+      return stop(reverse?'LiDAR behind':'LiDAR ahead');
+    // Recheck the actual heading through the stopping margin, with the long
+    // end of the chassis leading in reverse. Never pivot to chase a waypoint.
+    const end=robotPoint(sign*(remaining+.05),0,pose);
+    verifier.prepare(grid,true);
+    const radius=Math.max(...footprint.map(p=>Math.hypot(...p)))+.055;
+    const remembered=Array.from(detourHits.values(),hit=>hit.point);
+    if (!verifier.checkStraight({pose,goals:[end],radius,footprint,obstacles,remembered}))
+      return stop('straight path not clear');
+    guardMessage='';
+    return checkedMotion(sign*Math.min(reverse ? .35 : .58,Math.max(.22,remaining*1.9)),0);
   }
   function command(intent) {
     check = '';
@@ -1390,6 +1436,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       guardMessage = planError || 'Holding · waiting for a fresh route';
       return pauseForExitCheck();
     }
+    if (axial) return axialCommand();
     // Only the first straight section of a two-part exit is authorized.
     // Replan before the bend. Never jump to the next segment on a stale plan.
     const exit = straightLeg && !pivotOrigin && legs[0]?.length === 2;

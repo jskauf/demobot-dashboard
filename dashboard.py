@@ -170,12 +170,19 @@ def start_localization():
 
 def voice_move_inputs():
     check = map_library.position_status
-    if (stop_event.is_set() or sweep.key or map_library.blocked or not map_library.active_id
-            or map_library.operation['state']=='working' or map_reset['pending']
-            or not check or check.get('drift') or check.get('state')!='agree'
-            or not -.02 <= time.time()-(check.get('stamp') or 0) <= .65
-            or follow.session or sonar_stops or not scan_speed_ok or abs(drive_turn_gain-.6)>1e-6):
-        raise NeedsSeed('Check live position, clearance and drive settings')
+    if stop_event.is_set() or sweep.key or follow.session:
+        raise NeedsSeed('Another controller is active')
+    if map_library.blocked or not map_library.active_id or map_library.operation['state']=='working' or map_reset['pending']:
+        raise NeedsSeed('Wait for map verification')
+    if not check or not -.02 <= time.time()-(check.get('stamp') or 0) <= .65:
+        raise NeedsSeed('Waiting for fresh LiDAR')
+    if check.get('drift') or not (check.get('state')=='agree' or
+            (check.get('state')=='uncertain' and check.get('stationarySupport'))):
+        raise NeedsSeed('LiDAR position uncertain · check the saved map')
+    if sonar_stops:
+        raise NeedsSeed('Ultrasonic stop · check clearance')
+    if not scan_speed_ok or abs(drive_turn_gain-.6)>1e-6:
+        raise NeedsSeed('Check Slow drive settings')
     return telemetry(), sample('map', math.inf), robot_geometry
 
 

@@ -1,4 +1,5 @@
 """Accept only internally verified observations, never client positioning requests."""
+from collections import deque
 import math
 import threading
 import time
@@ -13,6 +14,7 @@ class PositionGuard:
         self.last_key = self.first_bad = self.worker = None
         self.samples = 0
         self.failed_key = None
+        self.stable = deque(maxlen=5)
 
     def context(self):
         lib = self.lib
@@ -33,6 +35,7 @@ class PositionGuard:
             if self.last_key != key:
                 self.last_key, self.first_bad = key, None
                 self.samples = 0
+                self.stable.clear()
             stamp = observation.get('stamp')
             if stamp is not None:
                 self.samples += 1
@@ -45,6 +48,23 @@ class PositionGuard:
             status = {k: observation.get(k) for k in ('state','drift','support','known','rays','stamp','scan_id')}
             status.update(samples=self.samples, ambiguous=bool(self.first_bad is not None
                           and time.monotonic()-self.first_bad>=6 and observation['state']=='disagree'))
+            # Relative voice moves use the already verified map frame. A
+            # parked sequence can corroborate it even when a partial view
+            # lacks the wall coverage for a fresh global fix.
+            if (not lib.position_status or not stamp or observation['drift'] or
+                    observation['state'] not in ('agree','uncertain') or
+                    (observation.get('known') or 0)<60 or (observation.get('sectors') or 0)<3 or
+                    (observation.get('support') or 0)<.55 or
+                    not 0 <= observation.get('median',math.inf) <= .10 or
+                    not all(valid_pose(observation.get(k)) for k in ('pose','odom'))):
+                self.stable.clear()
+            else:
+                if self.stable and (not 0 < stamp-self.stable[-1]['stamp'] <= .45 or
+                        observation['scan_id']<=self.stable[-1]['scan_id'] or
+                        any(not nearby(self.stable[0][k],observation[k],.025,.035) for k in ('pose','odom'))):
+                    self.stable.clear()
+                self.stable.append(observation)
+            status['stationarySupport'] = len(self.stable)==5 and .6<=stamp-self.stable[0]['stamp']<=1.4
             lib.position_status = status
             if (observation.get('confirmed') is not True or not observation['drift']
                     or observation['state'] != 'disagree' or self.failed_key == key
