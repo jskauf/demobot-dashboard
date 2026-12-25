@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DemoBot Dashboard</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/uwb.css">
+  <script src="/uwb.js" defer></script>
   <script src="/saved-maps.js" defer></script>
   <script src="/map.js" defer></script>
   <script src="/app.js" defer></script>
@@ -20,6 +22,7 @@
       <div class="statusbar">
         <span class="pill" id="connection" data-state="waiting"><i></i>Connecting</span>
         <span class="pill" id="rosStatus" data-state="waiting"><i></i>ROS 2 waiting</span>
+        <a class="pill uwb-link" href="#uwb" aria-label="Jump to UWB distance">UWB ↘</a>
         <span class="battery" id="battery">— V</span>
       </div>
     </header>
@@ -27,15 +30,15 @@
     <div class="map-slot">
     <section class="card map-card" aria-labelledby="map-title">
       <div class="card-head">
-        <div class="map-heading"><h2 id="map-title">LiDAR map</h2><span class="tag" id="savedMapMode" hidden></span><span class="tag" id="mapStatus" data-state="waiting">Waiting for SLAM</span></div>
+        <div class="map-heading"><h2 id="map-title">LiDAR map</h2><span class="tag" id="mapStatus" data-state="waiting">Waiting for SLAM</span></div>
         <div class="map-controls" aria-label="Map controls">
           <button type="button" id="mapZoomOut" aria-label="Zoom out">−</button>
           <button type="button" id="mapZoomIn" aria-label="Zoom in">+</button>
-          <div class="map-select"><select id="savedMapChoice" aria-label="Saved maps" aria-describedby="scanNote" disabled><option value="">Saved maps</option></select><small id="scanNote">May turn 360°</small></div>
+          <div class="map-select"><select id="savedMapChoice" aria-label="Saved maps" aria-describedby="scanNote" disabled><option value="">Saved maps</option></select><small id="scanNote">May turn 360° and search</small></div>
           <button type="button" id="savedMapNew" aria-expanded="false" aria-controls="savedMapSaveForm">Save map</button>
           <button type="button" id="mapReset" disabled>Reset map</button>
           <button type="button" id="mapFollow" aria-pressed="false">Follow robot</button>
-          <button type="button" id="mapPeople" aria-pressed="false" aria-controls="slamMap" aria-describedby="mapPeopleStatus" title="Show estimated positions from camera and LiDAR">Show people</button>
+          <button type="button" id="mapPeople" aria-pressed="false" aria-controls="slamMap" aria-describedby="mapPeopleStatus" title="Estimate the tag position from camera angle and UWB distance">Show people</button>
         </div>
       </div>
       <form id="savedMapSaveForm" class="map-controls map-inline" hidden>
@@ -46,16 +49,9 @@
       <div class="saved-map-banner">
         <span id="savedMapBanner" role="status"></span>
         <button id="savedMapStop" type="button" hidden>Stop scan</button>
-        <button type="button" id="savedMapPickPose" hidden>Locate robot</button>
-      </div>
-      <div id="savedMapSeed" hidden>
-        <div class="map-controls map-inline">
-          <span id="savedMapSeedHint" aria-live="polite"></span>
-          <button type="button" id="savedMapSeedReset">Pick again</button>
-          <button type="button" id="savedMapSeedLoad" disabled>Check position</button>
-          <button type="button" id="savedMapSeedCancel">Live map</button>
-        </div>
-        <div class="saved-map-preview"><canvas id="savedMapPreview" aria-label="Mark the robot position and heading"></canvas></div>
+        <button type="button" id="savedMapRetry" hidden>Retry 360° scan</button>
+        <button type="button" id="savedMapSearch" aria-describedby="searchNote" hidden disabled>Search &amp; return</button>
+        <span id="searchNote" hidden>Turns up to 90° and back. Keep clear and stay on this page.</span>
       </div>
       <div class="map-view">
         <canvas id="slamMap" aria-label="SLAM area map with DemoBot pose and ultrasonic range overlays"></canvas>
@@ -71,7 +67,7 @@
           <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M2 9 10 2l8 7M4 7v10h4v-6h4v6h4V7"/></svg>
           Come home
         </button>
-        <button type="button" id="followPerson" aria-pressed="false" title="Arm web controls on Slow to follow the first person in view">Follow person</button>
+        <button type="button" id="followPerson" aria-pressed="false" title="Follow one person with the UWB tag on Medium">Follow person</button>
         <button type="button" id="routeStop" disabled>Stop route</button>
         <span id="routeStatus" aria-live="polite">No waypoints</span>
       </div>
@@ -121,6 +117,48 @@
       </section>
     </div>
 
+    <section class="card uwb" id="uwb" aria-labelledby="uwb-title">
+      <div class="card-head">
+        <div class="uwb-title"><h2 id="uwb-title">UWB distance</h2><span class="tag" id="uwbState" data-state="waiting" role="status">Connecting</span></div>
+        <div class="uwb-tools">
+          <select id="uwbCombined" aria-label="Combined distance"><option value="mean">Tag distance</option><option value="midpoint">Antenna midpoint</option></select>
+          <select id="uwbSource" aria-label="Distance data source"><option value="live">Live feed</option><option value="test">Recorded test · 70 rounds</option></select>
+          <select id="uwbUnit" aria-label="Distance unit"><option>cm</option><option>m</option><option>ft</option></select>
+        </div>
+      </div>
+      <div class="uwb-metrics" id="uwbMetrics"></div>
+      <div class="uwb-tools uwb-toolbar">
+        <div class="uwb-segment" role="group" aria-label="Graph lines">
+          <button type="button" data-line="raw" aria-pressed="false">Raw</button>
+          <button type="button" data-line="avg" aria-pressed="false">Average</button>
+          <button type="button" data-line="both" aria-pressed="true">Both</button>
+        </div>
+        <div class="uwb-tools">
+          <label>Average <select id="uwbAvg"><option value="1" selected>1 s</option><option value="3">3 s</option><option value="5">5 s</option><option value="10">10 s</option></select></label>
+          <label>History <select id="uwbSpan"><option value="15">15 s</option><option value="30" selected>30 s</option><option value="60">1 min</option><option value="300">5 min</option></select></label>
+        </div>
+      </div>
+      <div class="uwb-plot" id="uwbPlot">
+        <canvas id="uwbCanvas" role="img" aria-label="Distance from the handheld to each UWB receiver over time"></canvas>
+        <div id="uwbEmpty" hidden></div>
+      </div>
+      <div class="card-foot">
+        <div class="uwb-legend"><span id="uwbRawKey">Raw</span><span id="uwbAvgKey">Rolling average</span></div>
+        <span id="uwbProjected"></span>
+        <span id="uwbQuality"></span>
+        <button type="button" id="uwbExport" disabled>Export CSV</button>
+      </div>
+      <details class="uwb-settings">
+        <summary>Tag &amp; antenna setup</summary>
+        <div class="uwb-tools">
+          <label class="uwb-spacing">Antenna spacing <input id="uwbSpacing" type="number" value="13" min="1" max="50" step="0.1"> cm</label>
+          <label class="uwb-spacing">Antenna height <input id="uwbBoardHeight" type="number" value="20" min="1" max="100" step="1"> cm</label>
+          <label class="uwb-spacing">Tag height <input id="uwbTagHeight" type="number" value="100" min="1" max="240" step="1"> cm</label>
+        </div>
+        <p>Tag distance runs to the midpoint between antennas. The map and Follow Person use the last second of paired readings, corrected for height. Start Follow with only the tag wearer in view so BotBox can learn their appearance for this session.</p>
+      </details>
+    </section>
+
     <section class="card voice-card" aria-labelledby="voice-title">
       <div class="card-head"><h2 id="voice-title">Voice control</h2><span class="tag" id="voiceState">Connecting</span></div>
       <div class="voice-content">
@@ -135,6 +173,8 @@
           <details class="voice-phrases">
             <summary>Voice commands</summary>
             <p>Say <strong>“Hey BotBox”</strong>, then <strong>“follow waypoints”</strong> or <strong>“go to waypoint”</strong> to start the selected route.</p>
+            <p><strong>“Hey BotBox, move forward two feet”</strong> works in Slow. Say forward, backward, left or right with 1–10 feet. BotBox turns to face the destination.</p>
+            <p><strong>“Hey BotBox, spin around”</strong> turns once in place. Say <strong>“Stop”</strong> to cancel the turn.</p>
             <p><strong>“Cancel”</strong> dismisses the wake prompt. Press <strong>Stop route</strong> to end navigation.</p>
           </details>
         </div>

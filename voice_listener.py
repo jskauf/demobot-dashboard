@@ -1,4 +1,4 @@
-"""Read a stereo ALSA microphone and recognize BotBox commands entirely on the Pi."""
+"""Read the ReSpeaker USB array and recognize BotBox commands entirely on the Pi."""
 
 import argparse
 from array import array
@@ -13,14 +13,48 @@ import threading
 import time
 
 
+# Use ALSA's stable card ID rather than its USB enumeration order. The array
+# exposes six native channels. Only the first feeds recognition.
+RESPEAKER = ('hw:CARD=ArrayUAC10,DEV=0', 16000, 6)
+LEGACY_DASHBOARD = ('plughw:CARD=sndrpigooglevoi,DEV=0', 48000, 2)
 AUDIO_HZ = 20
 MAX_AUDIO_AGE = .35
 
 WAKE = 'hey bot box'
 GO = 'go to way point'
 FOLLOW = 'follow way points'
-COMMANDS = {GO: 'go_to_waypoint', FOLLOW: 'go_to_waypoint', 'cancel': 'cancel'}
-GRAMMAR = [WAKE, *COMMANDS, *(WAKE + ' ' + phrase for phrase in COMMANDS),
+SPIN = 'spin around'
+COMMANDS = {GO: 'go_to_waypoint', FOLLOW: 'go_to_waypoint', SPIN: 'spin_around', 'cancel': 'cancel'}
+NUMBERS = ('one','two','three','four','five','six','seven','eight','nine','ten')
+DIRECTIONS = ('forward','backward','left','right')
+DIGITS = {str(i):word for i,word in enumerate(NUMBERS,1)}
+
+
+def distance_commands():
+    """Generate exact, complete utterances for both Vosk and the wake gate."""
+    for feet, word in enumerate(NUMBERS, 1):
+        distance = word + (' foot' if feet == 1 else ' feet')
+        for direction in DIRECTIONS:
+            command = f'move {feet} {direction}'
+            for prefix in ('', 'go ', 'move '):
+                yield f'{prefix}{direction} {distance}', command
+                yield f'{prefix}{distance} {direction}', command
+
+
+MOVES = dict(distance_commands())
+GRAMMAR = [WAKE, *COMMANDS, *MOVES, *(WAKE + ' ' + phrase for phrase in (*COMMANDS, *MOVES)),
+           # Let the constrained recognizer report likely invalid requests
+           # instead of forcing negation, extra words or units into a move.
+           'do not move', "don't move", 'never move', 'do not go', "don't go",
+           'stop moving', WAKE + ' stop', 'go later', 'move twice',
+           'zero feet', 'eleven feet', 'twelve feet', 'thirteen feet', 'fourteen feet',
+           'fifteen feet', 'sixteen feet', 'seventeen feet', 'eighteen feet',
+           'nineteen feet', 'twenty feet', 'thirty feet', 'forty feet', 'fifty feet',
+           'sixty feet', 'seventy feet', 'eighty feet', 'ninety feet', 'one hundred feet',
+           'minus two feet', 'two point five feet', 'half a foot', 'one and a half feet',
+           'one meter', 'two meters', 'two inches', 'two steps', 'two yards',
+           'do not spin around', "don't spin around", 'never spin around', 'spin around later',
+           'spin around twice', 'stop spinning', 'turn around', 'look around',
            'do not go to way point', "don't go to way point", 'do not follow way points',
            "don't follow way points", 'never follow way points', 'never go to way point', 'stop',
            'follow way points later', 'follow way points tomorrow', 'go to way point later',
@@ -30,11 +64,15 @@ GRAMMAR = [WAKE, *COMMANDS, *(WAKE + ' ' + phrase for phrase in COMMANDS),
 
 
 def normalized(text):
-    return ' '.join(text.lower().replace('botbox', 'bot box').replace('waypoint', 'way point').split())
+    tokens = text.lower().replace('botbox', 'bot box').replace('waypoint', 'way point').split()
+    phrase = ' '.join(DIGITS.get(token, token) for token in tokens)
+    if phrase.startswith(WAKE + ', '):
+        phrase = WAKE + phrase[len(WAKE)+1:]
+    return phrase
 
 
 class WakeGate:
-    """Require two separately finalized utterances. One wake enables one command."""
+    """One wake enables one command. Only spin and distance can include their wake."""
     def __init__(self, window=5.):
         self.window = window
         self.deadline = None
@@ -52,10 +90,23 @@ class WakeGate:
         if not phrase and not words:
             return events
         action = None
+        inline = phrase.startswith(WAKE + ' ')
+        body = phrase[len(WAKE)+1:] if inline else phrase
+        movement = COMMANDS[SPIN] if inline and body == SPIN else MOVES.get(body)
         if phrase == WAKE:
             self.deadline = now + self.window
             action = {'event': 'wake'}
             reason = 'Wake accepted'
+        elif movement is not None:
+            awake = inline or self.deadline is not None
+            self.deadline = None
+            if not awake:
+                reason = 'Say Hey BotBox first'
+            elif confident_words(words, phrase, .75, .89):
+                action = {'event': 'command', 'command': movement}
+                reason = 'Command accepted'
+            else:
+                reason = 'Unclear spin command' if body == SPIN else 'Unclear distance command'
         elif phrase in COMMANDS:
             if self.deadline is None:
                 reason = 'Say Hey BotBox first'
@@ -78,6 +129,8 @@ class WakeGate:
                        'openEndpoint':'grammar','reason':reason})
         events.append({'event':'heard','text':shown[:120],'accepted':action is not None,'reason':reason})
         if action:
+            if inline:
+                events.append({'event': 'wake', 'inline': True})
             events.append(action)
         for event in events:
             event['monotonic_ms'] = round(now*1000)
@@ -85,7 +138,10 @@ class WakeGate:
 
 
 def confident_words(words, phrase, minimum, average):
-    if [w.get('word') for w in words] != phrase.split():
+    tokens = [w.get('word') for w in words]
+    if not all(isinstance(w, str) and len(w.split()) == 1 for w in tokens):
+        return False
+    if normalized(' '.join(tokens)) != phrase:
         return False
     scores = [w.get('conf',0.) for w in words]
     try:
@@ -126,6 +182,7 @@ def read_levels(raw, channels):
     if sys.byteorder != 'little':
         samples.byteswap()
     left = samples[::channels]
+    # Only conventional stereo devices participate in louder-channel selection.
     right = samples[1::2] if channels == 2 else left
     def dbfs(channel):
         energy = sum(value * value for value in channel) / len(channel)
@@ -196,6 +253,8 @@ def capture_audio(args, diagnostics):
                 awake = False
             expected = seq + 1
             if len(raw) != chunk_bytes:
+                if args.device == RESPEAKER[0]:
+                    raise RuntimeError('ReSpeaker unavailable. Check the USB connection and microphone access.')
                 raise RuntimeError('Microphone capture ended; check the selected ALSA input')
             if late:
                 continue
@@ -241,14 +300,27 @@ def capture_audio(args, diagnostics):
         signal.signal(signal.SIGTERM, previous_handler)
 
 
-if __name__ == '__main__':
+def listener_options(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--device', required=True)
+    parser.add_argument('--device')
     parser.add_argument('--model', required=True, type=Path)
-    parser.add_argument('--rate', type=int, default=48000, choices=(16000, 32000, 44100, 48000))
-    parser.add_argument('--channels', type=int, default=2, choices=(1, 2))
+    parser.add_argument('--rate', type=int, choices=(16000, 32000, 44100, 48000))
+    parser.add_argument('--channels', type=int, choices=(1, 2, 6))
+    opts = parser.parse_args(argv)
+    profile = (opts.device, opts.rate, opts.channels)
+    # A dashboard already running during this upgrade still supplies its old
+    # hard-coded profile. Migrate that launch without restarting mapping.
+    if opts.device in (None, RESPEAKER[0]) or profile == LEGACY_DASHBOARD:
+        opts.device, opts.rate, opts.channels = RESPEAKER
+    else:
+        opts.rate = opts.rate or 48000
+        opts.channels = opts.channels or 2
+    return opts
+
+
+if __name__ == '__main__':
     try:
-        listen(parser.parse_args())
+        listen(listener_options())
     except KeyboardInterrupt:
         pass
     except BrokenPipeError:

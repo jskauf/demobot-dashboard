@@ -1,0 +1,124 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const {test} = require('node:test');
+const os = require('node:os');
+const path = require('node:path');
+const fs = require('node:fs/promises');
+const {createRouteTrace} = require('./route_trace.js');
+
+async function fixture(t) {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'route-trace-'));
+  t.after(() => fs.rm(tmp, {recursive: true, force: true}));
+  const cacheDir = path.join(tmp, '.cache'), dir = path.join(cacheDir, 'demobot-routes');
+  const file = (n = 0) => path.join(dir, 'route-' + n + '.jsonl');
+  const logs = async n => (await fs.readFile(file(n), 'utf8')).trim().split('\n').map(s => JSON.parse(s));
+  return {tmp, cacheDir, dir, file, logs};
+}
+
+test('full scan pairs with its decision, timing and geometry without credentials', async t => {
+  const {cacheDir, dir, file, logs} = await fixture(t);
+  const trace = createRouteTrace({cacheDir});
+  const privateData = {routeToken: 'private', driver: 'private', pin: 'private', web_arm_session: 'private'};
+  const points = Array.from({length: 8192}, (_, i) => [i / 100, 0.41, 47]);
+  const telemetry = {clock_ms: 1000, lidar: {id: 52, points, ...privateData}, ros: {online: true},
+    mapping: {id: 49, pose: [0, 1, 2], reset: {ticket: 2, ...privateData}},
+    drive: {armed: true, rpm: [10, 11], ...privateData}, ultrasonic: {0: {state: 'live', meters: .4, ...privateData}}};
+  const state = {running: true, mapId: 43, reason: 'Planning', scanId: 52, correctionAngle: 3.4,
+    legs: [[[0, 1], [2, 3], [4, 5]], [[6, 7]]], check: 'grid mismatch', ...privateData};
+  trace.sample(telemetry, state, {motion: 'holding', velocity: [0, 0], reason: 'Holding',
+    gridId: 43, tickMs: 61, readMs: 7, gridWaitMs: 110, ...privateData});
+  telemetry.drive.rpm[0] = 0;
+  telemetry.mapping.id = 43;
+  trace.sample(telemetry, state, {velocity: [.3, 0], plannedTarget: [1, 2]});
+  trace.close();
+  trace.sample(telemetry, state);
+  await trace.close();
+  assert.equal((await fs.stat(dir)).mode & 0o077, 0);
+  assert.equal((await fs.stat(file())).mode & 0o077, 0);
+  const data = await logs();
+  assert.equal(data.length, 2);
+  assert.ok(!JSON.stringify(data).includes('private'));
+  const [[a, first], [b, second]] = data;
+  assert.equal(a.reason, 'Holding');
+  assert.equal(a.motion, 'holding');
+  assert.equal(a.correctionAngle, 3.4);
+  assert.equal(a.check, 'grid mismatch');
+  assert.equal(a.gridWaitMs, 110);
+  assert.equal(a.gridMismatch, true);
+  assert.equal(b.gridMismatch, false);
+  assert.deepEqual(a.legs, [[[0, 1], [2, 3]]]);
+  assert.deepEqual(a.plannedTarget, [0, 1]);
+  assert.deepEqual(b.plannedTarget, [1, 2]);
+  assert.deepEqual(first.lidar.points, points);
+  assert.deepEqual(first.drive.rpm, [10, 11]);
+  assert.deepEqual(second.drive.rpm, [0, 11]);
+  assert.equal(first.lidar.id, a.scanId);
+});
+
+test('rotate by byte limit and on each route, retaining at most four private files', async t => {
+  const {cacheDir, dir, file, logs} = await fixture(t);
+  const trace = createRouteTrace({cacheDir, maxBytes: 800});
+  for (let i = 1; i <= 6; i++) trace.sample({}, {reason: 'R'.repeat(240)});
+  await trace.close();
+  assert.equal((await fs.readdir(dir)).length, 4);
+  for (let i = 0; i < 4; i++) {
+    assert.ok((await fs.stat(file(i))).size <= 800);
+    assert.equal((await logs(i))[0][0].seq, 6 - i);
+  }
+  const next = createRouteTrace({cacheDir});
+  next.sample({}, {reason: 'new route'});
+  await next.close();
+  assert.equal((await logs())[0][0].reason, 'new route');
+  assert.equal((await logs(1))[0][0].seq, 6);
+});
+
+test('logging never blocks a drive tick and drops excess queued samples', async t => {
+  const {cacheDir, logs} = await fixture(t);
+  const trace = createRouteTrace({cacheDir});
+  // No filesystem completion can run while this synchronous burst executes.
+  for (let i = 0; i < 1000; i++) assert.equal(trace.sample({}, {}), undefined);
+  await trace.close();
+  const data = await logs();
+  assert.equal(data.length, 24);
+  assert.equal(data[23][0].seq, 24);
+});
+
+test('invalid and oversized records are skipped without interrupting later writes', async t => {
+  const {cacheDir, logs} = await fixture(t);
+  const trace = createRouteTrace({cacheDir, maxBytes: 1024});
+  trace.sample(null, null);
+  trace.sample({lidar: {points: Array(500).fill([1, 2])}}, {});
+  trace.sample({clock_ms: 42}, {running: true});
+  await trace.close();
+  const [[state, data]] = await logs();
+  assert.equal(state.seq, 3);
+  assert.equal(state.dropped, 2);
+  assert.equal(data.clock_ms, 42);
+});
+
+for (const unsafe of ['cache link', 'directory link', 'file link', 'public directory', 'hard link']) {
+  test('refuses a ' + unsafe + ' without disrupting the caller', async t => {
+    const {tmp, cacheDir, dir, file} = await fixture(t);
+    const other = path.join(tmp, 'unrelated');
+    await fs.writeFile(other, 'preserve', {mode: 0o600});
+    if (unsafe === 'cache link') await fs.symlink(tmp, cacheDir);
+    else {
+      await fs.mkdir(cacheDir, {mode: 0o700});
+      if (unsafe === 'directory link') await fs.symlink(tmp, dir);
+      else {
+        await fs.mkdir(dir, {mode: 0o700});
+        if (unsafe === 'file link') await fs.symlink(other, file());
+        if (unsafe === 'hard link') await fs.link(other, file());
+        if (unsafe === 'public directory') await fs.chmod(dir, 0o755);
+      }
+    }
+    const trace = createRouteTrace({cacheDir});
+    trace.sample({}, {running: true});
+    await trace.close();
+    assert.equal(await fs.readFile(other, 'utf8'), 'preserve');
+    if (unsafe === 'file link' || unsafe === 'hard link') assert.equal(await fs.readFile(file(), 'utf8'), 'preserve');
+    else await assert.rejects(fs.stat(file()), {code: 'ENOENT'});
+    await assert.rejects(fs.stat(file(1)), {code: 'ENOENT'});
+  });
+}

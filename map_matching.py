@@ -10,7 +10,8 @@ from scipy.ndimage import distance_transform_edt
 
 def prepare_map(tile):
     width, height = tile['width'], tile['height']
-    if not (0 < width <= 2048 and 0 < height <= 2048 and .0099 <= tile['resolution'] <= .2):
+    if not (type(width) is int and type(height) is int and 0 < width <= 4096 and
+            0 < height <= 4096 and width * height <= 12_582_912 and .0099 <= tile['resolution'] <= .2):
         raise ValueError('Invalid saved map geometry')
     with Image.open(io.BytesIO(base64.b64decode(tile['png'], validate=True))) as image:
         if image.size != (width, height):
@@ -26,7 +27,7 @@ def prepare_map(tile):
     return {'free': free, 'distance': distances, 'origin': tile['origin'], 'res': tile['resolution']}
 
 
-def scan_points(lidar, geometry):
+def scan_points(lidar, geometry, *, degrees_per_bin=3, with_bins=False):
     mount = geometry['lidar']
     bins = {}
     edges = list(zip(geometry['footprint'], geometry['footprint'][1:] + geometry['footprint'][:1]))
@@ -42,19 +43,21 @@ def scan_points(lidar, geometry):
         if all((bx-ax)*(y-ay) - (by-ay)*(x-ax) <= 0 for (ax, ay), (bx, by) in edges):
             continue
         # Equal angular weight stops one highly sampled wall from dominating.
-        index = int(degrees // 3)
+        index = int(degrees // degrees_per_bin)
         if index not in bins or meters < bins[index][0]:
             bins[index] = (meters, x, y)
-    return np.asarray([(x, y) for _, x, y in (bins[i] for i in sorted(bins))], dtype=float).reshape(-1, 2)
+    indices = sorted(bins)
+    points = np.asarray([bins[i][1:] for i in indices], dtype=float).reshape(-1, 2)
+    return (points, np.asarray(indices, dtype=int)) if with_bins else points
 
 
-def match_scan(grid, lidar, geometry, seed=None, verify=False):
+def match_scan(grid, lidar, geometry, seed=None, verify=False, *, degrees_per_bin=3, include_peak=False):
     """Find distinct basins globally, near a user seed, or verify a fixed pose."""
     if seed is not None and (len(seed) != 3 or not all(math.isfinite(v) for v in seed)):
         raise ValueError('Invalid map pose')
     if verify and seed is None:
         raise ValueError('Verification needs a map pose')
-    points = scan_points(lidar, geometry)
+    points = scan_points(lidar, geometry, degrees_per_bin=degrees_per_bin)
     result = {'status': 'insufficient', 'reason': 'Too few independent LiDAR returns',
               'pose': None, 'score': 0., 'rays': len(points)}
     if len(points) < 14 or np.linalg.norm(np.ptp(points, axis=0)) < .55:
@@ -150,10 +153,13 @@ def match_scan(grid, lidar, geometry, seed=None, verify=False):
     rival = next((r for r in ranked if separated(best,r,.26,math.radians(15))), None)
     margin = best[0]-(rival[0] if rival else 0.)
     result.update(score=round(best[0],3), margin=round(margin,3))
+    # Diagnostic only. An ambiguous peak is never returned as an accepted pose.
+    if include_peak:
+        result['peak'] = world(*best[1:])
     if best[0] < .60:
         result['reason'] = 'Live scan does not fit enough saved walls'
     elif margin < .075:
-        result.update(status='ambiguous', reason='Several map positions fit the scan; mark the robot and heading')
+        result.update(status='ambiguous', reason='Multiple positions match the scan')
     else:
         result.update(status='matched', pose=world(*best[1:]), reason='LiDAR matched the saved map')
     return result

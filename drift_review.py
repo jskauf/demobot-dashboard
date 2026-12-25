@@ -1,0 +1,178 @@
+"""Observe disagreement with a saved floor and independently test a correction.
+
+No navigation, map writes or actuator access. The global search runs in a
+different worker from the per-frame checks. Only the latter can confirm a fix.
+"""
+from collections import deque
+from dataclasses import dataclass
+import math
+import statistics
+
+from map_library import nearby, valid_pose
+from map_matching import match_scan
+from wall_check import wall_check
+
+
+def project(fix, old, new):
+    """Transport a map pose by measured relative odometry in SE(2)."""
+    yaw = math.remainder(fix[2] - old[2], math.tau)
+    c, s = math.cos(yaw), math.sin(yaw)
+    dx, dy = new[0] - old[0], new[1] - old[1]
+    return [fix[0] + c*dx - s*dy, fix[1] + s*dx + c*dy,
+            math.remainder(new[2] + yaw, math.tau)]
+
+
+@dataclass(frozen=True)
+class Frame:
+    scan: dict
+    geometry: dict
+    pose: list
+    odom: list
+
+    @property
+    def stamp(self):
+        return self.scan['stamp']
+
+
+def fresh_frame(packet, scan, geometry, clock):
+    """Reject old, unsynchronized or unavailable observations before matching."""
+    pose, odom = packet.get('pose'), packet.get('odom_pose')
+    stamp = scan.get('stamp')
+    if (not valid_pose(pose) or not valid_pose(odom) or not packet.get('wheels_online')
+            or type(scan.get('id')) is not int or scan['id'] <= 0
+            or not isinstance(stamp, (int, float)) or not -.02 <= clock - stamp <= .35):
+        return None
+    # The bridge restamps map -> odometry slightly into the future. The
+    # composed base pose and measured odometry must agree with the scan.
+    for key, skew in [('pose_stamp_ms', .20), ('odom_stamp_ms', .20),
+                      ('map_odom_stamp_ms', .75), ('pose_received_ms', .45)]:
+        value = packet.get(key)
+        if not isinstance(value, (int, float)) or not abs(value / 1000 - stamp) <= skew:
+            return None
+    return Frame(scan, geometry, list(pose), list(odom))
+
+
+@dataclass(frozen=True)
+class Candidate:
+    pose: list
+    odom: list
+    first_stamp: float
+    last_stamp: float
+    last_id: int
+
+
+class GlobalVotes:
+    """Worker-local state. All three proposals must be independent global fits."""
+    def __init__(self):
+        self.votes = []
+
+    def add(self, grid, frame):
+        if self.votes:
+            last = self.votes[-1][1]
+            if frame.stamp <= last.stamp or frame.scan['id'] <= last.scan['id']:
+                return None
+            if frame.stamp - self.votes[0][1].stamp > 4.:
+                self.votes.clear()
+        fit = match_scan(grid, frame.scan, frame.geometry, degrees_per_bin=.5)
+        q = fit.get('pose')
+        if (fit['status'] != 'matched' or fit['rays'] < 60 or fit['margin'] < .10
+                or not valid_pose(q) or nearby(q, frame.pose, .18, .12)
+                or wall_check(grid, frame.scan, frame.geometry, q)['state'] != 'agree'):
+            self.votes.clear()
+            return None
+        previous = [project(p, f.odom, frame.odom) for p, f in self.votes]
+        if not all(nearby(p, q, .10, .08) for p in previous):
+            self.votes.clear()
+        self.votes.append((q, frame))
+        if len(self.votes) < 3:
+            return None
+        poses = previous + [q]
+        fixed = [statistics.median(p[i] for p in poses) for i in range(2)]
+        offset = statistics.median(math.remainder(p[2] - q[2], math.tau) for p in poses)
+        fixed.append(math.remainder(q[2] + offset, math.tau))
+        result = Candidate(fixed, frame.odom, self.votes[0][1].stamp,
+                           frame.stamp, frame.scan['id'])
+        self.votes.clear()
+        return result
+
+
+class DriftReview:
+    """Single-owner fast path. A new epoch invalidates any in-flight search."""
+    def __init__(self):
+        self.recent = deque(maxlen=5)
+        self.drift = False
+        self.good = 0
+        self.last = None
+        self.cancel_search()
+
+    def cancel_search(self):
+        self.epoch = object()
+        self.candidate = None
+        self.checks = []
+
+    def interrupt(self):
+        self.recent.clear()
+        self.good = 0
+        self.cancel_search()
+        return dict(state='unavailable', drift=self.drift, confirmed=False,
+                    rays=0, known=0, hits=0, sectors=0, support=None, median=None,
+                    pose=None, odom=None, stamp=None, scan_id=None)
+
+    def observe(self, grid, frame):
+        if frame is None:
+            return self.interrupt()
+        if self.last:
+            if (frame.stamp <= self.last.stamp or
+                    frame.scan['id'] <= self.last.scan['id']):
+                return None
+            # A gap or a discontinuity in the relative motion breaks the
+            # chain even if the reported transform still disagrees.
+            dt = frame.stamp - self.last.stamp
+            if (dt > .85 or not nearby(self.last.odom, frame.odom, .08 + dt, .15 + 3*dt)
+                    or not nearby(project(self.last.pose, self.last.odom, frame.odom),
+                                  frame.pose, .18, .12)):
+                self.interrupt()
+        self.last = frame
+        result = wall_check(grid, frame.scan, frame.geometry, frame.pose)
+        state = result['state']
+        self.recent.append((frame.stamp, state))
+        bad = [ts for ts, status in self.recent if status == 'disagree']
+        if len(bad) >= 4 and .26 <= bad[-1] - bad[0] <= 2.:
+            self.drift = True
+        self.good = self.good + 1 if state == 'agree' else 0
+        if self.good >= 6:
+            self.drift = False
+        result.update(drift=self.drift, confirmed=False, stamp=frame.stamp,
+                      scan_id=frame.scan['id'], pose=frame.pose, odom=frame.odom)
+        if not self.drift or state != 'disagree' or len(bad) < 4:
+            self.cancel_search()
+        elif self.candidate:
+            self.verify(grid, frame, result)
+        return result
+
+    def searching(self):
+        return (self.drift and not self.candidate and self.recent
+                and self.recent[-1][1] == 'disagree'
+                and sum(state == 'disagree' for _, state in self.recent) >= 4)
+
+    def verify(self, grid, frame, result):
+        """Reproject a frozen hypothesis. Never refine it on held-out scans."""
+        candidate = self.candidate
+        if (frame.stamp <= candidate.last_stamp or frame.scan['id'] <= candidate.last_id
+                or frame.stamp - candidate.first_stamp > 6.):
+            self.cancel_search()
+            return
+        q = project(candidate.pose, candidate.odom, frame.odom)
+        fit = match_scan(grid, frame.scan, frame.geometry, seed=q,
+                         verify=True, degrees_per_bin=.5)
+        if (fit['status'] != 'matched' or fit['rays'] < 60 or fit['score'] < .60
+                or nearby(q, frame.pose, .18, .12)
+                or wall_check(grid, frame.scan, frame.geometry, q)['state'] != 'agree'):
+            self.cancel_search()
+            return
+        self.checks.append(fit['score'])
+        if len(self.checks) >= 6:
+            result.update(confirmed=True, proposal=q, heldout=min(self.checks),
+                          shift=math.dist(q[:2], frame.pose[:2]),
+                          yaw=math.degrees(math.remainder(q[2] - frame.pose[2], math.tau)))
+            self.cancel_search()

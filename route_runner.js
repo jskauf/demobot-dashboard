@@ -1,7 +1,8 @@
 'use strict';
 
 const { Worker, isMainThread, parentPort } = require('node:worker_threads');
-const { execFileSync } = require('node:child_process');
+const { decodeMapPixels } = require('./map_png.js');
+const { createRouteTrace } = require('./route_trace.js');
 const readline = require('node:readline');
 const { createWaypointPlanner, createRouteController, gridFromPixels } = require('./web/map.js');
 
@@ -12,9 +13,50 @@ if (dashboard.protocol !== 'http:' || dashboard.hostname !== '127.0.0.1') {
 }
 
 async function readJSON(path, timeout = 500) {
-  const response = await fetch(new URL(path, dashboard), {signal: AbortSignal.timeout(timeout)});
+  // The local server writes HTTP/1.1 headers and body separately. Closing
+  // each loopback connection avoids a delayed ACK on the next short reply.
+  const response = await fetch(new URL(path, dashboard), {
+    headers: {Connection: 'close'}, signal: AbortSignal.timeout(timeout),
+  });
   if (!response.ok) throw new Error('Dashboard returned ' + response.status);
   return response.json();
+}
+
+// Spoken distances specify one exact endpoint. The normal waypoint planner
+// can substitute a nearby goal or detour, neither of which is a voice request.
+function voicePlanIssue(route, result) {
+  if (!route.voiceMove) return '';
+  const leg = result.legs?.[0], target = route.goals[0];
+  if (result.error || result.adjusted?.length || result.legs?.length !== 1 ||
+      leg?.length !== 1 || result.straight?.[0] !== true ||
+      leg[0]?.[0] !== target[0] || leg[0]?.[1] !== target[1])
+    return result.error || 'Voice move stopped · no clear direct path';
+  return '';
+}
+
+function voiceMoveIssue(route, sample, lastMotion, now) {
+  if (!route.voiceMove) return '';
+  const m = sample.mapping, d = sample.drive, origin = route.startPose, target = route.goals[0];
+  if (!d || d.level !== 0 || d.follow_active || !route.voiceArm || d.web_arm_session !== route.voiceArm ||
+      (d.driver && d.driver !== 'web:' + route.id) ||
+      !Number.isFinite(d.rpm_stamp_ms) || d.rpm_stamp_ms > now || now - d.rpm_stamp_ms > 750)
+    return 'Voice move stopped · drive authorization changed';
+  if (!m?.pose?.every(Number.isFinite) || m.pose.length !== 3 || m.reset?.ticket !== route.voiceTicket ||
+      m.reset.pending || !m.wheels_online || !m.id)
+    return 'Voice move stopped · map changed';
+  const distance = Math.hypot(target[0] - origin[0], target[1] - origin[1]);
+  const age = now - route.voiceIssuedMs;
+  // Do not queue a delayed launch, or resume a blocked move minutes later.
+  if (!Number.isFinite(age) || age < 0 || age > 20000 + 16000*distance ||
+      (lastMotion === null ? age > 2500 : now - lastMotion > 2400))
+    return 'Voice move expired';
+  const dx = m.pose[0] - origin[0], dy = m.pose[1] - origin[1];
+  const dh = m.pose[2] - origin[2];
+  if (lastMotion === null && (Math.hypot(dx, dy) > .035 ||
+      Math.abs(Math.atan2(Math.sin(dh), Math.cos(dh))) > .04 ||
+      d.rpm?.length !== 2 || d.rpm.some(v => v !== 0)))
+    return 'Voice move stopped · start position changed';
+  return '';
 }
 
 async function plannerThread() {
@@ -24,28 +66,17 @@ async function plannerThread() {
     try {
       if (type === 'grid') {
         const tile = await readJSON('/api/map', 1500);
-        if (!Number.isInteger(tile.width) || !Number.isInteger(tile.height) ||
-            Math.min(tile.width, tile.height) < 1 || Math.max(tile.width, tile.height) > 2048) {
-          throw new Error('Invalid occupancy grid dimensions');
-        }
-        // PIL decodes the same lossless palette PNG used by the live map.
-        const decode = [
-          'import io, sys',
-          'from PIL import Image',
-          'im = Image.open(io.BytesIO(sys.stdin.buffer.read()))',
-          'assert im.size == (int(sys.argv[1]), int(sys.argv[2]))',
-          'sys.stdout.buffer.write(im.convert("RGB").getchannel("R").tobytes())',
-        ].join('\n');
-        const pixels = execFileSync('python3', ['-c', decode, String(tile.width), String(tile.height)], {
-          input: Buffer.from(tile.png, 'base64'), maxBuffer: tile.width * tile.height + 8192, timeout: 2000,
-        });
+        if (!Number.isSafeInteger(tile.id) || tile.id <= 0) throw new Error('Invalid occupancy grid ID');
+        const pixels = decodeMapPixels(tile);
         const grid = gridFromPixels(pixels, tile.width, tile.height, tile, 1);
-        planner.prepare(grid);
-        loadedId = tile.id;
+        // Send the verified cells immediately. This worker finishes the cost
+        // grid synchronously before it can process a plan for this revision.
         // The controller compares known-free cells around the current leg when a grid arrives.
         const free = grid.free.slice();
-        parentPort.postMessage({type, id: loadedId, grid: {width: grid.width, height: grid.height,
+        parentPort.postMessage({type, id: tile.id, grid: {width: grid.width, height: grid.height,
           origin: grid.origin, step: grid.step, free}}, [free.buffer]);
+        planner.prepare(grid);
+        loadedId = tile.id;
       } else if (type === 'plan' && loadedId === request.mapId) {
         const result = planner.plan(request);
         parentPort.postMessage({type, result: {...result, generation: request.generation, mapId: request.mapId}});
@@ -56,6 +87,23 @@ async function plannerThread() {
   });
 }
 
+// Retain nearby obstacles across a route stop. The local file can only add
+// measured obstacles to a new plan. Never restore commands, goals or owners.
+const fs = require('node:fs');
+const cacheFile = require('node:path').join(require('node:os').homedir(),'.cache','demobot-last-returns.json');
+function previousReturns(latest) {
+  if (!fs.existsSync(cacheFile)) return [];
+  const saved = JSON.parse(fs.readFileSync(cacheFile,'utf8'));
+  const m=latest.mapping;
+  if (saved.ticket !== m.reset?.ticket || saved.map !== m.id ||
+      latest.clock_ms < saved.at || latest.clock_ms-saved.at > 180000 ||
+      !m.odom_pose || !saved.odom || Math.hypot(m.odom_pose[0]-saved.odom[0],m.odom_pose[1]-saved.odom[1]) > .06 ||
+      Math.abs(m.odom_pose[2]-saved.odom[2]) > .08) return [];
+  if (!Array.isArray(saved.hits) || saved.hits.length>256 ||
+      !saved.hits.every(p=>Array.isArray(p) && p.length===2 && p.every(Number.isFinite)))
+    throw new Error('Invalid previous obstacle readings');
+  return saved.hits;
+}
 function run() {
   const input = readline.createInterface({input: process.stdin, terminal: false});
   const planner = new Worker(__filename);
@@ -68,12 +116,14 @@ function run() {
   let gridMismatchAt = null;
   let lastHealthy = performance.now();
   let lastDrive = null;
+  let lastVoiceMotion = null;
   let cyclePending = false;
   let finishing = null;
   let lastState = '';
   let lastReport = 0;
   let inFlight = Promise.resolve();
-  let timer;
+  let timer, previousTick = null, gridLoadMs = null;
+  const trace = createRouteTrace();
 
   function publish(state) {
     const serialized = JSON.stringify(state);
@@ -93,7 +143,7 @@ function run() {
   async function send(v, w) {
     const response = await fetch(new URL('/api/drive/cmd', dashboard), {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', 'X-DemoBot-Drive': '1',
+      headers: {Connection: 'close', 'Content-Type': 'application/json', 'X-DemoBot-Drive': '1',
         'X-DemoBot-Route': route.routeToken, Origin: dashboard.origin},
       body: JSON.stringify({id: route.id, pin: route.pin || '', v, w, time_ms: Date.now()}),
       signal: AbortSignal.timeout(650),
@@ -117,8 +167,20 @@ function run() {
       try { await send(0, 0); }
       catch (error) { finishing += ' · ' + error.message; }
     }
+    if (latest?.mapping && controller) {
+      const m=latest.mapping;
+      try {
+        fs.mkdirSync(require('node:path').dirname(cacheFile),{recursive:true,mode:0o700});
+        fs.writeFileSync(cacheFile+'.tmp',JSON.stringify({at:latest.clock_ms,map:m.id,
+          ticket:m.reset?.ticket,odom:m.odom_pose,hits:controller.nearbyReturns()}),{mode:0o600});
+        fs.renameSync(cacheFile+'.tmp',cacheFile);
+      } catch { process.stderr.write('Could not save nearby returns\n'); }
+    }
     await planner.terminate();
-    publish(status(false, finishing));
+    const ended = status(false, finishing);
+    if (latest) trace.sample(latest, ended, {motion:'stopped', velocity:[0,0], gridId});
+    void trace.close();
+    publish(ended);
     input.close();
     process.stdin.destroy();
   }
@@ -137,11 +199,17 @@ function run() {
       return;
     }
     if (message.type === 'grid') {
+      gridLoadMs = gridMismatchAt === null ? null : Math.round(performance.now()-gridMismatchAt);
       gridId = message.id;
       gridMismatchAt = null;
       loadingGrid = false;
       controller.setGridId(gridId, message.grid);
     } else {
+      const issue = voicePlanIssue(route, message.result);
+      if (issue) {
+        void finish(issue);
+        return;
+      }
       controller.acceptPlan(message.result);
     }
   });
@@ -153,10 +221,15 @@ function run() {
   async function driveTick() {
     if (cyclePending || finishing !== null) return;
     cyclePending = true;
+    const started = performance.now();
+    const tickMs = previousTick === null ? null : Math.round(started-previousTick);
+    previousTick = started;
+    let readMs = null;
     try {
       let issue = '';
       try {
         latest = await readJSON('/api/telemetry', 260);
+        readMs = Math.round(performance.now()-started);
         if (finishing !== null) return;
         if (!latest.drive?.online || !latest.drive.armed || latest.drive.estop || latest.drive.fault ||
             latest.drive.level !== route.level) {
@@ -167,6 +240,11 @@ function run() {
         }
         if (latest.mapping?.reset?.pending) {
           void finish('Map reset');
+          return;
+        }
+        const voiceIssue = voiceMoveIssue(route, latest, lastVoiceMotion, Date.now());
+        if (voiceIssue) {
+          void finish(voiceIssue);
           return;
         }
         controller.update(latest, geometry);
@@ -194,15 +272,21 @@ function run() {
         void finish('Invalid route command');
         return;
       }
+      const decided = performance.now();
+      const timing = {tickMs, readMs, decisionMs:Math.round(decided-started), gridId, gridLoadMs,
+        gridWaitMs:gridMismatchAt === null ? 0 : Math.round(decided-gridMismatchAt)};
       if (command.some(Boolean) || lastDrive?.some(Boolean)) {
+        if (route.voiceMove && command.some(Boolean)) lastVoiceMotion = Date.now();
         lastDrive = command;
         inFlight = send(...command);
         await inFlight;
       }
       if (finishing === null) {
         const motion = command[0] ? 'driving' : command[1] ? 'turning' : 'holding';
-        publish({...state, reason: issue ? 'Holding · ' + issue : state.reason,
-          motion, velocity: command, rpm: latest?.drive?.rpm || null});
+        const reason = issue ? 'Holding · ' + issue : state.reason;
+        trace.sample(latest, state, {...timing, sendMs:Math.round(performance.now()-decided),
+          motion, reason, velocity:command});
+        publish({...state, reason, motion, velocity: command, rpm: latest?.drive?.rpm || null});
       }
     } catch (error) {
       void finish('Route stopped · ' + error.message);
@@ -229,10 +313,12 @@ function run() {
         requestPlan: request => planner.postMessage({type: 'plan', request}),
       });
       controller.update(latest, geometry);
-      controller.start(route);
+      controller.start({...route,priorHits:previousReturns(latest)});
       lastHealthy = performance.now();
       requestGrid();
-      timer = setInterval(driveTick, 80);
+      // 20 Hz maximum, with at most one observation and command in flight.
+      // Repeated hardware samples keep their original freshness timestamps.
+      timer = setInterval(driveTick, 50);
       void driveTick();
     } catch (error) {
       void finish('Route could not start · ' + error.message);
@@ -252,5 +338,6 @@ function run() {
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => void finish('Route service stopping'));
 }
 
-if (isMainThread) run();
-else void plannerThread();
+if (!isMainThread) void plannerThread();
+else if (require.main === module) run();
+else module.exports = {voicePlanIssue, voiceMoveIssue};

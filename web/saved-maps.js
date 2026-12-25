@@ -39,16 +39,12 @@ function mapList(data) {
 
 function mountSavedMaps() {
   const el = id => document.getElementById(id);
-  const banner = el('savedMapBanner'), pickPose = el('savedMapPickPose');
+  const banner = el('savedMapBanner'), retry = el('savedMapRetry');
+  const search = el('savedMapSearch'), searchNote = el('searchNote');
   const form = el('savedMapSaveForm'), newMap = el('savedMapNew');
   const choice = el('savedMapChoice'), name = el('savedMapName'), save = el('savedMapSave');
-  const seed = el('savedMapSeed'), hint = el('savedMapSeedHint'), canvas = el('savedMapPreview');
-  const seedLoad = el('savedMapSeedLoad'), ctx = canvas.getContext('2d');
   let state = null, available = false, sending = '', feedback = '', querying = false, revision = 0, timer;
-  // Only open the preview in the tab that requested this load.
-  let requestedMap = '', checkingHint = false;
-  let chosenSeed = '', preview = null, previewId = '', pendingPreview = false, previewRequest = 0;
-  let position = null, heading = null, cursor = null, routeRunning = false, listing = '';
+  let routeRunning = false, listing = '', drive = null;
   const access = window.savedMaps = {navigationBlocked: false};
 
   async function api(path, body) {
@@ -61,21 +57,23 @@ function mountSavedMaps() {
   }
 
   const stopScan = el('savedMapStop');
-  let scanKey = '', heartbeat;
+  let scanKey = '', requestedId = '', heartbeat;
+  function cancelScan(key) {
+    void fetch('/api/maps/cancel', {method:'POST', keepalive:true,
+      headers:{'Content-Type':'application/json','X-DemoBot-Map':'1'},
+      body:JSON.stringify({scanKey:key})}).catch(()=>{});
+  }
   function endScan(cancel = false) {
     const key = scanKey;
     scanKey = '';
     clearInterval(heartbeat);
     stopScan.hidden = true;
-    if (key && cancel) {
-      void fetch('/api/maps/cancel', {method:'POST', keepalive:true,
-        headers:{'Content-Type':'application/json','X-DemoBot-Map':'1'},
-        body:JSON.stringify({scanKey:key})}).catch(()=>{});
-    }
+    if (key && cancel) cancelScan(key);
   }
-  function startScan(key) {
+  function startScan(key, searching) {
     let pending = false;
     scanKey = key;
+    stopScan.textContent = searching ? 'Stop search' : 'Stop scan';
     stopScan.hidden = false;
     heartbeat = setInterval(async () => {
       if (scanKey !== key || pending) return;
@@ -90,6 +88,11 @@ function mountSavedMaps() {
     }, 200);
   }
   stopScan.onclick = () => endScan(true);
+  el('stop').addEventListener('click', () => endScan(true));
+  window.addEventListener('keydown', event => {
+    if (event.key === 'Escape' || (event.key === ' ' && !event.target?.closest?.('button,select,summary')))
+      endScan(true);
+  });
   window.addEventListener('pagehide', () => endScan(true));
   document.addEventListener('visibilitychange', () => { if (document.hidden) endScan(true); });
 
@@ -97,91 +100,6 @@ function mountSavedMaps() {
     if (access.navigationBlocked === blocked) return;
     access.navigationBlocked = blocked;
     window.dispatchEvent(new Event('demobot-map-access'));
-  }
-
-  function resetPreview() {
-    ++previewRequest;
-    pendingPreview = false;
-    previewId = '';
-    preview?.image.close();
-    preview = position = heading = cursor = null;
-    seed.hidden = true;
-    el('savedMapMode').hidden = true;
-  }
-
-  function renderPreview() {
-    if (!preview) return;
-    const {image} = preview;
-    ctx.drawImage(image, 0, 0);
-    const unit = Math.max(1, canvas.width / Math.max(100, canvas.getBoundingClientRect().width));
-    function point(p, color) {
-      ctx.beginPath();
-      ctx.arc(...p, 4 * unit, 0, 2 * Math.PI);
-      ctx.fillStyle = color;
-      ctx.fill();
-      ctx.lineWidth = 2 * unit;
-      ctx.strokeStyle = '#10161b';
-      ctx.stroke();
-    }
-    if (position && heading) {
-      ctx.beginPath();
-      ctx.moveTo(...position);
-      ctx.lineTo(...heading);
-      ctx.strokeStyle = '#0274d0';
-      ctx.lineWidth = 3 * unit;
-      ctx.stroke();
-      point(heading, '#4d9dff');
-    }
-    if (position) point(position, '#78ebca');
-    if (cursor) point(cursor, '#f2cb82');
-    const instruction = !position ? (checkingHint ? 'No match. Tap BotBox’s location again.' : 'Tap where BotBox is.') :
-      !heading ? 'Tap a point straight ahead of BotBox.' : 'Check the position with LiDAR.';
-    if (hint.textContent !== instruction) hint.textContent = instruction;
-    el('savedMapSeedReset').hidden = !position;
-    seedLoad.hidden = !heading;
-    seedLoad.disabled = !position || !heading || !available || Boolean(sending) || state?.operation?.state === 'working' || routeRunning;
-    el('savedMapSeedReset').disabled = !position;
-  }
-
-  async function getPreview(id) {
-    if (previewId === id) return;
-    resetPreview();
-    const rev = previewRequest;
-    previewId = id;
-    pendingPreview = true;
-    seed.hidden = false;
-    const mode = el('savedMapMode');
-    mode.textContent = (state.maps.find(m => m.id === id)?.name || 'Map') + ' · Preview';
-    mode.hidden = false;
-    canvas.hidden = true;
-    seedLoad.hidden = el('savedMapSeedReset').hidden = true;
-    seedLoad.disabled = true;
-    el('savedMapSeedReset').disabled = true;
-    hint.textContent = 'Loading the saved floor map…';
-    try {
-      const tile = await api('/api/maps/preview?id=' + encodeURIComponent(id));
-      if (rev !== previewRequest) return;
-      if (!Number.isFinite(tile.resolution) || tile.resolution <= 0 || !Array.isArray(tile.origin) ||
-          tile.origin.length !== 3 || !tile.origin.every(Number.isFinite)) throw new Error('Invalid saved map geometry');
-      const bytes = Uint8Array.from(atob(tile.png), c => c.charCodeAt(0));
-      const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
-      if (rev !== previewRequest) { image.close(); return; }
-      if (image.width !== tile.width || image.height !== tile.height) {
-        image.close();
-        throw new Error('Saved map dimensions do not match');
-      }
-      canvas.width = tile.width;
-      canvas.height = tile.height;
-      canvas.hidden = false;
-      preview = {tile, image};
-      renderPreview();
-    } catch (error) {
-      if (rev === previewRequest) {
-        hint.textContent = 'Saved preview unavailable · ' + error.message;
-      }
-    } finally {
-      if (rev === previewRequest) pendingPreview = false;
-    }
   }
 
   function showForm(open) {
@@ -201,6 +119,7 @@ function mountSavedMaps() {
       choice.replaceChildren(placeholder, ...maps.map(m => new Option(m.name, m.id)));
       choice.value = '';
     }
+    const check = state?.localization;
     const busy = Boolean(sending) || op.state === 'working';
     if (scanKey && available && !busy) endScan();
     const locked = busy || !available || routeRunning;
@@ -211,31 +130,55 @@ function mountSavedMaps() {
     if (active && !form.hidden) showForm(false);
     save.disabled = newMap.disabled || Boolean(active) || !name.value.trim();
     const target = maps.find(m => m.id === op.id);
-    const uncertain = op.state === 'needs_seed' && target;
-    if (requestedMap && !busy && available) {
-      if (uncertain && op.id === requestedMap && !routeRunning) chosenSeed = requestedMap;
-      requestedMap = '';
-    }
-    if (chosenSeed && (!uncertain || chosenSeed !== op.id || busy || routeRunning)) chosenSeed = '';
-    pickPose.hidden = !uncertain || busy || Boolean(chosenSeed);
-    if (!pickPose.hidden) pickPose.textContent = 'Locate on ' + target.name;
-    pickPose.disabled = locked;
+    // A background startup check is not a user request to start a turn.
+    // Keep navigation blocked, but only offer retries for this page's selection.
+    const uncertain = op.state === 'needs_seed' && target && requestedId === op.id &&
+      (op.autoLocate || op.autoScan || op.search);
+    retry.hidden = !uncertain || busy;
+    retry.disabled = locked || Boolean(drive?.estop);
+    searchNote.hidden = search.hidden = retry.hidden || op.searchReady !== true ||
+      !state?.navigationBlocked || op.id !== state.selectedId;
+    search.disabled = search.hidden || retry.disabled || !drive?.online || drive.armed !== false ||
+      Boolean(drive.fault || drive.driver || drive.pin) ||
+      drive.rpm?.[0] !== 0 || drive.rpm?.[1] !== 0;
     let text = '';
     if (busy) text = (sending || op.action) === 'save' ? 'Saving map…' :
-      (!sending && op.autoScan && op.message || 'Checking position…');
+      (!sending && (op.continuous || op.autoLocate || op.autoScan || op.search) && op.message || 'Checking position…');
     else if (feedback) text = feedback;
     else if (!available) text = 'Saved maps unavailable';
-    else if (op.state === 'error') text = op.message || 'Map unavailable';
-    else if (uncertain) text = op.scanReason || (chosenSeed ? '' : 'LiDAR couldn’t confirm the position.');
-    else if (state?.navigationBlocked) text = op.message || 'Waiting for position';
+    else if (state?.driftConfirmed && !uncertain) {
+      text = op.continuous ? 'Position uncertain · select map for a 360° scan' :
+        'Position drift · park and disarm to verify';
+    }
+    else if (op.state === 'error') {
+      const diagnostic = /^(Wall verification failed|Restored pose could not be verified|Fresh scans|Recovery needs localization)/.test(op.message || '');
+      text = diagnostic ? (requestedId === op.id ? 'Position unverified' : '') : op.message || 'Map unavailable';
+    }
+    else if (uncertain) {
+      // The running service can still have an old manual-position prompt cached.
+      const reason = (op.scanReason || op.message || '')
+        .replace(/^360° scan inconclusive\..*$/, '360° scan complete · No reliable map match')
+        .replace(/^Too little evidence of nearby occlusion.*$/, 'Position unverified · Live scans didn’t confirm the saved walls')
+        .replace(/^Incomplete 360° view\..*$/, 'Incomplete 360° view')
+        .replace(/^Several map positions fit the scan.*$/, 'Multiple positions match the scan');
+      text = drive?.estop ? 'Scan paused · E-stop signal active' :
+        reason.startsWith('Scan paused. Check drive') ? 'Position unverified · Retry scan' :
+        /^(Wall verification failed|Fresh scans|Fresh LiDAR|Too few|Too little|No reliable|No free|Multiple positions|Live scan|Distant walls|Distant scans|Too much of the live view)/.test(reason)
+          ? 'Position unverified' : reason || 'Position unverified';
+    }
+    else if (state?.navigationBlocked) text = '';
+    else if (active && check) {
+      const detail = check.ambiguous ? 'Select map for a 360° scan' :
+        check.state === 'unavailable' ? 'Waiting for LiDAR' :
+        check.state === 'unknown' ? 'Exploring' :
+        check.drift ? 'Rechecking position…' :
+        check.state === 'agree' ? 'Position verified' : 'Checking walls…';
+      text = active.name + ' · ' + detail;
+    }
     else if (active) text = active.name + (op.state !== 'done' ? '' :
       op.action === 'save' ? ' · Saved' : op.action === 'load' ? ' · Position verified' : '');
     if (banner.textContent !== text) banner.textContent = text;
     banner.dataset.state = feedback || op.state === 'error' ? 'fault' : state?.navigationBlocked || busy ? 'waiting' : '';
-    if (chosenSeed) {
-      if (!pendingPreview) void getPreview(chosenSeed);
-      renderPreview();
-    } else if (previewId || !seed.hidden) resetPreview();
   }
 
   function schedule(delay) {
@@ -253,6 +196,8 @@ function mountSavedMaps() {
       if (!Array.isArray(data.maps) || !data.operation || typeof data.navigationBlocked !== 'boolean') {
         throw new Error('Invalid saved map status');
       }
+      drive = data.operation.state === 'needs_seed' ? await api('/api/drive/status').catch(() => null) : null;
+      if (generation !== revision) return;
       state = {...data, maps: mapList(data)};
       available = true;
       updateAccess(Boolean(sending === 'load' || data.navigationBlocked));
@@ -261,21 +206,64 @@ function mountSavedMaps() {
     } finally {
       querying = false;
       render();
-      schedule(generation !== revision ? 0 : (access.navigationBlocked || state?.operation?.state === 'working') ? 1000 : 5000);
+      schedule(generation !== revision ? 0 : (access.navigationBlocked || state?.operation?.state === 'working') ? 1000 : state?.activeId ? 2000 : 5000);
+    }
+  }
+
+  // Only a visible operator selection can prepare a turn. Use the dashboard's
+  // existing drive client and verify the same telemetry the turn reads.
+  async function prepareScan(key) {
+    const until = Date.now() + 1800;
+    function check() {
+      if (key !== scanKey || document.hidden || routeRunning || stopPending || actionPending ||
+          window.personFollow?.active() || Date.now() >= until) throw new Error('Scan cancelled');
+    }
+    function parked(d) {
+      if (d?.estop) throw new Error('Scan paused · E-stop signal active');
+      if (!d?.online || d.fault || d.pin || ![0,1,2].includes(d.level)) throw new Error('Check drive status');
+      if (d.armed !== false || d.driver || d.rpm?.length !== 2 || !d.rpm.every(r=>r===0))
+        throw new Error('Press Stop and park before loading a map');
+    }
+    const snapshot = async () => {
+      const [t,route,voice] = await Promise.all(['telemetry','route/status','voice/status'].map(
+        path => getJSON('/api/'+path,700)));
+      check();
+      if (route?.running !== false || voice?.enabled !== false || t.mapping?.reset?.pending)
+        throw new Error('Wait for an idle drive and disable voice control');
+      parked(t.drive);
+      const age = t.clock_ms - t.drive.rpm_stamp_ms;
+      if (!(age >= 0 && age < 900)) throw new Error('Waiting for fresh wheel speeds');
+      return t.drive.level;
+    };
+    check();
+    if (await snapshot() !== 0) {
+      check();
+      const result = await driveRequest('speed',{level:0});
+      check();
+      parked(result);
+      if (result.level !== 0) throw new Error('Slow speed unavailable');
+      // The hardware status cache follows the speed reply by one poll.
+      for (let i=0;i<4;i++) {
+        await new Promise(resolve=>setTimeout(resolve,160));
+        check();
+        if (await snapshot() === 0) return;
+      }
+      throw new Error('Slow speed not confirmed');
     }
   }
 
   async function submit(action, body) {
     if (sending || !available || state?.operation?.state === 'working' || routeRunning) return;
-    requestedMap = '';
-    checkingHint = Boolean(body.seed);
     sending = action;
-    chosenSeed = '';
     feedback = '';
     ++revision;
     if (action === 'load') updateAccess(true);
     render();
     try {
+      if (action === 'load') {
+        await prepareScan(body.scanKey);
+        if (scanKey !== body.scanKey || document.hidden || routeRunning) return;
+      }
       if (action === 'save' && body.id) {
         const fresh = await api('/api/maps');
         const active = mapList(fresh).find(row => !row.backup && row.id === fresh.activeId);
@@ -285,10 +273,12 @@ function mountSavedMaps() {
         if (!fresh.versionedSaves) body.name = revisionPrefix + active.id;
       }
       const reply = await api('/api/maps/' + action, body);
+      // Stop or pagehide can beat a load request to the server. Cancel that
+      // same key again when it is acknowledged, without granting a new lease.
+      if (action === 'load' && body.scanKey && scanKey !== body.scanKey) cancelScan(body.scanKey);
       if (reply.operation && Array.isArray(reply.maps)) state = reply;
       else if (reply.state) state = {...state, operation: reply};
       if (action === 'save') { name.value = ''; showForm(false); }
-      else requestedMap = body.id;
     } catch (error) {
       endScan(true);
       feedback = error.message;
@@ -301,33 +291,8 @@ function mountSavedMaps() {
     }
   }
 
-  function pick(point) {
-    if (!preview || sending || state?.operation?.state === 'working') return;
-    if (!position || heading) { position = point; heading = null; }
-    else if (savedMapPose(preview.tile, position, point)) heading = point;
-    else { hint.textContent = 'Choose a heading point farther from the robot center.'; return; }
-    cursor = null;
-    renderPreview();
-  }
-  canvas.tabIndex = 0;
-  canvas.onclick = event => {
-    const rect = canvas.getBoundingClientRect();
-    if (event.detail !== 0 && rect.width && rect.height) pick([(event.clientX - rect.left) * canvas.width / rect.width, (event.clientY - rect.top) * canvas.height / rect.height]);
-  };
-  canvas.onkeydown = event => {
-    if (!preview) return;
-    const deltas = {ArrowLeft:[-1,0], ArrowRight:[1,0], ArrowUp:[0,-1], ArrowDown:[0,1]};
-    if (!deltas[event.key] && event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    cursor ||= (heading || position || [canvas.width / 2, canvas.height / 2]).slice();
-    if (deltas[event.key]) {
-      const step = event.shiftKey ? 1 : Math.max(1, Math.round(.1 / preview.tile.resolution));
-      cursor = cursor.map((v, i) => Math.min((i ? canvas.height : canvas.width) - .5, Math.max(.5, v + deltas[event.key][i] * step)));
-      renderPreview();
-    } else pick(cursor);
-  };
   // Map input must never activate keyboard driving. Escape still reaches Stop.
-  for (const control of [choice, form, seed]) {
+  for (const control of [choice, form, retry, search, stopScan]) {
     control.addEventListener('keydown', event => {
       if (event.key !== 'Escape') event.stopPropagation();
     });
@@ -336,32 +301,35 @@ function mountSavedMaps() {
     const id = choice.value;
     // Reset so choosing the same map again retries localization.
     choice.value = '';
-    if (!id || choice.disabled) return;
+    locate(id, 'auto');
+  };
+  function locate(id, mode) {
+    if (!id || choice.disabled || scanKey) return;
     showForm(false);
     if (document.hidden) return;
     const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,'0')).join('');
-    startScan(key);
-    void submit('load', {id,scanKey:key});
-  };
+    requestedId = id;
+    startScan(key, mode === 'search');
+    const body = {id, scanKey:key};
+    if (mode === 'auto') body.autoLocate = true;
+    if (mode === 'search') body.search = true;
+    void submit('load', body);
+  }
   newMap.onclick = () => {
     if (newMap.disabled || !state) return;
     const active = state.maps.find(row => !row.backup && row.id === state.activeId);
     if (active) return submit('save', {id: active.id, savedMs: active.savedMs});
     feedback = '';
-    chosenSeed = '';
     showForm(form.hidden);
     render();
   };
   el('savedMapCancel').onclick = () => { showForm(false); feedback = ''; render(); };
-  pickPose.onclick = () => {
-    if (pickPose.disabled || pickPose.hidden) return;
-    showForm(false);
-    feedback = '';
-    checkingHint = false;
-    chosenSeed = state.operation.id;
-    render();
+  retry.onclick = () => {
+    if (!retry.disabled && !retry.hidden) locate(state.operation.id, 'scan');
   };
-  el('savedMapSeedCancel').onclick = () => { chosenSeed = ''; requestedMap = ''; render(); };
+  search.onclick = () => {
+    if (!search.disabled && !search.hidden) locate(state.operation.id, 'search');
+  };
   name.oninput = render;
   form.onsubmit = event => {
     event.preventDefault();
@@ -373,14 +341,9 @@ function mountSavedMaps() {
     }
     void submit('save', {name: name.value.trim()});
   };
-  el('savedMapSeedReset').onclick = () => { position = heading = cursor = null; renderPreview(); };
-  seedLoad.onclick = () => {
-    if (seedLoad.disabled || !preview || previewId !== chosenSeed) return;
-    const pose = savedMapPose(preview.tile, position, heading);
-    if (pose) void submit('load', {id: chosenSeed, seed: pose});
-  };
   window.addEventListener('demobot-route', ({detail}) => {
     const running = Boolean(detail.running);
+    if (running && scanKey) endScan(true);
     if (routeRunning !== running) { routeRunning = running; render(); }
   });
   void refresh();

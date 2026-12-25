@@ -17,6 +17,19 @@ class NeedsSeed(Exception):
     pass
 
 
+class AlignmentInvalidated(NeedsSeed):
+    """A new motion must not be started on a stale or changed reference."""
+
+
+class SweepUnmatched(NeedsSeed):
+    """All views acquired and drive stopped, but the panorama was inconclusive."""
+    def __init__(self, reason, odometry, finished, views=None):
+        super().__init__(f'360° scan complete · {reason}')
+        self.odometry = odometry
+        self.finished = finished
+        self.views = views
+
+
 def map_id(value):
     if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{32}', value):
         raise ValueError('Invalid saved map ID')
@@ -54,6 +67,10 @@ class MapLibrary:
         self.instance = None
         self.next_attempt = 0
         self.sweep = None
+        self.search_plan = None
+        self.wall_restore = False
+        self.position_lost = False
+        self.position_status = None
 
     @property
     def loading(self):
@@ -62,7 +79,7 @@ class MapLibrary:
 
     @property
     def blocked(self):
-        return self.loading or self.unverified
+        return self.loading or self.unverified or self.position_lost
 
     def rows(self):
         rows = []
@@ -105,8 +122,12 @@ class MapLibrary:
     def status(self):
         rows = self.rows()
         with self.condition:
+            operation = dict(self.operation)
+            if self.search_plan and self.search_plan.current(self, operation.get('id')):
+                operation['searchReady'] = True
             return {'maps': rows, 'versionedSaves': True, 'activeId': self.active_id, 'selectedId': self.selected_id, 'navigationBlocked': self.blocked,
-                    'operation': dict(self.operation)}
+                    'operation': operation, 'localization': self.position_status,
+                    'driftConfirmed': self.position_lost}
 
     def directory(self, identity):
         path = self.root / map_id(identity)
@@ -117,6 +138,28 @@ class MapLibrary:
     def preview(self, identity):
         return json.loads((self.directory(identity) / 'preview.json').read_text())
 
+    def reference_id(self, identity):
+        # A reviewed clean revision may be pinned for this floor. Its old
+        # walls remain independent even when the live graph is extended.
+        # Never compare unrelated maps or use a recovery graph as a baseline.
+        config = self.root / 'trusted-reference.json'
+        if not config.is_file():
+            return identity
+        pinned = map_id(json.loads(config.read_text())['id'])
+        current, seen = identity, set()
+        while current and current not in seen:
+            seen.add(current)
+            meta = json.loads((self.directory(current) / 'meta.json').read_text())
+            if meta.get('id') != current or meta.get('backup'):
+                break
+            if current == pinned:
+                return current
+            current = meta.get('replaces')
+        return identity
+
+    def reference_preview(self, identity):
+        return self.preview(self.reference_id(identity))
+
     def operation_update(self, **fields):
         with self.condition:
             self.operation.update(fields)
@@ -124,6 +167,12 @@ class MapLibrary:
     def begin(self, action, data):
         name, identity, seed = data.get('name'), data.get('id'), data.get('seed')
         key = data.get('scanKey')
+        search = data.get('search', False)
+        automatic = data.get('autoLocate', False)
+        if type(automatic) is not bool or (automatic and (not key or search)):
+            raise ValueError('Automatic localization requires a visible dashboard')
+        if type(search) is not bool or (search and not key):
+            raise ValueError('Search requires a live dashboard')
         if key is not None and (not self.sweep or action != 'load' or seed is not None or
                                 not isinstance(key,str) or not re.fullmatch(r'[0-9a-f]{32}',key)):
             raise ValueError('Invalid scan request')
@@ -147,7 +196,7 @@ class MapLibrary:
             reason = self.parked(action)
             if reason:
                 return 409, {'error': reason}
-            if action == 'save' and self.unverified:
+            if action == 'save' and (self.unverified or self.position_lost):
                 return 409, {'error': 'Relocalize or reset the map before saving'}
             if action == 'save' and identity is not None:
                 active = next((row for row in self.rows() if not row['backup'] and row['id'] == identity), None)
@@ -157,6 +206,12 @@ class MapLibrary:
                 name = active['name']
             elif name and any(row['name'].casefold() == name.casefold() for row in self.rows()):
                 return 409, {'error': 'That map name is already in use'}
+            if search and (self.operation.get('state') != 'needs_seed' or
+                           self.operation.get('id') != identity or not self.search_plan or
+                           not self.search_plan.current(self, identity)):
+                return 409, {'error': 'Search unavailable. Take a fresh scan.'}
+            plan = self.search_plan if search else None
+            self.search_plan = None
             self.operation = {'state': 'working', 'action': action, 'id': identity,
                               'message': 'Saving map' if action == 'save' else 'Matching live LiDAR to the saved map'}
             if action == 'load':
@@ -164,8 +219,14 @@ class MapLibrary:
             args = (action, identity, name, seed)
             if key:
                 self.sweep.request(key)
-                self.operation['autoScan'] = True
-                args += (True,)
+                if plan:
+                    self.operation.update(search=True, message='Checking search clearance…')
+                    args += (False, plan)
+                else:
+                    self.operation['autoScan'] = True
+                    if automatic:
+                        self.operation['autoLocate'] = True
+                    args += (True, None, automatic)
             threading.Thread(target=self.run, args=args, daemon=True).start()
             return 202, dict(self.operation)
 
@@ -176,6 +237,7 @@ class MapLibrary:
             if isinstance(instance, str) and re.fullmatch(r'[0-9a-f]{32}', instance) and self.instance != instance:
                 restarted = self.instance is not None
                 self.instance = instance
+                self.position_status = None
                 if self.selected_id:
                     self.active_id = None
                     self.unverified = self.awaiting_restore = True
@@ -266,20 +328,379 @@ class MapLibrary:
             time.sleep(.08)
         raise RuntimeError('Waiting for a fresh LiDAR scan')
 
-    def localize(self, prepared, seed):
+    def localize(self, prepared, seed, *, read_scan=None):
         from map_matching import match_scan
-        _, _, scan, geometry = self.fresh_scan()
+        read_scan = read_scan or self.fresh_scan
+        _, _, scan, geometry = read_scan()
         found = match_scan(prepared, scan, geometry, seed=seed)
         if found['status'] != 'matched':
             raise NeedsSeed(found['reason'])
         if not valid_pose(found.get('pose')):
             raise RuntimeError('Scan matcher returned an invalid pose')
         candidate = [float(value) for value in found['pose']]
-        _, _, check, geometry = self.fresh_scan(scan['id'])
+        _, _, check, geometry = read_scan(scan['id'])
         confirmation = match_scan(prepared, check, geometry, seed=candidate, verify=True)
         if confirmation['status'] != 'matched':
             raise NeedsSeed(confirmation['reason'])
         return candidate
+
+    def take_parked_sweep(self):
+        """Consume a local, same-boot handoff once across a service restart."""
+        path = self.root / 'parked-sweep.json'
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            data = json.loads(path.read_text())
+            if (data['id'] == self.selected_id == self.operation.get('id')
+                    and data['boot'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                    and 0 <= time.time()-data['stamp'] <= 600 and valid_pose(data['pose'])):
+                return data
+        except (KeyError, OSError, ValueError, TypeError):
+            return None
+        finally:
+            path.unlink(missing_ok=True)
+        return None
+
+    def localize_grid(self, prepared, instance, completed=None, *, viewpoint=None):
+        from map_alignment import align_grids, confirm_alignment, confirm_walls, ScanDisagreement
+        from map_matching import prepare_map
+        self.operation_update(message='Aligning live walls with the saved map…')
+        deadline = time.monotonic() + 20
+        tile, packet, initial, layout = self.fresh_scan(after=time.time()*1000)
+        origin = packet.get('pose')
+        odom = completed.odometry if completed else packet.get('odom_pose')
+        if viewpoint:
+            if (not completed or not completed.views or
+                    not nearby(odom, viewpoint.odom, .035, math.pi) or
+                    completed.end.epoch != viewpoint.epoch):
+                raise NeedsSeed('No independent search view')
+            odom = viewpoint.odom
+        last_ms = initial['stamp']*1000
+        seen = {initial['id']}
+
+        def check(current, stamp):
+            if (time.monotonic() >= deadline or self.instance != instance or
+                    (completed and time.monotonic()-completed.finished > 30)):
+                raise AlignmentInvalidated('Map alignment expired')
+            if (not current.get('wheels_online') or
+                    any(abs(stamp-(current.get(k) or 0)) > 750 for k in
+                        ('pose_stamp_ms', 'pose_received_ms', 'odom_stamp_ms', 'map_odom_stamp_ms'))):
+                raise AlignmentInvalidated('Waiting for current map transforms')
+            if (not nearby(odom, current.get('odom_pose'), .03, .04) or
+                    not nearby(origin, current.get('pose'), .04, .05)):
+                raise AlignmentInvalidated('Position changed during map alignment')
+
+        def next_frame():
+            nonlocal last_ms
+            _, current, scan, geometry = self.fresh_scan(after=last_ms)
+            last_ms = scan['stamp']*1000
+            if scan['id'] in seen:
+                raise AlignmentInvalidated('Repeated LiDAR frame during map alignment')
+            seen.add(scan['id'])
+            check(current, last_ms)
+            return scan, geometry
+
+        check(packet, last_ms)
+        if not tile:
+            raise NeedsSeed('Waiting for a live map')
+        handoff = self.take_parked_sweep() if completed is None else None
+        if self.recovery.exists() and not handoff and not (completed and completed.views):
+            raise NeedsSeed('Recovery needs a fresh independent map')
+        reference_pose = handoff['pose'] if handoff else origin
+        if completed and completed.views:
+            from map_alignment import turn_cloud
+            live = turn_cloud(completed.views, layout)
+            if viewpoint:
+                # Rotate only independent measured points into the new frame.
+                # During recovery, the current SLAM grid may be the target itself.
+                from map_alignment import rotation
+                live['turn_points'] = live['turn_points'] @ rotation(completed.end.yaw-viewpoint.yaw)
+        else:
+            try:
+                live = prepare_map(handoff['tile'] if handoff else tile)
+            except ValueError as exc:
+                raise NeedsSeed('Not enough live map detail') from exc
+        seed = align_grids(prepared, live, reference_pose, deadline)
+        def surround():
+            from map_alignment import confirm_surround
+            evidence = confirm_surround(prepared,live,reference_pose,seed,next_frame,
+                                        deadline,instance,odom)
+            check(self.snapshot()[1],time.time()*1000)
+            return evidence.pose,evidence
+        if handoff and handoff.get('parked_scans'):
+            # Only a recent same-boot, parked, independent map can cross a
+            # restart. Check continuity on raw frames before matching again.
+            from search_return import same_scene
+            prior=handoff['parked_scans']
+            if (not 0<=time.time()-handoff['stamp']<=120 or len(prior)!=3
+                    or len({x['id'] for x in prior})!=3):
+                raise NeedsSeed('Parked scan reference expired')
+            for old in prior:
+                scan,geometry=next_frame()
+                if not same_scene(old,scan,geometry):
+                    raise NeedsSeed('View changed during restart')
+            return surround()
+        if handoff:
+            # Odometry can reset across restarts. A fresh, unseeded search
+            # must independently agree before using the previous sweep.
+            from map_alignment import wall_scan
+            from map_matching import match_scan
+            matches = 0
+            for _ in range(3):
+                scan, geometry = next_frame()
+                view = wall_scan(prepared, scan, geometry, seed)
+                result = match_scan(prepared, view, geometry)
+                if (result['status'] == 'matched' and result['score'] >= .75 and
+                        result['margin'] >= .10 and nearby(seed, result['pose'], .10, .08)):
+                    matches += 1
+                elif result['status'] == 'matched' and not nearby(seed, result['pose'], .15, .12):
+                    raise NeedsSeed('Live position changed since the scan')
+            print('Parked sweep confirmed by', matches, 'of 3 global matches', flush=True)
+            if matches < 2:
+                raise NeedsSeed('Fresh LiDAR could not place the parked sweep')
+        self.operation_update(message='Checking aligned position with fresh LiDAR…')
+        # Exclude frames captured while the map comparison was running.
+        last_ms = max(last_ms, time.time()*1000)
+        evidence = None
+        training = []
+        def full_frame():
+            frame = next_frame()
+            if len(training) < 6:
+                training.append(frame)
+            return frame
+        try:
+            pose = confirm_alignment(prepared, seed, full_frame)
+        except ScanDisagreement as exc:
+            print('Full view inconclusive, checking wall geometry:', exc, flush=True)
+            self.operation_update(message='Checking distant walls against the full map…')
+            from map_alignment import NoNearClutter, NarrowViewTie
+            try:
+                evidence = confirm_walls(prepared, live, reference_pose, seed, next_frame,
+                                         deadline, instance, odom, training=training)
+            except NoNearClutter:
+                # Nearby clutter isn't the only reason 3-degree samples fail.
+                # Retry at native resolution on fresh frames without dropping sectors.
+                from map_alignment import confirm_dense, DenseMatch
+                self.operation_update(message='Checking full-resolution LiDAR…')
+                try:
+                    pose = confirm_dense(prepared, seed, next_frame)
+                except NarrowViewTie:
+                    return surround()
+                evidence = DenseMatch(pose, instance, list(odom), time.monotonic())
+            except NarrowViewTie:
+                return surround()
+            else:
+                pose = evidence.pose
+                self.operation_update(message='Verifying the wall match…')
+                self.verify_walls(prepared, evidence, round(time.time()*1000), restored=False)
+        check(self.snapshot()[1], time.time()*1000)
+        return pose, evidence
+
+    def check_lease(self):
+        try:
+            self.sweep.check()
+        except NeedsSeed as exc:
+            raise AlignmentInvalidated(str(exc)) from exc
+
+    def parked_dense(self, saved, instance, leased, *, viewpoint=None):
+        from map_alignment import confirm_dense, DenseMatch
+        deadline = time.monotonic()+12
+        after, initial, seen = time.time()*1000, None, set()
+        if viewpoint is not None:
+            # A search turn has already stopped. Tie every fresh scan to its
+            # measured end, not to an arbitrary first sample after alignment.
+            initial = list(viewpoint.odom)
+            deadline = min(deadline, viewpoint.finished + 30)
+        def fresh():
+            nonlocal after, initial
+            if leased:
+                self.check_lease()
+            _, packet, scan, geometry = self.fresh_scan(after=after)
+            if not scan['stamp']*1000 > after:
+                raise AlignmentInvalidated('LiDAR time did not advance')
+            after = scan['stamp']*1000
+            odom = packet.get('odom_pose')
+            if initial is None and valid_pose(odom):
+                initial = list(odom)
+            if (scan['id'] in seen or time.monotonic()>=deadline or self.instance!=instance
+                    or not packet.get('wheels_online') or not nearby(initial,odom,.03,.04)
+                    or any(abs(after-(packet.get(k) or 0))>750 for k in
+                           ('odom_stamp_ms','pose_stamp_ms','pose_received_ms','map_odom_stamp_ms'))):
+                raise AlignmentInvalidated('Position or timing changed during dense scan')
+            seen.add(scan['id'])
+            return scan, geometry
+        pose = confirm_dense(saved, None, fresh)
+        if leased:
+            self.check_lease()
+        if self.instance != instance or time.monotonic() >= deadline:
+            raise AlignmentInvalidated('Parked position expired')
+        return pose, DenseMatch(pose, instance, initial, time.monotonic())
+
+    def parked_global(self, saved, instance, viewpoint):
+        """Normal unseeded scan + independent fixed and global checks at the search stop."""
+        from map_matching import match_scan
+        after, seen = time.time()*1000, set()
+        deadline = min(time.monotonic()+8, viewpoint.finished+30)
+        def read(previous=None):
+            nonlocal after
+            self.check_lease()
+            data = self.fresh_scan(previous, after)
+            _, packet, scan, _ = data
+            stamp = scan['stamp']*1000
+            if (self.instance != instance or time.monotonic() >= deadline
+                    or scan['id'] in seen or not stamp > after or not packet.get('wheels_online')
+                    or not nearby(viewpoint.odom,packet.get('odom_pose'),.03,.04)
+                    or any(abs(stamp-(packet.get(k) or 0))>750 for k in
+                           ('odom_stamp_ms','pose_stamp_ms','pose_received_ms','map_odom_stamp_ms'))):
+                raise AlignmentInvalidated('Position or timing changed during global scan')
+            seen.add(scan['id'])
+            after = stamp
+            return data
+        candidate = self.localize(saved, None, read_scan=read)
+        _, _, scan, geometry = read()
+        check = match_scan(saved,scan,geometry)
+        self.check_lease()
+        if self.instance != instance or time.monotonic() >= deadline:
+            raise AlignmentInvalidated('Global scan expired')
+        if (check['status'] != 'matched' or check['margin'] < .10 or
+                not nearby(candidate, check['pose'], .08, .055)):
+            raise NeedsSeed('Fresh scans disagree on position')
+        return candidate, None
+
+    def locate_parked(self, saved, instance):
+        # Always collect a new view. Use a quick global fix if repeatable,
+        # or a live independent occupancy grid before considering rotation.
+        if instance and not self.active_id and not self.recovery.exists():
+            try:
+                self.operation_update(message='Checking full-resolution LiDAR…')
+                return self.parked_dense(saved, instance, True)
+            except AlignmentInvalidated:
+                raise
+            except NeedsSeed as exc:
+                print('Parked dense match inconclusive:', exc, flush=True)
+        self.operation_update(message='Checking fresh LiDAR while parked…')
+        _, initial, scan, _ = self.fresh_scan(after=time.time()*1000)
+        odom = initial.get('odom_pose')
+        try:
+            first = self.localize(saved, None)
+            from map_matching import match_scan
+            _, current, check, geometry = self.fresh_scan(after=time.time()*1000)
+            fit = match_scan(saved, check, geometry)
+            if (self.instance != instance or not current.get('wheels_online') or
+                    not nearby(odom, current.get('odom_pose'), .03, .04)):
+                raise AlignmentInvalidated('Position changed during map alignment')
+            if (fit['status'] == 'matched' and fit['margin'] >= .10 and
+                    nearby(first, fit['pose'], .08, .055)):
+                return first, None
+            raise NeedsSeed('Fresh scans disagree on position')
+        except AlignmentInvalidated:
+            raise
+        except NeedsSeed:
+            if self.active_id or self.recovery.exists():
+                raise
+            self.sweep.check()
+            return self.localize_grid(saved, instance)
+
+    def recent_saved_pose(self):
+        """A same-boot save is a corroborating measurement only, never a search seed."""
+        identity = self.operation.get('id')
+        if self.active_id or not identity or identity != self.selected_id:
+            return None
+        try:
+            meta = json.loads((self.directory(identity) / 'meta.json').read_text())
+            age = time.time() - meta['savedMs']/1000
+            if (meta['id'] == identity and not meta.get('backup') and valid_pose(meta['pose'])
+                    and 0 <= age <= min(600., time.clock_gettime(time.CLOCK_BOOTTIME))
+                    and nearby(self.snapshot()[1].get('odom_pose'), [0,0,0], .03, .04)):
+                return list(meta['pose'])
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            pass
+        return None
+
+    def find_position(self, saved, seed, auto_scan, *, automatic=False):
+        instance = self.instance
+        independent = not self.active_id and not self.recovery.exists()
+        # Only a visible dashboard request carrying a live scan lease may turn.
+        # A retry explicitly requests a new 360. Selecting a map tries parked scans first.
+        recent = self.recent_saved_pose() if not auto_scan and seed is None and instance else None
+        if (not auto_scan and instance and (independent or recent) and seed is None and
+                not (self.root/'parked-sweep.json').exists()):
+            try:
+                self.operation_update(message='Checking full-resolution LiDAR…')
+                candidate, evidence = self.parked_dense(saved, instance, False)
+                if recent and nearby(candidate, recent, .16, .08):
+                    from map_alignment import ParkedResume
+                    evidence = ParkedResume(candidate, instance, evidence.odometry,
+                                            evidence.finished, recent)
+                return candidate, evidence
+            except AlignmentInvalidated:
+                raise
+            except NeedsSeed as exc:
+                print('Parked dense match inconclusive:', exc, flush=True)
+        if not auto_scan:
+            if seed is None and not self.active_id and (self.root/'parked-sweep.json').is_file():
+                return self.localize_grid(saved, instance)
+            try:
+                return self.localize(saved, seed), None
+            except NeedsSeed:
+                resume = not self.active_id and (self.root/'parked-sweep.json').is_file()
+                if seed is not None or not (independent or resume) or not self.snapshot()[1].get('wheels_online'):
+                    raise
+                return self.localize_grid(saved, instance)
+        if automatic:
+            self.sweep.check()
+            try:
+                result = self.locate_parked(saved, instance)
+            except AlignmentInvalidated:
+                raise
+            except NeedsSeed as exc:
+                print('Parked scan inconclusive, checking turn clearance:', exc, flush=True)
+            else:
+                self.sweep.check()
+                return result
+            self.sweep.check()
+            if instance != self.instance:
+                raise AlignmentInvalidated('Mapping restarted during localization')
+        self.operation_update(message='Checking clearance…')
+        completed = None
+        try:
+            evidence = self.sweep.run(saved, keep_lease=True) if automatic else self.sweep.run(saved)
+        except SweepUnmatched as exc:
+            if not independent and not exc.views:
+                raise
+            completed = exc
+            print('360 panorama inconclusive, trying map alignment:', exc, flush=True)
+        except NeedsSeed as exc:
+            self.operation_update(scanReason=str(exc))
+            raise
+        limit = time.monotonic()+2.5
+        while self.parked('load') and time.monotonic()<limit:
+            time.sleep(.08)
+        if completed:
+            # Let SLAM publish the last sector. The sweep has already disarmed.
+            time.sleep(max(0., completed.finished + .8 - time.monotonic()))
+            try:
+                return self.localize_grid(saved, instance, completed)
+            except AlignmentInvalidated:
+                raise
+            except NeedsSeed:
+                if (not self.active_id and self.selected_id == self.operation.get('id') and
+                        self.unverified and getattr(completed, 'end', None) and self.instance == instance):
+                    from search_return import SearchPlan
+                    self.operation_update(message='Looking for a clearer view…')
+                    try:
+                        plan = SearchPlan.propose(self, saved, completed)
+                    except NeedsSeed as unavailable:
+                        print('No search view:', unavailable, flush=True)
+                    else:
+                        if self.instance == instance and plan.current(self, self.selected_id):
+                            self.search_plan = plan
+                            print('Search view degrees', math.degrees(plan.delta), flush=True)
+                            raise NeedsSeed('Position unverified · clearer view available')
+                raise
+        self.operation_update(message='Confirming 360° position…')
+        self.verify_sweep(saved, evidence, round(time.time()*1000))
+        return evidence.pose, evidence
 
     def verify_sweep(self, prepared, evidence, after, restored=False):
         from map_matching import sweep_support
@@ -317,36 +738,255 @@ class MapLibrary:
         print('360 verification failed', detail, flush=True)
         raise NeedsSeed('Fresh LiDAR could not confirm the 360° position')
 
-    def restore(self, path, prepared, candidate, sweep_match=None):
+    def verify_walls(self, prepared, evidence, after, restored):
+        from map_alignment import check_wall_pose, wall_scan, structural_view
         from map_matching import match_scan
+        seen = set()
+        last_ms = after
+        scores = []
+        deadline = time.monotonic() + (10 if restored else 3)
+        detail = 'waiting for current transforms'
+        while time.monotonic() < deadline:
+            tile, current, scan, geometry = self.fresh_scan(after=last_ms)
+            last_ms = scan['stamp']*1000
+            if (self.instance != evidence.instance or time.monotonic()-evidence.finished > 30
+                    or scan['id'] in seen):
+                raise AlignmentInvalidated('Wall evidence expired or mapping restarted')
+            seen.add(scan['id'])
+            if (not tile or not current.get('wheels_online') or
+                    any((current.get(k) or 0) <= after or abs(last_ms-current[k]) > 750
+                        for k in ('odom_stamp_ms','pose_stamp_ms','map_odom_stamp_ms','pose_received_ms'))):
+                scores.clear()
+                continue
+            if not nearby(evidence.odometry, current.get('odom_pose'), .03, .04):
+                raise AlignmentInvalidated('Robot moved after map alignment')
+            pose = current.get('pose') if restored else evidence.pose
+            if not nearby(evidence.pose, pose, .10, .09) or not check_wall_pose(prepared, evidence.points, pose):
+                detail = 'restored transform disagrees with surrounding walls'
+                scores.clear()
+                continue
+            try:
+                view = structural_view(scan, geometry, evidence.excluded)
+                view = wall_scan(prepared, view, geometry, pose, dense=bool(evidence.excluded))
+            except NeedsSeed as exc:
+                detail = str(exc)
+                scores.clear()
+                continue
+            check = match_scan(prepared, view, geometry, seed=pose, verify=True)
+            if check['status'] != 'matched':
+                detail = 'fresh wall fit %.3f' % check['score']
+                scores.clear()
+                continue
+            scores.append(check['score'])
+            if len(scores) >= (6 if restored else 3):
+                print('Distant walls verified', 'after load' if restored else 'before load',
+                      len(scores), 'scans, min score', min(scores), 'pose', pose, flush=True)
+                return
+        print('Wall verification failed', 'after' if restored else 'before', 'load',
+              detail, 'last pose', current.get('pose'), 'candidate', evidence.pose, flush=True)
+        if detail == 'waiting for current transforms':
+            raise AlignmentInvalidated('Waiting for current map transforms')
+        raise NeedsSeed('Wall verification failed · ' + detail)
+
+    @staticmethod
+    def current_walls(grid, scan, geometry, position):
+        # The independent, trusted reference supplies the global match and
+        # dense checks. Also corroborate the pose in the extended floor, where
+        # a duplicated wall can lower the global margin or occlude a ray.
+        from wall_check import wall_check
+        from map_alignment import rotation
+        import numpy as np
+        ox,oy,yaw = grid['origin']
+        xy = (np.asarray(position[:2])-[ox,oy]) @ rotation(-yaw)
+        x,y = np.floor(xy/grid['res']).astype(int)
+        h,w = grid['free'].shape
+        return (0 <= x < w and 0 <= y < h and grid['free'][y,x]
+                and wall_check(grid, scan, geometry, position)['state']=='agree')
+
+    def reference_fix(self, reference, current, instance):
+        candidate, evidence = self.parked_dense(reference, instance, False)
+        after = time.time()*1000
+        for _ in range(3):
+            _, packet, scan, geometry = self.fresh_scan(after=after)
+            after = scan['stamp']*1000
+            if (self.instance!=instance or not packet.get('wheels_online') or
+                    not nearby(evidence.odometry,packet.get('odom_pose'),.03,.04)):
+                raise AlignmentInvalidated('Position changed during floor comparison')
+            if not self.current_walls(current,scan,geometry,candidate):
+                raise NeedsSeed('Saved floor disagrees with the verified reference')
+        return candidate,evidence
+
+    def restore(self, path, prepared, candidate, sweep_match=None, *, active_grid=None):
+        from map_matching import match_scan
+        from map_alignment import WallMatch, DenseMatch, dense_restore_support, SurroundMatch, check_wall_pose
+        from map_alignment import ParkedResume, parked_resume_support
+        resume = isinstance(sweep_match, ParkedResume)
+        surround = isinstance(sweep_match, SurroundMatch)
+        dense_only = isinstance(sweep_match, DenseMatch)
         with self.drive_lock:
             reason = self.parked('load')
             if reason:
                 raise RuntimeError(reason)
-        self.ros('load', path, candidate)
-        self.invalidate()
-        after = round(time.time()*1000)
-        if sweep_match is not None:
+        before = self.snapshot()[1].get('odom_pose')
+        instance = self.instance
+        self.wall_restore = isinstance(sweep_match, WallMatch)
+        try:
+            if self.wall_restore:
+                # Give the ROS sensor publisher a full scan interval to switch
+                # to the same distance band used to confirm the parked pose.
+                time.sleep(.3)
+                with self.drive_lock:
+                    reason = self.parked('load')
+                    if reason:
+                        raise RuntimeError(reason)
+            self.ros('load', path, candidate)
+            self.invalidate()
+            after = round(time.time()*1000)
+            if self.wall_restore:
+                self.verify_walls(prepared, sweep_match, after, restored=True)
+                return
+        finally:
+            self.wall_restore = False
+        if sweep_match is not None and not dense_only:
             self.verify_sweep(prepared, sweep_match, after, restored=True)
             return
-        last = None
-        matches = 0
+        last, last_ms = None, after
+        matches = global_checks = 0
+        resume_globals, resume_checks = 0, []
+        high_res = []
+        supported = []
+        best_streak = best_support = 0
+        seen = set()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            tile, pose, scan, geometry = self.fresh_scan(last, after)
-            last = scan['id']
+            tile, pose, scan, geometry = self.fresh_scan(last, last_ms)
+            last, last_ms = scan['id'], scan['stamp']*1000
+            if last in seen or self.instance != instance:
+                raise AlignmentInvalidated('Mapping restarted or LiDAR frame repeated')
+            seen.add(last)
             reported = pose.get('pose')
-            if (not tile or not nearby(candidate, reported, .35, .35) or
-                    min(pose.get(k) or 0 for k in ('pose_stamp_ms', 'pose_received_ms', 'map_odom_stamp_ms')) <= after):
-                matches = 0
+            times = [pose.get(k) or 0 for k in ('pose_stamp_ms', 'pose_received_ms', 'map_odom_stamp_ms', 'odom_stamp_ms')]
+            if (not tile or not pose.get('wheels_online') or min(times) <= after or
+                    any(abs(last_ms-t)>750 for t in times) or not nearby(candidate, reported, .35, .35)):
+                matches = global_checks = resume_globals = 0
+                resume_checks.clear()
+                high_res.clear()
+                supported.clear()
                 continue
+            if before is not None and not nearby(before, pose.get('odom_pose'), .03, .04):
+                raise AlignmentInvalidated('Robot moved during map restoration')
+            if active_grid is not None:
+                # A trusted older map may resolve a duplicate corridor. Its
+                # coordinates must still agree with the actual graph we loaded.
+                if not self.current_walls(active_grid,scan,geometry,reported):
+                    global_checks = 0
+                    high_res.clear()
+                    supported.clear()
+                    continue
+            # A restored graph can snap to its last optimized node. For a recent
+            # parked save, independently verify that node AND the actual ROS
+            # transform. Never substitute the saved coordinates for the live pose.
+            if resume and nearby(sweep_match.saved_pose, reported, .04, .05):
+                anchor = sweep_match.saved_pose
+                if (time.monotonic()-sweep_match.finished > 30 or
+                        not nearby(sweep_match.odometry, pose.get('odom_pose'), .03, .04)):
+                    raise AlignmentInvalidated('Parked restore evidence expired')
+                matches = global_checks = 0
+                high_res.clear()
+                supported.clear()
+                if resume_globals < 2:
+                    fit = match_scan(prepared, scan, geometry, degrees_per_bin=.5)
+                    if (fit['status'] != 'matched' or fit['rays'] < 60 or fit['margin'] < .10 or
+                            not nearby(fit['pose'], candidate, .10, .08) or
+                            not nearby(fit['pose'], reported, .14, .08)):
+                        raise NeedsSeed('Fresh global scan disagrees with parked restore')
+                    resume_globals += 1
+                elif (parked_resume_support(prepared, scan, geometry, anchor, reported)
+                      and dense_restore_support(prepared, scan, geometry, candidate, candidate)):
+                    if resume_checks and not nearby(resume_checks[0], reported, .01, .01):
+                        resume_checks.clear()
+                    resume_checks.append(list(reported))
+                    if len(resume_checks) >= 6:
+                        print('Parked restore verified by 2 global and 6 three-pose checks,',
+                              'reported', reported, 'saved', anchor, 'candidate', candidate, flush=True)
+                        return
+                else:
+                    resume_checks.clear()
+                continue
+            resume_globals = 0
+            resume_checks.clear()
             result = match_scan(prepared, scan, geometry, seed=reported, verify=True)
             matches = matches+1 if result['status'] == 'matched' else 0
-            if matches >= 2:
+            if matches >= 2 and not dense_only:
                 return
+            # A coarse ray near an edge can dominate a 3-degree sector.
+            # Check the full measured resolution at the *actual* ROS transform,
+            # after two distinct, unseeded scans agree with both poses.
+            if before is None or not nearby(candidate, reported, .10, .08):
+                global_checks = 0
+                high_res.clear()
+                supported.clear()
+                continue
+            if surround:
+                if (self.instance != sweep_match.instance or time.monotonic()-sweep_match.finished>30 or
+                        not nearby(sweep_match.odometry,pose.get('odom_pose'),.03,.04)):
+                    raise AlignmentInvalidated('Surrounding map verification expired')
+                if not (check_wall_pose(prepared,sweep_match.points,reported) and
+                        check_wall_pose(prepared,sweep_match.far,reported)):
+                    global_checks=0
+                    high_res.clear()
+                    supported.clear()
+                    continue
+            if global_checks < 2:
+                if surround:
+                    fit=match_scan(prepared,scan,geometry,degrees_per_bin=.5,include_peak=True)
+                    if (fit['rays']<60 or fit['score']<.60 or
+                            not nearby(fit.get('peak'),candidate,.14,.08) or
+                            not nearby(fit.get('peak'),reported,.14,.08)):
+                        raise NeedsSeed('Live view disagrees with surrounding walls after load')
+                    global_checks+=1
+                    continue
+                fit = match_scan(prepared, scan, geometry, degrees_per_bin=.5 if dense_only else 3)
+                if dense_only and (fit['rays'] < 60 or fit['status'] == 'ambiguous'):
+                    global_checks = 0
+                    continue
+                if fit['status'] == 'matched':
+                    if not (nearby(fit['pose'], candidate, .10, .08) and
+                            nearby(fit['pose'], reported, .10, .08)):
+                        raise NeedsSeed('Restored transform disagrees with live scans')
+                    if fit['margin'] >= .10:
+                        global_checks += 1
+                continue
+            dense = match_scan(prepared, scan, geometry, seed=reported, verify=True, degrees_per_bin=.5)
+            if dense['status'] == 'matched' and dense['rays'] >= 60:
+                high_res.append(dense['score'])
+                best_streak = max(best_streak, len(high_res))
+            else:
+                high_res.clear()
+            if len(high_res) >= 6:
+                print('Restored pose verified by 2 global and 6 dense checks, min',
+                      min(high_res), 'reported', reported, 'candidate', candidate, flush=True)
+                return
+            # A graph load can move the scan-matched transform a few cm.
+            # Require a separate, uninterrupted six-frame verification at
+            # both positions. Never mix partial passes from the two methods.
+            if (dense_only and dense['rays'] >= 60 and
+                    dense_restore_support(prepared, scan, geometry, candidate, reported)):
+                if supported and not nearby(supported[0], reported, .01, .01):
+                    supported.clear()
+                supported.append(list(reported))
+                best_support = max(best_support, len(supported))
+                if len(supported) >= 6:
+                    print('Restored pose verified by 2 global and 6 paired wall checks,',
+                          'reported', reported, 'candidate', candidate, flush=True)
+                    return
+            else:
+                supported.clear()
+        print('Restored pose timeout, globals', global_checks, 'best dense', best_streak,
+              'best paired', best_support, 'reported', reported, 'candidate', candidate, flush=True)
         raise RuntimeError('Restored pose could not be verified with fresh LiDAR and map transforms')
 
-    def run(self, action, identity, name, seed, auto_scan=False):
+    def run(self, action, identity, name, seed, auto_scan=False, search=None, automatic=False, *, correction=None):
         try:
             if action == 'save':
                 path, _ = self.save(name, replaces=identity)
@@ -356,6 +996,7 @@ class MapLibrary:
                             raise RuntimeError('Map changed during save')
                         self.write_json(self.selection, {'id': path.name})
                         self.selected_id = self.active_id = path.name
+                        self.position_status = None
                 except Exception:
                     shutil.rmtree(path, ignore_errors=True)
                     raise
@@ -364,27 +1005,56 @@ class MapLibrary:
             from map_matching import prepare_map
             target = self.directory(identity)
             saved = prepare_map(self.preview(identity))
-            sweep_match = None
-            try:
-                candidate = self.localize(saved, seed)
-            except NeedsSeed:
-                if not auto_scan:
-                    raise
-                self.operation_update(message='Checking clearance…')
+            active_grid = reference_match = None
+            if (correction is None and not search and not auto_scan and seed is None and self.instance
+                    and not self.active_id and identity==self.selected_id and not self.recovery.exists()
+                    and not (self.root/'parked-sweep.json').exists()):
+                reference = self.reference_id(identity)
+                if reference != identity:
+                    trusted = prepare_map(self.preview(reference))
+                    try:
+                        reference_match = self.reference_fix(trusted,saved,self.instance)
+                        active_grid, saved = saved, trusted
+                    except AlignmentInvalidated:
+                        raise
+                    except NeedsSeed as exc:
+                        print('Trusted reference inconclusive:', exc, flush=True)
+            if reference_match:
+                candidate, sweep_match = reference_match
+            elif correction is not None:
+                # Internal evidence is never a public seed or a motion lease.
+                instance, expected, odom = correction
+                if (self.instance != instance or not self.position_lost or self.unverified
+                        or self.active_id != identity or self.selected_id != identity
+                        or self.recovery.exists() or auto_scan or search or automatic):
+                    raise AlignmentInvalidated('Reference changed before correction')
+                reference = self.reference_id(identity)
+                if reference != identity:
+                    active_grid, saved = saved, prepare_map(self.preview(reference))
+                    candidate, sweep_match = self.reference_fix(saved,active_grid,instance)
+                else:
+                    candidate, sweep_match = self.parked_dense(saved, instance, False)
+                if (not nearby(odom,sweep_match.odometry,.03,.04)
+                        or not nearby(candidate,expected,.10,.08)):
+                    raise AlignmentInvalidated('Parked scans disagree with the live estimate')
+            elif not search:
                 try:
-                    sweep_match = self.sweep.run(saved)
-                except NeedsSeed as exc:
-                    self.operation_update(scanReason=str(exc))
+                    candidate, sweep_match = self.find_position(saved, seed, auto_scan, automatic=automatic)
+                except AlignmentInvalidated:
                     raise
-                # A narrow scan should corroborate the full turn, not solve the
-                # whole map again with most of the field of view missing.
-                limit = time.monotonic()+2.5
-                while self.parked('load') and time.monotonic()<limit:
-                    time.sleep(.08)
-                self.operation_update(message='Confirming 360° position…')
-                self.verify_sweep(saved, sweep_match, round(time.time()*1000))
-                candidate = sweep_match.pose
-            if self.sweep and auto_scan:
+                except NeedsSeed:
+                    if not automatic or not self.search_plan:
+                        raise
+                    # Only the just-completed turn may supply a search plan.
+                    # No background retries or new leases on timeout or Stop.
+                    search, self.search_plan = self.search_plan, None
+                    self.sweep.check()
+                    self.operation_update(search=True, message='Checking search clearance…')
+            if search:
+                candidate, sweep_match, outbound = search.locate(self, saved)
+            elif self.sweep and auto_scan:
+                if automatic:
+                    self.sweep.check()
                 self.sweep.cancel()
             previous_id = self.active_id
             previously_unverified = self.unverified
@@ -399,9 +1069,23 @@ class MapLibrary:
                 backup, old_pose = self.save(name, backup=True)
                 self.write_json(self.recovery, {'id': backup.name, 'pose': old_pose})
                 self.unverified = True
+            # Verify that saving the backup did not invalidate the parked pose.
+            from map_alignment import WallMatch, DenseMatch
+            if isinstance(sweep_match, (WallMatch,DenseMatch)):
+                _, parked, _, _ = self.fresh_scan(after=time.time()*1000)
+                if (self.instance != sweep_match.instance or not parked.get('wheels_online') or
+                        time.monotonic()-sweep_match.finished > 30 or
+                        not nearby(sweep_match.odometry, parked.get('odom_pose'), .03, .04)):
+                    raise AlignmentInvalidated('Position changed before map load')
+            if search:
+                self.sweep.check()
+                search.verify_parked(self, outbound)
             try:
-                self.operation_update(message='Restoring graph and verifying live LiDAR')
-                self.restore(target, saved, candidate, sweep_match=sweep_match)
+                self.operation_update(message='Verifying saved map…')
+                if active_grid is None:
+                    self.restore(target, saved, candidate, sweep_match=sweep_match)
+                else:
+                    self.restore(target, saved, candidate, sweep_match=sweep_match,active_grid=active_grid)
             except Exception as error:
                 self.operation_update(message='Restoring the previous map')
                 try:
@@ -413,29 +1097,48 @@ class MapLibrary:
                 self.recovery.unlink()
                 self.active_id, self.unverified = previous_id, previously_unverified
                 raise RuntimeError(f'{error}. The previous map was restored and verified') from error
+            if search:
+                from map_alignment import WallMatch
+                # Keep the confirmed wall band through the return. Only the
+                # SLAM input is filtered. Clearance always uses every raw hit.
+                self.wall_restore = isinstance(sweep_match, WallMatch)
+                try:
+                    search.return_to_start(self, saved, candidate, outbound)
+                finally:
+                    self.wall_restore = False
             self.write_json(self.selection, {'id': identity})
             self.recovery.unlink()
             self.selected_id = self.active_id = identity
-            self.unverified = self.awaiting_restore = False
-            self.operation_update(state='done', message='Map loaded and position verified')
-        except NeedsSeed as error:
-            if auto_scan:
-                self.sweep.cancel()
-            self.operation_update(state='needs_seed', message=str(error)[:220])
+            with self.condition:
+                self.unverified = self.awaiting_restore = self.position_lost = False
+                self.position_status = None
+                self.operation_update(state='done', message='Map loaded and position verified')
+            if correction is not None:
+                print('Live localization: map corrected and verified', identity, flush=True)
         except Exception as error:
-            if auto_scan:
-                self.sweep.cancel()
-            self.operation_update(state='error', message=str(error)[:220])
+            state = 'needs_seed' if isinstance(error, NeedsSeed) else 'error'
+            message = str(error)
+            print('Map operation ended', action, state, message, flush=True)
+            if auto_scan or search:
+                try:
+                    self.sweep.cancel()
+                except RuntimeError as stop_error:
+                    state = 'error'
+                    if str(stop_error) not in message:
+                        message = f'{stop_error} Scan interrupted: {message}'
+            self.operation_update(state=state, message=message[:220])
         finally:
             with self.condition:
                 self.condition.notify_all()
 
     def reset_done(self):
         with self.condition:
+            self.search_plan = None
             self.recovery.unlink(missing_ok=True)
             self.selection.unlink(missing_ok=True)
             self.selected_id, self.awaiting_restore = None, False
             self.active_id, self.unverified = None, False
+            self.position_lost, self.position_status = False, None
             self.operation = {'state': 'idle', 'action': None, 'id': None, 'message': ''}
 
 

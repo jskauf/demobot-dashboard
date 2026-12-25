@@ -22,8 +22,12 @@ class Bot:
         drive={'online':True,'armed':self.armed,'level':0,'rpm_stamp_ms':self.time*1000-100,'rpm':[-6,6] if self.velocity else [0,0]}
         scan={'points':[[d%360,2,10] for d in range(-69,70,2)],'id':int(self.time*10),'stamp':self.time-.1}
         data={'drive':drive,'lidar':scan,'ros':{'online':True},'ultrasonic':{str(i):{'state':'live','meters':2} for i in range(5)},
-              'mapping':{'id':1,'odom_pose':[0,0,math.remainder(self.angle,math.tau)],'reset':{'pending':False},'wheels_online':True,'odom_stamp_ms':self.time*1000-100}}
+              'mapping':{'id':1,'odom_pose':[0,0,math.remainder(self.angle,math.tau)],'reset':{'pending':False},'wheels_online':True,'wheel_stamp_ms':drive['rpm_stamp_ms'],'odom_stamp_ms':self.time*1000-100}}
         gyro={'yaw':self.angle,'stamp':self.time,'rate':self.velocity,'epoch':99}
+        if self.case=='old_rpm' or self.case=='phase' and self.time<1002:
+            drive['rpm_stamp_ms']=self.time*1000-410
+        if self.case=='stuck_feedback':
+            data['mapping']['wheel_stamp_ms']=1000000
         if self.case=='far':
             data['ultrasonic']['3']={'state':'out_of_range','limit':'far','raw_um':7941068,'meters':None}
         if self.case=='blocked': data['ultrasonic']['0']['meters']=.32
@@ -38,7 +42,9 @@ class Bot:
     def drive(self,path,args=None):
         self.log.append(path)
         if path=='/stop':self.armed=False;self.velocity=0
-        if path=='/arm':self.armed=True
+        if path=='/arm':
+            if self.case=='phase':assert self.time >= 1002
+            self.armed=True
         return 200,self.inputs()[0]['drive']
     def send(self,owner,w):
         assert self.armed and w in (0,-.5,-.25)
@@ -74,6 +80,16 @@ class TestSweep(unittest.TestCase):
                 if why in ['blocked','missing']:self.assertEqual(b.log,[])
                 else:self.assertEqual(b.log[-1],'/stop')
                 self.assertLess(b.angle,.6)
+    def test_fresh_wheel_phase_before_and_after_arm(self):
+        self.assertEqual(Bot('phase').simulate(), [2,1,0])
+        for case in ('old_rpm', 'stuck_feedback'):
+            b=Bot(case)
+            with self.assertRaisesRegex(NeedsSeed, 'wheel'):
+                b.simulate()
+            self.assertFalse(b.armed)
+            self.assertEqual(b.angle, 0)
+            self.assertEqual(b.log, [] if case=='old_rpm' else ['/status','/arm','/stop'])
+
     def test_turn_clearance_at_actual_sensor_offsets(self):
         from map_sweep import vet
         b = Bot('ok')

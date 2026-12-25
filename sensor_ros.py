@@ -33,6 +33,7 @@ class DemoBotSensors(Node):
             key: self.create_publisher(types.get(key, Range), topic, qos_profile_sensor_data)
             for key, topic in TOPICS.items()
         }
+        self.slam_scan = self.create_publisher(LaserScan, '/demobot/slam_scan', qos_profile_sensor_data)
         self.seen = {}
         self.last_heartbeat = 0
         self.create_timer(.065, self.publish_samples)
@@ -50,7 +51,7 @@ class DemoBotSensors(Node):
             result.data = response.read()
             self.publish('camera', int(response.headers['X-Frame-Id']), result, 'camera_optical_frame')
 
-    def publish_scan(self, scan):
+    def publish_scan(self, scan, wall_restore=False):
         message = LaserScan()
         bins = 720
         message.angle_min = -math.pi
@@ -79,6 +80,17 @@ class DemoBotSensors(Node):
         message.scan_time = float(scan['period'])
         self.publish('lidar', scan['id'], message, 'lidar_frame', Time(nanoseconds=round(scan['stamp'] * 1e9)))
 
+        # The normal scan topic and the dashboard always retain every return.
+        # During a parked graph load, localize using the same walls as the matcher.
+        if wall_restore:
+            from copy import deepcopy
+            message = deepcopy(message)
+            for i, distance in enumerate(message.ranges):
+                if distance < 1.25:
+                    message.ranges[i] = math.nan
+                    message.intensities[i] = 0.
+        self.slam_scan.publish(message)
+
     def publish_range(self, channel, reading):
         msg = Range()
         msg.radiation_type = Range.ULTRASOUND
@@ -99,7 +111,7 @@ class DemoBotSensors(Node):
                     self.last_heartbeat = now
             lidar = data['lidar']
             if lidar['id'] and lidar['id'] != self.seen.get('lidar'):
-                self.publish_scan(lidar)
+                self.publish_scan(lidar, data.get('slam_wall_restore') is True)
             for channel, reading in data['ultrasonic'].items():
                 if (reading['id'] and reading['state'] != 'unavailable'
                         and reading['id'] != self.seen.get(f'ultrasonic_{channel}')):

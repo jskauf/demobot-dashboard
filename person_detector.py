@@ -1,4 +1,5 @@
-"""Hailo-8 COCO person detection. Input is a camera JPEG, output is normalized boxes."""
+"""Hailo-8 COCO boxes, with an optional private appearance channel for Follow."""
+import base64
 import io
 import json
 import select
@@ -16,8 +17,13 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
 MODEL = Path(__file__).resolve().parent / 'models' / 'yolov8s_h8.hef'
 POSE_MODEL = MODEL.with_name('yolov8s_pose_h8.hef')
+REID_MODEL = MODEL.with_name('osnet_x1_0.hef')
+REID_DIM = 512
+REID_LIMIT = 4
 SIZE = 640
 THRESHOLD = .50
+BEARING_ONLY = 1 << 31  # top bit of the private JPEG length field
+WITH_REID = 1 << 30     # only requested by the Pi-local Follow worker
 
 
 def person_boxes(rows, width, height, left, top):
@@ -35,8 +41,69 @@ def person_boxes(rows, width, height, left, top):
     return boxes
 
 
+def _descriptor(output):
+    """Quantize a single dequantized OSNet embedding for cosine matching."""
+    import numpy as np
+    vec = np.asarray(output, dtype=np.float32).squeeze()
+    if vec.shape != (REID_DIM,) or not np.isfinite(vec).all():
+        return None
+    peak = float(np.abs(vec).max())
+    if peak <= 1.e-8:
+        return None
+    # Peak scaling preserves the direction without clipping large features.
+    # The consumer unit-normalizes the signed bytes before computing cosine.
+    packed = np.rint((vec / peak) * 127.).astype(np.int8)
+    return base64.b64encode(packed.tobytes()).decode('ascii')
+
+
+def _valid_descriptor(value):
+    if not isinstance(value, str) or len(value) != ((REID_DIM+2)//3)*4:
+        return None
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except ValueError:
+        return None
+    return value if len(raw) == REID_DIM and any(raw) else None
+
+
+def _appearance(rgb, boxes, infer, meta, partial):
+    """Publish each finished crop atomically, preserving detector box order."""
+    import numpy as np
+    from PIL import Image
+    width, height = rgb.size
+    result = [None] * len(boxes)
+    candidates = []
+    for i, (x0,y0,x1,y1,score) in enumerate(boxes):
+        left, top = round(x0*width), round(y0*height)
+        right, bottom = round(x1*width), round(y1*height)
+        if right-left >= 12 and bottom-top >= 24:
+            candidates.append((score, i, (left,top,right,bottom)))
+    for _, i, rect in sorted(candidates, key=lambda c: -c[0])[:REID_LIMIT]:
+        crop = rgb.crop(rect).resize((128,256), Image.Resampling.BILINEAR)
+        output, = infer(np.array(crop, dtype=np.uint8)[None,...]).values()
+        result[i] = _descriptor(output)
+        if partial is not None:
+            # On timeout the worker may be starting the next crop. Keep the
+            # returned snapshot immutable even while those results arrive.
+            partial[-1] = dict(meta, reid=result.copy())
+    return result
+
+
+def _probe_reid(infer):
+    """Check model shape and accelerator operation without any camera input."""
+    import numpy as np
+    sample = np.zeros((1,256,128,3), np.uint8)
+    sample[0,:,:,0] = np.arange(256, dtype=np.uint8)[:,None]
+    sample[0,:,:,1] = np.arange(128, dtype=np.uint8)[None,:]
+    started = time.monotonic()
+    output, = infer(sample).values()
+    if _descriptor(output) is None:
+        raise ValueError('Invalid OSNet descriptor')
+    return round((time.monotonic()-started)*1000, 2)
+
+
 @contextmanager
-def detector():
+def detector(*, check_reid=False):
     os.environ['OPENBLAS_NUM_THREADS'] = '1'
     import hailo_platform as hailo
     import numpy as np
@@ -63,8 +130,19 @@ def detector():
         if POSE_MODEL.is_file():
             from pose_decoder import pose_people
             localize = network(POSE_MODEL)
+        reidentify = None
+        if REID_MODEL.is_file() or check_reid:
+            try:
+                appearance = network(REID_MODEL)
+                latency = _probe_reid(appearance)
+                reidentify = appearance
+                print(f'OSNet ready: {REID_DIM} features, probe {latency} ms', file=sys.stderr, flush=True)
+            except Exception as error:
+                if check_reid:
+                    raise
+                print('OSNet unavailable:', type(error).__name__, file=sys.stderr, flush=True)
         batch = np.empty((1, SIZE, SIZE, 3), np.uint8)
-        def detect(jpeg, partial=None):
+        def detect(jpeg, partial=None, bearing_only=False, with_reid=False):
             stamp = round(time.time() * 1000)
             with Image.open(io.BytesIO(jpeg)) as img:
                 ratio = SIZE / max(img.size)
@@ -76,11 +154,20 @@ def detector():
                 batch[0,top:top+h,left:left+w] = rgb.resize((w,h), Image.Resampling.BILINEAR)
                 nms, = detect_boxes(batch).values()
                 boxes = person_boxes(nms[0][0], w, h, left, top)[:12]
-                if localize is None:
-                    return boxes
-                if partial is not None:
-                    partial.extend(boxes)
                 legs = [None] * len(boxes)
+                # Completed detections are useful even when the optional
+                # pose network misses its deadline. No fabricated joints.
+                rectangles = boxes + [{'poseMs':stamp, 'legs':legs}]
+                if bearing_only and with_reid and reidentify is not None:
+                    meta = rectangles[-1]
+                    if partial is not None:
+                        partial.extend(boxes + [dict(meta, reid=[None] * len(boxes))])
+                    descriptors = _appearance(rgb, boxes, reidentify, meta, partial)
+                    return boxes + [dict(meta, reid=descriptors)]
+                if bearing_only or localize is None:
+                    return rectangles
+                if partial is not None:
+                    partial.extend(rectangles)
                 if boxes:
                     # A square crop preserves the person's full height and
                     # avoids spending pose resolution on the letterbox bars.
@@ -130,6 +217,12 @@ def associate_legs(boxes, candidates):
 # a time, no frame backlog. Without a fresh result the camera still streams.
 
 
+def _infer(completed, detect, *args):
+    # A late Future may live until the next request. Keep its result empty
+    # so a delayed crop cannot leave a descriptor there between sessions.
+    completed.append(detect(*args))
+
+
 def _serve(link, stream, detect):
     # The camera subprocess has an 85ms response deadline. Drop late pose
     # results within this process so a single slow frame cannot reset Hailo.
@@ -142,6 +235,9 @@ def _serve(link, stream, detect):
             if not header:
                 break
             length, = struct.unpack('!I', header)
+            bearing_only = bool(length & BEARING_ONLY)
+            with_reid = bool(length & WITH_REID)
+            length &= ~(BEARING_ONLY | WITH_REID)
             if not 0 < length <= 1_000_000:
                 break
             jpeg = stream.read(length)
@@ -151,15 +247,24 @@ def _serve(link, stream, detect):
             if pending is None or pending.done():
                 if pending is not None:
                     pending.result()  # propagate any delayed native failure
-                partial = []
-                pending = pool.submit(detect, jpeg, partial)
+                partial, completed = [], []
+                if bearing_only and with_reid:
+                    pending = pool.submit(_infer, completed, detect, jpeg, partial, True, True)
+                elif bearing_only:
+                    pending = pool.submit(_infer, completed, detect, jpeg, partial, True)
+                else:
+                    pending = pool.submit(_infer, completed, detect, jpeg, partial)
                 try:
-                    rows = pending.result(timeout=.068)
+                    pending.result(timeout=.068)
+                    rows = completed[0]
                     pending = None
                 except FutureTimeout:
                     rows = partial.copy() or None
             result = json.dumps(rows, separators=(',', ':'), allow_nan=False).encode()
             link.sendall(struct.pack('!H', len(result)) + result)
+            # Don't retain the last frame or its descriptors when Follow ends.
+            del rows, result, jpeg
+            partial = completed = None
 
 
 def _run(link):
@@ -172,6 +277,10 @@ class People:
         self.lock = threading.Lock()
         self.process = self.link = None
         self.retry_at = 0
+        self.results = {}
+        self.reason = 'idle'
+        self.null_since = None
+        self.failures = 0
 
     def _open(self):
         self.link, peer = socket.socketpair()
@@ -210,28 +319,75 @@ class People:
             chunks.extend(part)
         return bytes(chunks)
 
-    def boxes(self, jpeg):
-        if time.monotonic() < self.retry_at or not self.lock.acquire(timeout=.022):
+    def boxes(self, jpeg, *, frame_id=None, captured_ms=None, bearing_only=False, descriptors=None):
+        # Serialize only accelerator requests. Never hold the drive or camera
+        # capture locks while waiting. Same source frame shares one result.
+        if time.monotonic() < self.retry_at:
+            self.reason = 'restarting'
+            return b'null'
+        if not self.lock.acquire(timeout=.070):
+            self.reason = 'busy'
             return b'null'
         try:
+            if captured_ms is not None and not 0 <= time.time()*1000-captured_ms < 220:
+                self.reason = 'stale image'
+                return b'null'
+            key = (frame_id, captured_ms)
+            private = bearing_only and descriptors is not None
+            if not private and frame_id is not None and key in self.results:
+                return self.results[key]
             if self.process is None:
                 self._open()
             if not self.ready:
                 if not select.select([self.link], [], [], 0)[0]:
                     if time.monotonic() - self.started > 6:
                         raise TimeoutError('Detector startup timed out')
+                    self.reason = 'warming up'
                     return b'null'
                 if self._read(1) != b'R':
                     raise ConnectionError('Detector failed to start')
                 self.ready = True
-            self.link.sendall(struct.pack('!I', len(jpeg)) + jpeg)
+            length = len(jpeg) | (BEARING_ONLY if bearing_only else 0) | (WITH_REID if private else 0)
+            self.link.sendall(struct.pack('!I', length) + jpeg)
             size, = struct.unpack('!H', self._read(2))
             if not 2 <= size <= 6000:
                 raise ValueError('Invalid detection size')
-            return self._read(size)
+            result = self._read(size)
+            if result == b'null':
+                now = time.monotonic()
+                self.reason = 'inference delayed'
+                if self.null_since is None:
+                    self.null_since = now
+                elif now-self.null_since > .8:
+                    raise TimeoutError('No completed inference')
+                return result
+            # An empty but completed detection also proves worker progress.
+            self.null_since = None
+            self.failures = 0
+            self.reason = 'ready'
+            rows = json.loads(result)
+            if not isinstance(rows, list) or not rows or not isinstance(rows[-1],dict):
+                return b'null'
+            # Private descriptors must never enter video, HTTP headers or
+            # shared caches, even for unstamped or bearing-only public calls.
+            reid = rows[-1].pop('reid', None)
+            if private and isinstance(reid, list) and len(reid) == len(rows)-1:
+                descriptors.extend(_valid_descriptor(v) for v in reid)
+            if frame_id is None or captured_ms is None:
+                return json.dumps(rows, separators=(',',':'), allow_nan=False).encode()
+            # Stamp capture, never completion, cache lookup or HTTP response.
+            rows[-1]['poseMs'] = captured_ms
+            result = json.dumps(rows, separators=(',',':'), allow_nan=False).encode()
+            self.results[key] = result
+            if len(self.results)>3:
+                del self.results[next(iter(self.results))]
+            return result
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print('Person detection unavailable:', error, file=sys.stderr)
-            self.retry_at = time.monotonic() + 10
+            self.null_since = None
+            self.reason = 'detector restarted'
+            self.failures = min(5,self.failures+1)
+            self.retry_at = time.monotonic() + min(10, .5*2**(self.failures-1))
             self._close()
             return b'null'
         finally:
@@ -239,4 +395,8 @@ class People:
 
 
 if __name__ == '__main__':
-    _run(socket.socket(fileno=int(sys.argv[1])))
+    if sys.argv[1:] == ['--check-reid']:
+        with detector(check_reid=True):
+            pass
+    else:
+        _run(socket.socket(fileno=int(sys.argv[1])))

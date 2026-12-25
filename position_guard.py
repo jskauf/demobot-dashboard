@@ -1,0 +1,103 @@
+"""Accept only internally verified observations, never client positioning requests."""
+import math
+import threading
+import time
+
+from drift_review import project, fresh_frame
+from map_library import nearby, valid_pose
+
+
+class PositionGuard:
+    def __init__(self, library, ticket, suspend_autonomy, stop):
+        self.lib, self.ticket, self.suspend, self.stop = library, ticket, suspend_autonomy, stop
+        self.last_key = self.first_bad = self.worker = None
+        self.samples = 0
+        self.failed_key = None
+
+    def context(self):
+        lib = self.lib
+        with lib.condition:
+            ticket = self.ticket()
+            if (ticket is None or self.stop.is_set() or lib.unverified or lib.awaiting_restore
+                    or lib.operation['state']=='working' or not lib.instance
+                    or not lib.active_id or lib.active_id != lib.selected_id):
+                return None
+            return lib.instance, lib.active_id, ticket
+
+    def report(self, key, observation):
+        # The sampler never takes the drive lock or waits for the ROS service.
+        lib = self.lib
+        with lib.condition:
+            if not key or key != self.context():
+                return
+            if self.last_key != key:
+                self.last_key, self.first_bad = key, None
+                self.samples = 0
+            stamp = observation.get('stamp')
+            if stamp is not None:
+                self.samples += 1
+            if observation['drift'] and observation['state']=='disagree':
+                if self.first_bad is None:
+                    self.first_bad = time.monotonic()
+                    print('Live localization: checking persistent wall disagreement', key[1], flush=True)
+            elif not observation['drift']:
+                self.first_bad = None
+            status = {k: observation.get(k) for k in ('state','drift','support','known','rays','stamp','scan_id')}
+            status.update(samples=self.samples, ambiguous=bool(self.first_bad is not None
+                          and time.monotonic()-self.first_bad>=6 and observation['state']=='disagree'))
+            lib.position_status = status
+            if (observation.get('confirmed') is not True or not observation['drift']
+                    or observation['state'] != 'disagree' or self.failed_key == key
+                    or (self.worker and self.worker.is_alive())
+                    or not stamp or not -.02 <= time.time()-stamp <= .35
+                    or not all(valid_pose(observation.get(k)) for k in ('proposal','pose','odom'))
+                    or nearby(observation['proposal'],observation['pose'],.18,.12)
+                    or not .60 <= observation.get('heldout',0) <= 1.):
+                return
+            self.worker = threading.Thread(target=self._recover, args=(key,observation),
+                                           name='parked-localization', daemon=True)
+            self.worker.start()
+
+    def _current(self, observation):
+        tile, packet, scan, geometry = self.lib.snapshot()
+        live = fresh_frame(packet,scan,geometry,time.time()) if tile else None
+        if (not live or live.stamp < observation['stamp'] or
+                live.stamp-observation['stamp']>3. or
+                not nearby(observation['odom'],live.odom,.35,.65) or
+                not nearby(project(observation['pose'],observation['odom'],live.odom),live.pose,.12,.08)):
+            return None
+        return project(observation['proposal'],observation['odom'],live.odom), live.odom
+
+    def _recover(self, key, observation):
+        lib = self.lib
+        with lib.drive_lock:
+            with lib.condition:
+                if (self.context()!=key or self._current(observation) is None
+                        or time.time()-observation['stamp']>.55):
+                    return
+                lib.position_lost = True
+            # Only an active autonomous controller is stopped here. Never
+            # issue an arm, turn, forward command, or resume an old route.
+            self.suspend()
+        print('Live localization: confirmed drift, waiting for stationary verification',
+              round(math.dist(observation['pose'][:2],observation['proposal'][:2]),3),flush=True)
+        deadline = time.monotonic()+3.
+        while time.monotonic()<deadline and not self.stop.wait(.10):
+            with lib.drive_lock, lib.condition:
+                if self.context()!=key or not lib.position_lost:
+                    return
+                if lib.parked('load'):
+                    continue
+                estimate = self._current(observation)
+                if not estimate:
+                    return
+                # Reserve exactly one load for this evidence. Keep the block
+                # on an inconclusive restore until explicit re-localization.
+                self.failed_key = key
+                lib.search_plan = None
+                lib.operation = dict(state='working',action='load',id=key[1],continuous=True,
+                                     message='Verifying correction while parked…')
+                break
+        else:
+            return
+        lib.run('load',key[1],None,None,correction=(key[0],*estimate))

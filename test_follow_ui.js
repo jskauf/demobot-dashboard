@@ -15,7 +15,10 @@ async function setup() {
       getBoundingClientRect(){return {width:460,height:460};}};
   }
   const planner = require('./web/map.js').createWaypointPlanner();
+  const requests=[], timers=new Set();
   const c={
+    element:node,crypto:require('node:crypto').webcrypto,Date:{now:()=>t},
+    setInterval:fn=>{timers.add(fn);return fn;},clearInterval:fn=>timers.delete(fn),
     document:{hidden:false,getElementById:node,createElement:node,addEventListener(){},readyState:'complete'},
     requestAnimationFrame(){},performance:{now:()=>t},atob,Blob,AbortController,AbortSignal,
     setTimeout(fn,ms){timeouts.set(fn,t+ms);return fn;},clearTimeout(fn){timeouts.delete(fn);},
@@ -28,30 +31,43 @@ async function setup() {
       this.onmessage({data:{...planner.plan(q),personPlan:true,mapId:q.mapId,generation:q.generation}});
     }}},
     savedMaps:{navigationBlocked:false},createImageBitmap:async()=>({width:100,height:100,close(){}}),
-    fetch:async url=>({ok:true,json:async()=>url==='/api/layout'?layout:{id:1,width:100,height:100,resolution:.04,origin:[-2,-2,0],png:''}}),
+    fetch:async url=>({ok:true,json:async()=>url==='/api/layout'?layout:{id:c.mapRevision||1,width:100,height:100,resolution:.04,origin:[-2,-2,0],png:''}}),
     CustomEvent:class {},dispatchEvent(){},
-    canDrive:()=>c.enabledHere,enabledHere:false,drive:{armed:true,online:true,level:1,web_arm_session:1,rpm:[0,0],rpm_stamp_ms:t},
+    canDrive:()=>c.enabledHere&&!c.document.hidden,enabledHere:false,drive:{armed:true,online:true,level:1,web_arm_session:1,rpm:[0,0],rpm_stamp_ms:t},
     routePacketAge:stamp=>t-stamp,stopPending:false,commandPending:false,actionPending:false,
     driveOffset:0,driveReceived:t,telemetryReceived:t,controllerId:'test12345',pin:'',webArmSession:1,WebSocket:{OPEN:1},
     driveSocket:{readyState:1,bufferedAmount:0,send(s){sends.push(JSON.parse(s));}},
     heldDirections:()=>keys,ultrasonicStop:'',routeLink:true,routeActions:0,voiceConnected:true,
     voiceSession:null,voiceStatus:{enabled:false},voiceWanted:false,voiceBusy:false,sentMotion:false
   };
+  c.botboxUwb={watch(){},read:()=>c.noTag?null:{meters:2.6,latest:2.6,near:c.tooClose?.72:2.54,at:t-90,age:90,epoch:'x',spacing:13,height:80}};
   c.window=c;
+  node('uwbSpacing').value='13'; node('uwbTagHeight').value='100'; node('uwbBoardHeight').value='20';
+  const original=c.fetch;
+  c.fetch=async(url,options)=>{
+    if(!url.startsWith('/api/follow/'))return original(url,options);
+    const op=url.split('/').at(-1),data=JSON.parse(options.body);
+    requests.push({op,data});
+    const reply={active:op!=='stop',reason:'Following · 2.1 m',gridId:1,stamp:t-50,
+      target:{x:2.1,y:0,radius:.46,estimated:false,meters:2.1}};
+    if(c.delayStart && op==='start')await c.delayStart;
+    const reject=c.reject===op;
+    return {ok:!reject,json:async()=>reject?{error:'Rejected'}:reply};
+  };
   vm.createContext(c);
   vm.runInContext(source,c);
   vm.runInContext(app.slice(app.indexOf('let followRouteAt'),app.indexOf('async function arm(')),c);
-  c.getPeopleMap=async()=>({state:'ok',mapId:1,ageMs:95,stamp:t-40,oldest:t-95,points:detection,raw:detection});
+  c.getPeopleMap=async()=>({state:'ok',mapId:1,ageMs:95,stamp:t-40,oldest:t-95,points:detection.map(p=>({...p,uwb:c.botboxUwb.read()})),raw:detection.map(p=>({...p,uwb:c.botboxUwb.read()}))});
   function tick() {
     vm.runInContext('followRouteAt=followVoiceAt=performance.now()',c);
     c.driveReceived=c.telemetryReceived=c.drive.rpm_stamp_ms=t;
     handlers['demobot-telemetry']({detail:{clock_ms:t,ros:{online:true},drive:c.drive,
-      mapping:{id:1,reset:{ticket:1},pose:[c.testX||0,0,0],pose_received_ms:t,pose_stamp_ms:t,wheels_online:true},
-      lidar:{stamp:(t-80)/1000,id:t,points:Array.from({length:40},(_,i)=>[i-20,4])}}});
+      mapping:{id:c.mapRevision||1,reset:{ticket:1},pose:[c.testX||0,0,c.testYaw||0],pose_received_ms:t,pose_stamp_ms:t-(c.poseLag||0),wheels_online:true},
+      lidar:{stamp:(t-(c.scanLag||80))/1000,id:t,points:Array.from({length:40},(_,i)=>[i-20,4])}}});
   }
   handlers['demobot-route-link']({detail:{available:true}});
   await settle();tick();await settle();visible([{isIntersecting:true}]);
-  return {c,sends,nodes,keys,visible,tick,focus:()=>handlers.focus(),follow:()=>nodes.followPerson.onclick(),
+  return {c,sends,nodes,keys,visible,tick,requests,handlers,async beat(){t+=100;tick();for (const fn of timers)await fn();await settle();},advance:ms=>{t+=ms;},focus:()=>handlers.focus(),follow:()=>nodes.followPerson.onclick(),
     async move(ms,points) {
       await settle();
       t+=ms;detection=points;tick();
@@ -59,77 +75,75 @@ async function setup() {
       await settle(); c.tickDrive();
     }};
 }
-const points=[{x:2.5,y:0,radius:.28}];
-test('follow requires explicit arming, never arms, launches one live target and brakes on loss',async()=>{
-  const f=await setup();
-  f.follow();assert.equal(f.c.personFollow.active(),false);assert.match(f.nodes.routeStatus.textContent,/Arm web/);
-  f.c.enabledHere=true;f.follow();assert.ok(f.c.personFollow.active());assert.equal(f.sends.length,0);
-  await f.move(185,points);await f.move(100,points);
-  assert.ok(f.sends.at(-1)?.v>0,f.nodes.routeStatus.textContent);
-  assert.equal(f.sends.at(-1).time_ms,10000+185-40-67);
-  const stamp=f.sends.at(-1).time_ms;
-  await f.move(100,[]);
-  assert.ok(f.sends.at(-1).v>0 && f.sends.at(-1).v<=.14);
-  assert.equal(f.sends.at(-1).w,0);
-  assert.equal(f.sends.at(-1).time_ms,stamp);
-  await f.move(100,[]);
-  await f.move(100,[]);
-  assert.equal(f.sends.at(-1).v,0);
-  assert.match(f.nodes.routeStatus.textContent,/Paused/);
-  for(let i=0;i<30;i++) await f.move(180,[]);
-  assert.equal(f.c.personFollow.active(),true);
-  for(let i=0;i<2;i++){
-    await f.move(170,points);assert.equal(f.sends.at(-1).v,0);
-  }
-  await f.move(170,points);assert.ok(f.sends.at(-1).v>0);
-  f.c.getPeopleMap=async()=>({state:'missed'});
-  await f.move(150,[]);
-  assert.equal(f.sends.at(-1).v,0);
-  assert.equal(f.c.personFollow.active(),true);
+async function active(){
+ const f=await setup(); f.c.enabledHere=true;
+ await f.follow(); await settle();
+ assert.ok(f.c.personFollow.active(),f.nodes.routeStatus.textContent);
+ return f;
+}
+test('page never arms or starts Follow without explicit operator control',async()=>{
+ const f=await setup();await f.follow();assert.equal(f.requests.length,0);
+ assert.match(f.nodes.routeStatus.textContent,/Arm web/);
+ f.c.enabledHere=true;f.c.drive.rpm=[3,0];await f.follow();
+ assert.match(f.nodes.routeStatus.textContent,/Park/);assert.equal(f.requests.length,0);
 });
-test('manual arrows, button, visibility, voice and speed each cancel following',async()=>{
-  for(const interrupt of [f=>f.keys.add('ArrowRight'),f=>f.follow(),f=>f.visible([{isIntersecting:false}]),f=>f.c.voiceStatus.enabled=true,f=>f.c.drive.level=0]){
-    const f=await setup();f.c.enabledHere=true;f.follow();
-    await f.move(185,points);await f.move(100,points);
-    assert.ok(f.sends.at(-1)?.v>0);
-    interrupt(f);f.c.tickDrive();
-    assert.equal(f.c.personFollow.active(),false);assert.ok(f.sends.some(p=>p.v===0&&p.w===0));
-  }
+test('page sends consent, geometry and ordered supervision, never wheel demands',async()=>{
+ const f=await active();
+ for(let i=0;i<10;i++){await f.beat();f.c.tickDrive();}
+ const first=f.requests[0];assert.equal(first.op,'start');
+ assert.equal(first.data.spacing,13);assert.equal(first.data.height,80);assert.equal(first.data.arm,1);
+ let n=0;
+ for(const {op,data} of f.requests.slice(1)){
+  assert.equal(op,'beat');assert.equal(data.key,first.data.key);assert.equal(data.beat,++n);
+  assert.equal(data.focused,true);assert.equal(data.v,undefined);assert.equal(data.w,undefined);
+ }
+ assert.equal(n,11);assert.equal(f.sends.length,0);
+ assert.match(f.nodes.mapPeopleStatus.textContent,/2.10 m/);
+ await f.follow();assert.equal(f.requests.at(-1).op,'stop');
+ assert.equal(f.c.personFollow.active(),false);
 });
-test('starting from Slow waits for confirmed Medium and respects cancellation',async()=>{
-  for(const cancel of [true,false]){
-    const f=await setup();
-    f.c.enabledHere=true;f.c.drive.level=0;f.tick();
-    let ready;
-    f.c.followDrive.medium=()=>new Promise(resolve=>{ready=resolve;});
-    const pending=f.follow();
-    assert.equal(f.c.personFollow.active(),false);
-    if(cancel)f.c.personFollow.cancel('Stop');
-    f.c.drive.level=1;f.tick();ready();await pending;
-    assert.equal(f.c.personFollow.active(),!cancel);
-    assert.equal(f.sends.length,0);
-  }
+test('scrolling and an unrelated status poll cannot end a supervised session',async()=>{
+ const f=await active();f.visible([{isIntersecting:false}]);f.handlers['demobot-route-link']({detail:{available:false}});
+ f.c.voiceConnected=false;f.c.routeLink=false;
+ await f.beat();f.c.tickDrive();
+ assert.ok(f.c.personFollow.active());assert.equal(f.requests.at(-1).op,'beat');
 });
-test('focus loss brakes without ending follow and requires fresh observations on return',async()=>{
-  const f=await setup();f.c.enabledHere=true;await f.follow();
-  await f.move(185,points);await f.move(100,points);
-  assert.ok(f.sends.at(-1).v>0);
-  f.c.personFollow.pauseForFocus();
-  for(let i=0;i<6;i++)await f.move(170,points);
-  assert.ok(f.c.personFollow.active());assert.equal(f.sends.at(-1).v,0);
-  f.focus();await f.move(170,points);assert.equal(f.sends.at(-1).v,0);
-  for(let i=0;i<4;i++)await f.move(170,points);
-  assert.ok(f.sends.at(-1).v>0);
-  f.follow();assert.equal(f.c.personFollow.active(),false);
+test('blur clears manual controls without interrupting a visible Follow session',async()=>{
+ const f=await active();
+ let cleared=0;
+ f.c.clearDirections=()=>{cleared++;f.keys.clear();};
+ vm.runInContext(app.slice(app.indexOf("window.addEventListener('blur'"),app.indexOf("window.addEventListener('pagehide', releaseDirections")),f.c);
+ f.handlers.blur(); await f.beat();
+ assert.equal(cleared,1);
+ assert.ok(f.c.personFollow.active());
+ assert.equal(f.requests.at(-1).op,'beat');
+ assert.equal(f.requests.at(-1).data.focused,true);
+ assert.ok(!f.requests.some(r=>r.op==='stop'||r.data.focused===false));
+ assert.equal(f.sends.length,0);
+ assert.doesNotMatch(f.nodes.routeStatus.textContent,/Paused/);
 });
-test('web drive tracks through steering changes with no forced stops on a clear map',async()=>{
-  const f=await setup();f.c.enabledHere=true;await f.follow();
-  for(let i=0;i<12;i++){
-    f.c.testX=.017*i;
-    const y=.36*Math.sin(i*.52);
-    await f.move(170,[{x:2.6,y,radius:.32}]);
-  }
-  assert.ok(f.sends.some(p=>p.v>0&&p.w>0));
-  assert.ok(f.sends.some(p=>p.v>0&&p.w<0));
-  assert.ok(f.sends.every(p=>p.v>0 && p.v+Math.abs(p.w)<=1));
+test('manual inputs, mode changes, page hiding, disarm and changed arm session revoke',async()=>{
+ for(const change of [f=>f.keys.add('ArrowLeft'),f=>f.c.drive.level=2,f=>f.c.document.hidden=true,
+    f=>f.c.drive.web_arm_session=2,f=>f.c.enabledHere=false,f=>f.c.voiceStatus.enabled=true,
+    f=>f.c.ultrasonicStop='Proximity']){
+  const f=await active();change(f);await f.beat();f.c.tickDrive();
+  assert.equal(f.c.personFollow.active(),false,String(change));assert.equal(f.requests.at(-1).op,'stop');
+ }
+});
+test('missing Medium confirmation prevents follow',async()=>{
+ const f=await setup();f.c.enabledHere=true;f.c.drive.level=0;
+ f.c.followDrive.medium=async()=>{throw Error('Medium unavailable');};
+ await f.follow();assert.equal(f.requests.length,0);
+});
+test('rejected heartbeats stop and never automatically start again',async()=>{
+ const f=await active();f.c.reject='beat';await f.beat();
+ assert.equal(f.requests.at(-1).op,'stop');assert.equal(f.c.personFollow.active(),false);
+ const n=f.requests.length;await f.beat();assert.equal(f.requests.length,n);
+});
+test('cancel before start ACK cannot resurrect the Pi worker',async()=>{
+ const f=await setup();f.c.enabledHere=true;
+ let finish;f.c.delayStart=new Promise(r=>finish=r);
+ const promise=f.follow();await settle();await f.follow();finish();await promise;
+ assert.deepEqual(f.requests.map(x=>x.op),['start','stop']);
+ assert.equal(f.c.personFollow.active(),false);
 });

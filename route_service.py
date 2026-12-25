@@ -92,8 +92,19 @@ class RouteService:
                 and secrets.compare_digest(token.encode(), self.token.encode())
                 and (not moving or (self.state['running'] and not self.cancelled)))
 
-    def start(self, data, botdrive):
+    def start(self, data, botdrive, *, voice_move=None):
         data = validate_start(data)
+        # This comes from the local voice lease only. HTTP request fields
+        # cannot opt into temporary route semantics or inject an arm epoch.
+        if voice_move is not None:
+            ticket, arm = voice_move
+            if (type(ticket) is not int or ticket < 0 or not isinstance(arm, str) or not arm
+                    or data['level'] != 0 or data['first'] != 0 or data['loopToStart']
+                    or len(data['goals']) != 1 or data['startPose'] is None
+                    or not .30479 <= math.dist(data['startPose'][:2], data['goals'][0]) <= 3.04801):
+                return 409, {'error': 'Invalid voice movement'}
+            data.update(voiceMove=True, voiceTicket=ticket, voiceArm=arm,
+                        voiceIssuedMs=round(time.time()*1000))
         with self.lock:
             if self.proc is not None:
                 return 409, {'error': 'A route is already active or stopping'}
@@ -127,6 +138,8 @@ class RouteService:
             self.token = secrets.token_hex(24)
             self.cancelled = False
             self.state = {k: data[k] for k in ('goals', 'level', 'loopToStart', 'startPose')}
+            if voice_move is not None:
+                self.state['voiceMove'] = True
             self.state.update(routeId=secrets.token_hex(8), running=True, reason='Planning route',
                               nextGoal=data['first'], legs=[])
             self.events.clear()

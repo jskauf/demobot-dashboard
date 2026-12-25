@@ -173,9 +173,50 @@ test('a completed loop received before telemetry restores markers only on its ow
   for (const finishedMap of [5, 4, 3]) {
     const {context, controls, starts} = await fixture({finishedMap});
     assert.equal(context.waypointNavigation.voiceSelection().count, finishedMap === 4 ? 0 : 1);
-    assert.equal(context.waypointNavigation.voiceSelection().options, null);
-    assert.equal(controls.routeStart.disabled, true);
+    const replay = context.waypointNavigation.voiceSelection().options;
+    assert.equal(replay?.first, finishedMap === 4 ? undefined : 0);
+    assert.equal(controls.routeStart.disabled, finishedMap === 4);
     assert.equal(controls.routeStop.disabled, true);
     assert.equal(starts.length, 0);
   }
+});
+
+test('a finished route previews from waypoint one and can be explicitly started again', async () => {
+  for (const loopToStart of [true, false]) {
+    const {context, controls, starts, emit, tick} = await fixture();
+    const goals = [[0,1],[.9,1]];
+    const state = {routeId:'trip', goals, loopToStart, startPose:[-.75,0,.1]};
+    emit('route', {...state, running:true, nextGoal:1});
+    const done = {...state, running:false, nextGoal:2+Number(loopToStart), reason:loopToStart?'Returned to start':'Arrived at all 2 waypoints'};
+    emit('route',done);
+    emit('route',done);
+    tick({pose:[.01,.02,0]});
+    assert.equal(controls.routeStart.disabled,false);
+    assert.equal(controls.routeStop.disabled,true);
+    assert.equal(starts.length,0);
+    const options = context.waypointNavigation.voiceSelection().options;
+    assert.equal(options.first,0);
+    assert.equal(options.loopToStart,loopToStart);
+    assert.deepEqual(JSON.parse(JSON.stringify(options.goals)),goals);
+    await controls.routeStart.onclick();
+    await controls.routeStart.onclick();
+    assert.deepEqual(starts,[{goals,loopToStart,first:0,level:0,startPose:[.01,.02,0]}]);
+  }
+});
+
+test('repeat requires a valid preview and a usable drive, and a paused route keeps its progress', async () => {
+  for (const setup of [{blocked:true},{armed:false}]) {
+    const f = await fixture({...setup,finishedMap:5});
+    await f.controls.routeStart.onclick();
+    assert.equal(f.starts.length,0);
+    if (setup.blocked) assert.equal(f.context.waypointNavigation.voiceSelection().options,null);
+  }
+  const {context,controls,starts,emit,tick} = await fixture();
+  const route = {routeId:'partial', goals:[[0,1],[.8,1]], startPose:[.3,.4,0], nextGoal:1, loopToStart:true};
+  emit('route',{...route,running:true});
+  emit('route',{...route,running:false,reason:'Route stopped by operator'});
+  assert.equal(context.waypointNavigation.voiceSelection().options.first,1);
+  context.robotVoice = {revokeMotion:()=>{tick({reset:{ticket:2}});return true;},discardDraft(){}};
+  await controls.routeStart.onclick();
+  assert.equal(starts.length,0);
 });

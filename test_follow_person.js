@@ -302,3 +302,36 @@ test('a clear updated grid is used on arrival, without waiting another telemetry
   assert.deepEqual(d.drive(),[0,0]);
   d.follower.setGrid(8);d.answer();assert.ok(d.drive()[0]>0);
 });
+test('incomplete LiDAR drops plan, ignores old camera and duplicate scans, and cannot outlive Stop',()=>{
+ const d=straight();d.tick(100,undefined,{lidar:{id:7,stamp:10,points:[]}});
+ assert.deepEqual(d.drive(),[0,0]);assert.equal(d.follower.status().segment,null);
+ assert.match(d.follower.status().reason,/LiDAR/);
+ const scan=d.input().lidar;
+ for(let i=0;i<3;i++){
+   d.tick(70,undefined,{lidar:scan});d.look();assert.deepEqual(d.drive(),[0,0]);
+   assert.match(d.follower.status().reason,/checking sensors/);
+ }
+ d.follower.stop('Stop');
+ for(let i=0;i<5;i++){d.tick();d.look();assert.equal(d.drive(),null);}
+});
+test('persistent incomplete scans terminate Follow even with fresh target reports',()=>{
+ const d=straight();
+ for(let i=0;i<14;i++){
+   d.tick(100,undefined,{lidar:{...d.input().lidar,points:[]}});d.look();
+   const cmd=d.drive();assert.ok(cmd===null || cmd.every(n=>!n));
+ }
+ assert.equal(d.follower.status().active,false);
+});
+test('a sensor hold cannot bypass a fresh obstacle, hard fault or map reset',()=>{
+ for(const fault of [d=>({drive:{...d.input().drive,estop:true}}),d=>({ros:{online:false}}),
+     d=>({mapping:{...d.input().mapping,reset:{ticket:2}}}),d=>({ultrasonic_stop:'Obstacle'}),null]){
+   const d=straight();
+   d.tick(70,undefined,{lidar:{...d.input().lidar,points:[]}});assert.deepEqual(d.drive(),[0,0]);
+   for(let i=0;i<7;i++){
+     const scan=d.input().lidar;
+     d.tick(100,undefined,fault?fault(d):{lidar:{...scan,points:[[0,.29],...scan.points]}});
+     d.look();const cmd=d.drive();assert.ok(cmd===null||cmd.every(v=>!v));
+   }
+   if (fault) assert.equal(d.follower.status().active,false);
+ }
+});

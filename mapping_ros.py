@@ -1,7 +1,8 @@
 """Wheel odometry, SLAM map delivery, and DemoBot's sensor transforms."""
 
 from base64 import b64encode
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import multiprocessing
 import json
 import math
 import re
@@ -19,6 +20,7 @@ from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
+from rclpy.serialization import deserialize_message
 from slam_toolbox.srv import DeserializePoseGraph, Reset, SerializePoseGraph
 from visualization_msgs.msg import Marker, MarkerArray
 from tf2_msgs.msg import TFMessage
@@ -48,6 +50,54 @@ def get_yaw(rotation):
         1 - 2 * (rotation.y * rotation.y + rotation.z * rotation.z),
     )
 
+def decode_trajectory(raw, loaded_after_ms):
+    """Decode the trail for display only, keeping all ROS node state in the parent."""
+    message = deserialize_message(raw, MarkerArray)
+    if loaded_after_ms and not any(stamp_ms(m.header.stamp) > loaded_after_ms for m in message.markers):
+        return None
+    vertices = sorted((m for m in message.markers if m.ns == 'slam_toolbox' and m.action == Marker.ADD),
+                      key=lambda m: m.id)
+    if not vertices:
+        return None
+    visible = vertices[::max(1, math.ceil(len(vertices) / 4000))]
+    if visible[-1].id != vertices[-1].id:
+        visible.append(vertices[-1])
+    return [[round(m.pose.position.x, 3), round(m.pose.position.y, 3)] for m in visible]
+
+
+class TrailDecoder:
+    """One in-flight decode and the latest waiting graph. Never wait on the pose timer."""
+    def __init__(self):
+        self.worker = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'))
+        self.future = self.pending = None
+        self.discard = False
+
+    def push(self, raw, loaded_after_ms):
+        self.pending = (raw, loaded_after_ms)
+
+    def poll(self):
+        result = None
+        if self.future is not None:
+            if not self.future.done():
+                return None
+            done, self.future = self.future, None
+            if not self.discard:
+                result = done.result()
+        if self.pending is not None:
+            args, self.pending = self.pending, None
+            self.discard = False
+            self.future = self.worker.submit(decode_trajectory, *args)
+        return result
+
+    def clear(self):
+        # A graph already being decoded can finish after a map load or reset.
+        self.discard = True
+        self.pending = None
+
+    def close(self):
+        self.worker.shutdown(wait=True, cancel_futures=True)
+
+
 class MappingTransformReceiver:
     """Consume current TF independently of the odometry and occupancy-grid callbacks."""
     def __init__(self, buffer, context):
@@ -62,6 +112,10 @@ class MappingTransformReceiver:
 
         def receive(message):
             for transform in message.transforms:
+                # This node owns odom -> base_link and inserts it at publication.
+                # Skip the later /tf echo, including any queued older samples.
+                if transform.header.frame_id == 'odom' and transform.child_frame_id == 'base_link':
+                    continue
                 buffer.set_transform(transform, 'demobot_mapping_tf_receiver')
 
         def receive_static(message):
@@ -107,7 +161,11 @@ class DemoBotMapping(Node):
         self.map_signature = None
         self.trajectory = None
         self.trajectory_pending = False
-        self.create_subscription(MarkerArray, '/slam_toolbox/graph_visualization', self.receive_trajectory, 1)
+        # Normal rclpy subscriptions materialize thousands of markers before
+        # the callback runs, starving the odometry and position timers.
+        self.trail_decoder = TrailDecoder()
+        self.create_subscription(MarkerArray, '/slam_toolbox/graph_visualization',
+                                 self.receive_trajectory, 1, raw=True)
         self.reset_client = self.create_client(Reset, '/slam_toolbox/reset')
         self.bridge_instance = uuid.uuid4().hex
         self.graph_save = self.create_client(SerializePoseGraph, '/slam_toolbox/serialize_map')
@@ -197,6 +255,10 @@ class DemoBotMapping(Node):
         transform.transform.translation.x = self.x
         transform.transform.translation.y = self.y
         set_yaw(transform.transform.rotation, self.heading)
+        # Do not wait for our own /tf subscription to catch up after a grid
+        # callback. Feed the identical stamped sample to the local TF chain.
+        # lookup_transform still requires a matching SLAM map -> odom sample.
+        self.buffer.set_transform(transform, 'demobot_mapping')
         self.tf.sendTransform(transform)
 
         message = Odometry()
@@ -235,21 +297,20 @@ class DemoBotMapping(Node):
             'cells': b64encode(zlib.compress(grid.data.tobytes(), level=2)).decode(),
         }
 
-    def receive_trajectory(self, message):
+    def receive_trajectory(self, raw):
         if self.graph_op and self.graph_op['action'] == 'load':
             return
-        if self.loaded_after_ms and not any(stamp_ms(m.header.stamp) > self.loaded_after_ms for m in message.markers):
+        self.trail_decoder.push(raw, self.loaded_after_ms)
+
+    def collect_trajectory(self):
+        try:
+            points = self.trail_decoder.poll()
+        except Exception as error:
+            if time.monotonic() - self.last_bulk_warning > 5:
+                self.get_logger().warning(f'Trajectory preview unavailable: {error}')
+                self.last_bulk_warning = time.monotonic()
             return
-        vertices = sorted((m for m in message.markers if m.ns == 'slam_toolbox' and m.action == Marker.ADD),
-                          key=lambda m: m.id)
-        if not vertices:
-            return
-        stride = max(1, math.ceil(len(vertices) / 4000))
-        visible = vertices[::stride]
-        if visible[-1].id != vertices[-1].id:
-            visible.append(vertices[-1])
-        points = [[round(m.pose.position.x, 3), round(m.pose.position.y, 3)] for m in visible]
-        if points != self.trajectory:
+        if points and points != self.trajectory:
             self.trajectory = points
             self.trajectory_pending = True
 
@@ -286,6 +347,7 @@ class DemoBotMapping(Node):
             self.bulk_future = self.io.submit(self.upload_bulk, *self.bulk_sent, self.server_ticket, time.monotonic_ns())
 
     def invalidate_graph_cache(self):
+        self.trail_decoder.clear()
         self.latest_map = self.pending_map = self.map_signature = None
         self.trajectory = None
         self.trajectory_pending = False
@@ -366,6 +428,7 @@ class DemoBotMapping(Node):
 
     def update_dashboard(self):
         self.finish_graph_operation()
+        self.collect_trajectory()
         if self.reset_future is not None and self.reset_future.done():
             try:
                 ok = self.reset_future.result().result == Reset.Response.RESULT_SUCCESS
@@ -375,10 +438,7 @@ class DemoBotMapping(Node):
             self.reset_done = {'ticket': self.reset_ticket, 'ok': ok}
             self.reset_future = None
             if ok:
-                self.latest_map = self.pending_map = None
-                self.map_signature = None
-                self.trajectory = None
-                self.trajectory_pending = False
+                self.invalidate_graph_cache()
         if self.pose_future is not None:
             if not self.pose_future.done():
                 self.deliver_bulk()
@@ -435,6 +495,7 @@ def main():
         pass
     finally:
         node.listener.close()
+        node.trail_decoder.close()
         node.io.shutdown(wait=True, cancel_futures=True)
         node.destroy_node()
         rclpy.try_shutdown()

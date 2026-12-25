@@ -21,12 +21,14 @@ class TestScanFlow(unittest.TestCase):
             self.assertEqual(result['scanReason'],'Blocked')
             self.assertEqual(result['state'],'needs_seed')
             self.assertEqual(len(self.calls),1)
-    def test_stationary_success_no_turn(self):
+    def test_explicit_pick_always_turns_even_when_stationary_would_match(self):
         target=self.start('save',{'name':'Main'})['id']
         sweep=self.library.sweep=Mock()
-        with patch('map_matching.prepare_map'),patch.object(self.library,'localize',return_value=[0,1,0]),patch.object(self.library,'restore'):
+        sweep.run.return_value=Mock(pose=[0,1,0])
+        with patch('map_matching.prepare_map'),patch.object(self.library,'localize',return_value=[0,1,0]) as locate,patch.object(self.library,'restore'),patch.object(self.library,'verify_sweep'):
             self.assertEqual(self.start('load',{'id':target,'scanKey':'a'*32})['state'],'done')
-            sweep.run.assert_not_called()
+            sweep.run.assert_called_once()
+            locate.assert_not_called()
     def test_sweep_reverified_before_restore(self):
         target=self.start('save',{'name':'Main'})['id']
         sweep=self.library.sweep=Mock()
@@ -34,7 +36,7 @@ class TestScanFlow(unittest.TestCase):
         with patch('map_matching.prepare_map'),patch.object(self.library,'localize',side_effect=NeedsSeed('uncertain')) as locate,patch.object(self.library,'verify_sweep') as verify,patch.object(self.library,'restore') as restore:
             self.assertEqual(self.start('load',{'id':target,'scanKey':'a'*32})['state'],'done')
             sweep.run.assert_called_once()
-            locate.assert_called_once()
+            locate.assert_not_called()
             verify.assert_called_once()
             self.assertIs(verify.call_args.args[1],sweep.run.return_value)
             self.assertEqual(restore.call_args.args[2],[.1,.3,.4])

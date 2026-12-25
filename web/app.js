@@ -203,7 +203,7 @@ function renderVoice() {
   const on = Boolean(state.enabled);
   const activeHere = Boolean(voiceSession);
   const otherPage = on && !activeHere;
-  const label = {off: 'Off', starting: 'Starting microphone', listening: 'Listening', awake: 'Awake', error: 'Microphone error'};
+  const label = {off: 'Off', starting: 'Starting microphone', listening: 'Listening', awake: 'Awake', spinning: 'Turning', error: 'Microphone error'};
   display('voiceState', voiceConnected ? label[state.state] || (on ? 'Listening' : 'Off') : 'Unavailable',
     !voiceConnected || state.state === 'error' ? 'fault' : on ? 'live' : 'idle');
   const testing = activeHere && voiceSession.mode === 'test';
@@ -617,8 +617,73 @@ function connectDrive() {
 }
 
 let followRouteAt = -Infinity, followVoiceAt = -Infinity;
+let piFollow = null;
+async function followPost(action, data, timeout=350) {
+  const reply = await fetch('/api/follow/'+action, {
+    method:'POST',headers:{'Content-Type':'application/json','X-DemoBot-Drive':'1'},
+    body:JSON.stringify(data),priority:'high',cache:'no-store',keepalive:action==='stop',
+    signal:AbortSignal.timeout(timeout)
+  });
+  const result = await reply.json();
+  if (!reply.ok) throw new Error(result.error || 'Follow unavailable');
+  return result;
+}
+function endPiFollow() {
+  const session=piFollow;
+  if (!session) return;
+  piFollow=null;
+  clearInterval(session.timer);
+  // The Pi will brake and retire this key even if this last message is lost.
+  const warn=()=>{if(!piFollow) display('driveFeedback','Follow stop unconfirmed. Check the drive.');};
+  void followPost('stop',{key:session.key},700).then(state=>{
+    if(state.brakeAck===false || state.active)warn();
+  }).catch(warn);
+}
+async function superviseFollow(s) {
+  if (s!==piFollow || !s.started || s.pending) return;
+  const issue=window.followDrive.issue();
+  if (issue) return window.personFollow.cancel(issue);
+  const beat=++s.beat;
+  s.pending=beat;
+  try {
+    // The existing protocol names its motion-enable bit "focused".
+    // Only a visible, connected page with a valid arm session gets here.
+    const status=await followPost('beat',{key:s.key,beat,focused:!document.hidden,
+      sent:Math.round(Date.now()+driveOffset)},240);
+    if (piFollow!==s || beat!==s.beat) return;
+    if (!status.active) return window.personFollow.cancel(status.reason || 'Following stopped');
+    s.last=performance.now();
+    s.update(status);
+  } catch(e) {
+    if (piFollow===s && beat===s.beat && (performance.now()-s.last>=300 || e.name!=='TimeoutError'))
+      window.personFollow.cancel(e.name==='TimeoutError'?'Follow supervision delayed':e.message);
+  } finally {
+    if (s.pending===beat) s.pending=0;
+  }
+}
 window.followDrive = {
   medium: () => changeSpeed(1, true),
+  async begin(update) {
+    if (piFollow) throw Error('Follow already active');
+    const s=piFollow={key:Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join(''),
+      beat:0,started:false,update};
+    try {
+      const status=await followPost('start',{key:s.key,arm:webArmSession,id:controllerId,pin,
+        spacing:Number(element('uwbSpacing').value),height:Math.abs(Number(element('uwbTagHeight').value)-Number(element('uwbBoardHeight').value))},1000);
+      if (piFollow!==s) return;
+      if (!status.active) throw Error(status.reason || 'Follow unavailable');
+      s.started=true;
+      s.last=performance.now();
+      s.timer=setInterval(()=>superviseFollow(s),100);
+      void superviseFollow(s);
+    } catch(e) {
+      if (piFollow===s) {
+        endPiFollow();
+        throw e;
+      }
+    }
+  },
+  end:endPiFollow,
   voiceUpdate() { followVoiceAt = performance.now(); },
   issue(start = false) {
     const t = performance.now();
@@ -629,6 +694,11 @@ window.followDrive = {
     if (start && (sentMotion || drive.rpm?.length !== 2 || !drive.rpm.every(r => r === 0))) return 'Park before following';
     if (heldDirections().size || commandPending || actionPending) return 'Manual control active';
     if (ultrasonicStop) return ultrasonicStop;
+    if (!start) {
+      if (driveOffset===null || t-telemetryReceived>850) return 'Follow supervision delayed';
+      if (routeActions || window.waypointNavigation?.isRunning() || voiceStatus?.enabled || voiceWanted) return 'Another mode selected';
+      return '';
+    }
     if (driveSocket?.readyState !== WebSocket.OPEN || driveOffset === null || driveSocket.bufferedAmount ||
         t-driveReceived > 550 || t-telemetryReceived > 300) return 'Drive link delayed';
     if (!routeLink || routeActions || t-followRouteAt > 1250 || window.waypointNavigation?.isRunning()) return 'Route unavailable';
@@ -636,40 +706,19 @@ window.followDrive = {
       return 'Check voice control is off';
     return '';
   },
-  brake() {
-    // A zero bypasses movement gating. It uses the existing controller ID, so
-    // it cannot take motion ownership away from a different operator.
-    if (!sentMotion) return;
-    sentMotion = false;
-    if (driveSocket?.readyState === WebSocket.OPEN) {
-      driveSocket.send(JSON.stringify({id:controllerId,pin,v:0,w:0,time_ms:Math.round(Date.now()+(driveOffset||0))}));
-    } else {
-      lastRequest = driveRequest('cmd',{v:0,w:0}).catch(() => display('driveFeedback','Stop unconfirmed'));
-    }
-  }
 };
 
 function tickDrive() {
   if (commandPending || actionPending || stopPending) return;
   const direction = heldDirections();
-  let followMotion = null;
   if (window.personFollow?.active()) {
     const issue = window.followDrive.issue();
-    if (issue || direction.size) {
-      window.personFollow.cancel(issue || 'Manual control');
-    } else {
-      try {
-        followMotion = window.personFollow.command();
-      } catch {
-        window.personFollow.cancel('Follow controller error');
-      }
-    }
+    if (issue || direction.size) window.personFollow.cancel(issue || 'Manual control');
+    else return; // All Follow wheel targets originate on the Pi.
   }
   let v = 0;
   let w = 0;
-  if (followMotion) {
-    ({v,w} = followMotion);
-  } else if (canDrive()) {
+  if (canDrive()) {
     v = Number(direction.has('ArrowUp')) - Number(direction.has('ArrowDown'));
     w = Number(direction.has('ArrowRight')) - Number(direction.has('ArrowLeft'));
     const divisor = Math.max(1, Math.abs(v) + Math.abs(w));
@@ -681,14 +730,8 @@ function tickDrive() {
   if (driveSocket?.readyState === WebSocket.OPEN && driveOffset !== null) {
     if (moving && driveSocket.bufferedAmount) return;
     sentMotion = moving;
-    // The server checks command age. Never make an old observation look
-    // fresh by dating an autonomous command at the time of the control tick.
-    const stamp = moving && followMotion ? followMotion.stamp - 67 : Math.round(Date.now() + driveOffset);
+    const stamp = Math.round(Date.now() + driveOffset);
     driveSocket.send(JSON.stringify({id: controllerId, pin, v, w, time_ms: stamp}));
-    return;
-  }
-  if (followMotion) {
-    window.personFollow.cancel('Drive link lost');
     return;
   }
   sentMotion = moving;
@@ -789,7 +832,6 @@ async function stop() {
   sentMotion = false;
   clearDirections();
   try {
-    await lastRequest;
     showDrive(await driveRequest('stop'));
     display('driveFeedback', '');
   } catch (error) {
@@ -856,7 +898,7 @@ window.addEventListener('keyup', event => {
   }
 });
 window.addEventListener('blur', () => {
-  window.personFollow?.pauseForFocus();
+  // Blur releases manual keys. A visible Follow page keeps supervising the Pi.
   clearDirections();
   tickDrive();
 });

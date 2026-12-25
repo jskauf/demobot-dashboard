@@ -15,12 +15,12 @@ function fixture(goal = [1, 0], home = null, initialPose = [0, 0, 0]) {
     requestPlan: next => { request = next; },
     now: () => time, wallClock: () => time,
   });
-  function observe({pose = [0, 0, 0], stamp = time, received = time, hit, estop = false} = {}) {
+  function observe({pose = [0, 0, 0], stamp = time, received = time, hit, estop = false, mapId = revision, odom, sample} = {}) {
     const points = Array.from({length: 32}, (_, i) => [i - 16, 4]);
     if (hit) points.push(hit);
     controller.update({
       clock_ms: time, drive: {armed: true, online: true, level: 0, estop}, ros: {online: true},
-      mapping: {id: revision, pose, pose_stamp_ms: stamp, pose_received_ms: received, wheels_online: true},
+      mapping: {id: mapId, pose, odom_pose: odom, odom_stamp_ms: stamp, wheel_sample_id: sample, pose_stamp_ms: stamp, pose_received_ms: received, wheels_online: true},
       lidar: {id: ++scan, stamp: time / 1000, points},
     }, layout);
   }
@@ -326,4 +326,212 @@ test('a coarse cell straddling the turn is checked at 1 cm resolution and replan
     planner.prepare(grid());
     assert.match(planner.plan(request).error, /mapped obstacle/);
   }
+});
+
+test('an edit in the comparison margin can pass a fresh full straight sweep, never a turn or expiry', () => {
+  const f = fixture();
+  assert(f.controller.command()[0] > 0);
+  // Inside the broad 58 cm margin, clear of both endpoint disks and the lane.
+  f.grid([.50, .42]);
+  assert(f.controller.command()[0] > 0);
+  f.advance(80); f.observe({pose: [.01,0,.10]});
+  assert.deepEqual(f.controller.command(), [0,0]);
+  assert.match(f.controller.status().reason, /turning space/);
+  f.advance(1121); f.observe();
+  assert.deepEqual(f.controller.command(), [0,0]);
+  assert.match(f.controller.status().reason, /fresh route/);
+});
+
+test('an edited lane, pivot disk, goal, or live obstacle fails straight revalidation', () => {
+  for (const block of [[.50,.24],[.23,.39],[1.18,.39]]) {
+    const f = fixture();
+    assert(f.controller.command()[0] > 0);
+    f.grid(block);
+    assert.deepEqual(f.controller.command(), [0,0]);
+    assert.equal(f.controller.status().legs.length,0);
+  }
+  const f = fixture();
+  assert(f.controller.command()[0] > 0);
+  f.observe({hit:[0,.65]});
+  f.grid([.50,.42]);
+  assert.deepEqual(f.controller.command(), [0,0]);
+});
+
+test('a small pose correction during a turn requires a fresh full pivot check on the same grid', () => {
+  const f = fixture([0,1]);
+  assert(f.controller.command()[1]);
+  f.advance(120); f.observe({pose:[.035,0,.03],mapId:1});
+  assert(f.controller.command()[1]);
+  f.advance(80); f.observe({pose:[.07,0,.06],mapId:1});
+  assert.deepEqual(f.controller.command(),[0,0]); // cannot chain old approvals
+  for(const opts of [{mapId:2},{hit:[0,.42]},{delay:351}]) {
+    const other=fixture([0,1]);
+    assert(other.controller.command()[1]);
+    other.advance(opts.delay || 115);
+    other.observe({pose:[.035,0,.03],mapId:1,...opts});
+    assert.deepEqual(other.controller.command(),[0,0]);
+    assert.match(other.controller.status().reason,/turning space/);
+  }
+});
+
+test('a correction toward a mapped obstacle cannot continue a previous pivot', () => {
+  const f = fixture([0,1]);
+  f.grid([.505,0]); f.answer();
+  assert(f.controller.command()[1]);
+  f.advance(100); f.observe({pose:[.035,0,.04],mapId:2});
+  assert.deepEqual(f.controller.command(),[0,0]);
+  assert.match(f.controller.status().reason,/turning space/);
+});
+
+test('slow return credits braking progress only when fresh map and odometry agree after a hold', () => {
+  for (const [x,dx,sample,valid] of [[.016,.016,2,true], [0,0,2,false], [.016,0,2,false], [0,.016,2,false], [.016,.016,1,false]]) {
+    const f = fixture([1,1],[.1,0,0]);
+    for (let i=0;i<5;i++) {
+      if (i) f.advance(200);
+      f.observe({odom:[0,0,0],sample:1}); f.answerIfRequested();
+      assert(f.controller.command()[0]>0);
+    }
+    f.advance(110); f.observe({stamp:f.clock()-466,odom:[0,0,0],sample:1});
+    assert.deepEqual(f.controller.command(),[0,0]);
+    assert.match(f.controller.status().reason,/localization delayed/);
+    const recovered={pose:[x,0,0],odom:[dx,0,0],sample};
+    for(let i=0;i<2;i++){
+      f.advance(100); f.observe(recovered);
+      assert.deepEqual(f.controller.command(),[0,0]);
+    }
+    f.answer();
+    for(let i=0;i<4 && f.controller.status().running;i++){
+      f.advance(180); f.observe(recovered); f.answerIfRequested(); f.controller.command();
+    }
+    assert.equal(f.controller.status().running,valid);
+    for(let i=0;i<6 && f.controller.status().running;i++){
+      f.advance(180); f.observe(recovered); f.answerIfRequested(); f.controller.command();
+    }
+    assert.match(f.controller.status().reason,/pose did not advance/);
+  }
+});
+
+test('a map edit beside the leg can only carry a pivot on a fresh, clear disk', () => {
+  for (const [cell,ok] of [[[.42,.50],true],[[.39,.23],false]]) {
+    const f=fixture([0,1]);
+    assert(f.controller.command()[1]);
+    f.advance(80); f.observe({pose:[0,0,.02],mapId:2});
+    f.grid(cell);
+    assert.equal(Boolean(f.controller.command()[1]),ok);
+  }
+});
+
+test('a side return permits only a checked straight exit, followed by a fresh pivot check', () => {
+  const f=fixture([.74,.065]);
+  f.advance(205); f.observe({mapId:1, hit:[287,.423]}); f.answer();
+  const legs=f.controller.status().legs;
+  assert.equal(legs[0].length,2);
+  assert.deepEqual(legs[0][1],[.74,.065]);
+  assert(legs[0][0][0]>.45);
+  assert.equal(legs[0][0][1],0);
+  const [v,w]=f.controller.command();
+  assert(v>0 && v<=.4,JSON.stringify([v,w,f.controller.status().reason])); assert.equal(w,0);
+  f.advance(110);f.observe({mapId:1, pose:[.01,0,.075],hit:[287,.423]});
+  assert.deepEqual(f.controller.command(),[0,0]);
+  f.advance(120);f.observe({mapId:1, pose:[.01,0,0],hit:[0,.29]});f.answer();
+  assert.deepEqual(f.controller.command(),[0,0]);
+});
+test('a side exit cannot cross unknown or occupied space, overshoot the goal, or authorize a pivot',()=>{
+  const planner=createWaypointPlanner(), width=200;
+  const req={pose:[0,0,0],goals:[[.74,.065]],first:1,returnIndex:1,footprint:layout.footprint,
+    radius:.452,obstacles:[[.17,.40,0,'LiDAR']]};
+  const free=new Uint8Array(width*width).fill(1);
+  function setup(){planner.prepare({id:2,free,width,height:width,step:.02,origin:[-2,-2,0]});}
+  setup();
+  assert.equal(planner.plan(req).pivotOrigin,null);
+  assert.equal(planner.plan({...req,obstacles:[],remembered:req.obstacles}).pivotOrigin,null);
+  assert(planner.plan({...req,goals:[[.26,.05]]}).error);
+  assert(planner.plan({...req,obstacles:[...req.obstacles,[.36,.10]]}).error);
+  assert(planner.plan({...req,remembered:[[.31,.01]]}).error);
+  free[100*width+114]=0; setup();
+  assert(planner.plan(req).error);
+});
+
+test('an exit cannot use a stale plan, an old map, or skip directly to its last point',()=>{
+  for (const reason of ['grid','stale','end']) {
+    const f=fixture([.74,.065]);
+    f.advance(205);f.observe({mapId:1,hit:[287,.423]});f.answer();
+    assert(f.controller.command()[0] > 0);
+    const corner=f.controller.status().legs[0][0];
+    f.advance(reason==='stale'?460:80);
+    f.observe({mapId:reason==='grid'?2:1,pose:reason==='end'?[...corner,0]:[0,0,0]});
+    assert.deepEqual(f.controller.command(),[0,0]);
+  }
+});
+
+test('a new lateral pose correction rechecks the full forward sweep before the worker responds',()=>{
+  const f=fixture([.74,.065]);
+  f.grid([.05,.29]); f.answer();
+  f.advance(205); f.observe({mapId:2,hit:[287,.423]}); f.answer();
+  assert.deepEqual(f.controller.command(),[.4,0]);
+  f.advance(90);f.observe({mapId:2,pose:[.01,.012,0]});
+  assert.deepEqual(f.controller.command(),[0,0]);
+});
+test('a small change to the target bearing cannot enable steering while the pivot is blocked',()=>{
+  const f=fixture([.74,.065]);
+  f.advance(205); f.observe({mapId:1,hit:[287,.423]}); f.answer();
+  assert.deepEqual(f.controller.command(),[.4,0]);
+  f.advance(210); f.observe({mapId:1,pose:[.01,.032,0],hit:[287,.423]}); f.answer();
+  const [v,w]=f.controller.command();
+  assert(v<=.4);assert.equal(w,0);
+  f.advance(210); f.observe({mapId:1,pose:[.60,0,0]}); f.answer();
+  const pivot=f.controller.command();
+  assert.equal(pivot[0],0);assert.notEqual(pivot[1],0);
+});
+
+test('recorded 508 ms exit hold retains corroborated braking travel, without extending a real stall',()=>{
+  // Project the two onboard event poses onto the forward axis of each sensor.
+  function projected(a,b) {return (b[0]-a[0])*Math.cos(a[2])+(b[1]-a[1])*Math.sin(a[2]);}
+  const delta=projected([-1.2207920837,4.8251366517,-1.8077358191],[-1.226157166,4.8030198127]);
+  const wheel=projected([.551565517,-.23779011,2.697159118],[.53102833,-.22798385]);
+  for(const [dx,roll,sample,valid] of [[delta,wheel,7566,true],[0,0,7566,false],[0,wheel,7566,false],
+    [delta,0,7566,false],[delta,wheel,7565,false],[delta,.08,7566,false]]) {
+    const f=fixture([.74,.065]);
+    function drive(x,o,id,ms,mapId=1) {
+      f.advance(ms); f.observe({mapId,pose:[x,0,0],odom:[o,0,0],hit:[287,.423],sample:id});
+      f.answerIfRequested(); return f.controller.command();
+    }
+    for(let i=0;i<5;i++) assert(drive(i*.001,i*.001,7565,205)[0]>0);
+    assert.deepEqual(drive(.004,.004,7565,80,2),[0,0]);
+    f.grid();f.answer();
+    const x=.004+dx,o=.004+roll;
+    assert(drive(x,o,sample,428,2)[0]>0);
+    for(let i=0;i<3 && f.controller.status().running;i++)drive(x,o,sample,190,2);
+    assert.equal(f.controller.status().running,valid);
+    for(let i=0;i<6 && f.controller.status().running;i++)drive(x,o,sample,190,2);
+    assert.match(f.controller.status().reason,/pose did not advance/);
+  }
+});
+
+test('the recorded 18-degree home bearing does not end a verified straight exit',()=>{
+  const planner=createWaypointPlanner(),width=200;
+  const free=new Uint8Array(width*width).fill(1);
+  planner.prepare({id:2,free,width,height:width,step:.02,origin:[-2,-2,0]});
+  const q={pose:[0,0,0],goals:[[.266,.086,1.89]],first:2,returnIndex:2,footprint:layout.footprint,
+    radius:.452,obstacles:[],remembered:[[-.235,.413]],exitRequired:true};
+  const plan=planner.plan(q);
+  assert.equal(plan.pivotOrigin,null);
+  assert.equal(plan.legs[0].length,2);
+  assert.deepEqual(plan.legs[0][0],[.10,0]);
+  assert.equal(planner.checkExit({...q,goals:[plan.legs[0][0]]}),true);
+  assert(planner.plan({...q,obstacles:[[.10,.05]]}).error);
+  assert(planner.plan({...q,goals:[[-.266,.086]]}).error);
+  assert(planner.plan({...q,goals:[[.266,.195]]}).error);
+});
+test('losing a verified exit stops instead of turning on expired side readings',()=>{
+  const f=fixture([.74,.065]);
+  f.advance(205);f.observe({mapId:1,hit:[287,.423]});f.answer();
+  assert.deepEqual(f.controller.command(),[.4,0]);
+  for(let i=0;i<32&&f.controller.status().running;i++){
+    f.advance(210);f.observe({mapId:1,pose:[0,0,-.40]});f.answerIfRequested();
+    const cmd=f.controller.command();
+    if (cmd) assert.deepEqual(cmd,[0,0]);
+  }
+  assert.equal(f.controller.status().running,false);
+  assert.match(f.controller.status().reason,/no verified straight exit/);
 });

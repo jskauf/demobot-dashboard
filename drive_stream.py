@@ -35,6 +35,7 @@ async def run_drive_stream(networks, origins, web_port, stop, forward):
                     origin_time = data['time_ms']
                     speed, turn, pin, source = (data[k] for k in ('v', 'w', 'pin', 'id'))
                     if (type(origin_time) is not int
+                            or any(k in data for k in ('follow', 'start_follow', 'end_follow'))
                             or not isinstance(pin, str) or len(pin) > 48
                             or not isinstance(source, str) or not re.fullmatch(r'[a-z0-9]{8,12}', source)
                             or any(type(v) not in (float, int) or not math.isfinite(v) or abs(v) > 1 for v in (speed, turn))
@@ -45,6 +46,8 @@ async def run_drive_stream(networks, origins, web_port, stop, forward):
                     continue
                 delay = time.time() * 1000 - origin_time
                 if (speed or turn) and not -200 <= delay <= 475:
+                    await socket.send(json.dumps({'error': 'Drive command expired. Release and press again.',
+                                                  'time_ms': origin_time}))
                     continue
                 code, status = await asyncio.to_thread(forward, {
                     'v': speed, 'w': turn, 'pin': pin, 'id': source,

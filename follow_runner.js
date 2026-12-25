@@ -1,0 +1,267 @@
+'use strict';
+// This worker is a pure decision function over private, timestamped snapshots.
+// The supervisor owns drive authorization and independently expires all outputs.
+const {inflateSync}=require('node:zlib');
+const {createPersonFollower,createWaypointPlanner,getPeopleMap,gridFromPixels}=require('./web/map.js');
+const {trackingRange,createRangeSmoother}=require('./web/uwb.js');
+const reds=Uint8Array.from({length:256},(_,a)=>a>100?18:Math.round(177-1.37*a));
+
+// One runner process per Follow session. Only this closure retains appearance
+// samples. Neither the public camera packet nor the planner needs descriptors.
+function createAppearanceLock() {
+  const seeds=[];
+  // Initial OSNet cosine thresholds. Keep full precision for comparisons
+  // and report only rounded scores for later calibration on this camera.
+  const strong=.70, contradiction=.50, margin=.12;
+  let owner=null, previous=null, challenge=false, lastGood=0, status='geometry';
+  let identityScore=null, identityMargin=null;
+  function decode(s) {
+    if(typeof s!=='string' || s.length!==684) return null;
+    const bytes=Buffer.from(s,'base64');
+    if(bytes.length!==512 || bytes.toString('base64')!==s) return null;
+    const values=new Int8Array(bytes.buffer,bytes.byteOffset,bytes.length);
+    let sum=0;
+    for(const x of values) sum+=x*x;
+    if(!sum) return null;
+    const norm=Math.sqrt(sum);
+    return Float32Array.from(values,x=>x/norm);
+  }
+  function cosine(a,b) {
+    let s=0;
+    for(let i=0;i<a.length;i++) s+=a[i]*b[i];
+    return s;
+  }
+  function interrupt(reason='waiting') {
+    status=reason;
+    identityScore=identityMargin=null;
+    previous=null;
+    if(seeds.length<3) seeds.length=0;
+    else if(reason!=='empty') challenge=true;
+  }
+  function reject(reason) {
+    previous=null;
+    challenge=true;
+    status=reason;
+    return {chosen:null};
+  }
+  function decide({seen,chosen,prior,continuation,reid,stamp,range,projectable,consistent}) {
+    identityScore=identityMargin=null;
+    const multi=seen.length>1;
+    const vectors=Array.isArray(reid) && reid.length===seen.length ? reid.map(decode) : [];
+    if(seeds.length<3) {
+      // Acquire only the sole, already geometrically associated wearer.
+      // A low-mounted camera often clips the head or feet at close range.
+      if(!continuation || stamp-lastGood>380 || multi) seeds.length=0;
+      const v=vectors[0];
+      if(!multi && chosen && v && projectable(chosen) && chosen.h>=.22 && chosen.w>=.05 &&
+          chosen.b[4]>=.65 && chosen.b[0]>.01 && chosen.b[2]<.99 &&
+          seeds.every(a=>cosine(a,v)>=strong)) {
+        seeds.push(v);
+        lastGood=stamp;
+        if(seeds.length===3) owner=prior.id;
+      } else if(!chosen || v) seeds.length=0;
+      status=seeds.length===3?'enrolled':seeds.length?'enrolling':'geometry';
+      return {chosen};
+    }
+    // Freeze the original samples for the entire session. A likely match
+    // in a crowd must never become a new template for future comparisons.
+    if(prior?.id!==owner) return reject('ambiguous');
+    const needsProof=challenge || multi || !chosen || stamp-prior.stamp>=380 || stamp-lastGood>=380;
+    if(!vectors.length || vectors.some(v=>!v)) {
+      previous=null;
+      if(needsProof || status==='empty') return reject('no descriptor');
+      status='no descriptor';
+      return {chosen};
+    }
+    const ranked=seen.map((p,i)=>{
+      const v=vectors[i];
+      // Median requires corroboration by two enrollment views.
+      return {p,v,score:seeds.map(a=>cosine(a,v)).sort((a,b)=>a-b)[1]};
+    }).sort((a,b)=>b.score-a.score);
+    const {p,v,score}=ranked[0];
+    identityScore=+score.toFixed(3);
+    if(multi) identityMargin=+(score-ranked[1].score).toFixed(3);
+    if(score<contradiction) return reject('mismatch');
+    if(!needsProof && score<strong && status!=='empty') {
+      previous=null;
+      status='geometry';
+      return {chosen};
+    }
+    if(!projectable(p) || score<strong || (multi && score-ranked[1].score<margin))
+      return reject('ambiguous');
+    // Mixed crops are poor identity evidence even with a high similarity.
+    if(seen.some(q=>q!==p && Math.min(q.b[2],p.b[2])-Math.max(q.b[0],p.b[0])>
+        .15*Math.min(q.w,p.w))) return reject('ambiguous');
+    const count=previous && previous.multi===multi && stamp>previous.p.stamp &&
+      stamp-previous.p.stamp<=380 && previous.epoch===range.epoch && previous.link===range.link &&
+      consistent(previous.p,p) && cosine(previous.v,v)>=strong ? previous.count+1 : 1;
+    previous={p,v,count,multi,epoch:range.epoch,link:range.link};
+    if(needsProof && count<3) {
+      challenge=true;
+      status='checking';
+      return {chosen:null};
+    }
+    challenge=false;
+    lastGood=stamp;
+    status='matched';
+    return {chosen:p,verified:count>=3};
+  }
+  return {decide,interrupt,diagnostics:()=>({identity:status,identityScore,identityMargin})};
+}
+
+function unpackGrid(grid) {
+  const {width:w,height:h,resolution:r,origin,cells}=grid;
+  if(![w,h].every(n=>Number.isInteger(n)&&n>0&&n<=4096) || w*h>12_582_912 ||
+      !Number.isFinite(r)||r<.01||r>.20||
+      !Array.isArray(origin)||origin.length!==3||!origin.every(Number.isFinite)) throw Error('Bad grid');
+  if(grid.stride!==undefined && (!Number.isInteger(grid.stride)||grid.stride<1||grid.stride>7||
+     !Array.isArray(grid.source_size)||grid.source_size.length!==2||
+     !grid.source_size.every(n=>Number.isInteger(n)&&n>0&&n<=4096)||
+     grid.source_size[0]*grid.source_size[1]>12_582_912||
+     grid.stride!==Math.ceil(Math.max(...grid.source_size)/640))) throw Error('Invalid map stride');
+  const raw=inflateSync(Buffer.from(cells,'base64'),{maxOutputLength:w*h});
+  if(raw.length!==w*h) throw Error('Incomplete grid');
+  // Match dashboard.map_image red channel, including unknown cells and row order.
+  const pixels=new Uint8Array(raw.length);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++) {
+    pixels[(h-1-y)*w+x]=reds[raw[y*w+x]];
+  }
+  return gridFromPixels(pixels,w,h,grid,1,grid.stride);
+}
+
+function makeRunner() {
+  let lastPlan=null, proof=null, region=null;
+  const smoothRange=createRangeSmoother();
+  let gridId=null, started=false, current=null, fastUntil=0, epoch=null, pause=null, gate=0;
+  let wall=0, tick=0, lastVision='Waiting for camera', lastT=-Infinity, ticket=null;
+  const feed={history:[],authoritative:true,camera:null,last:null,lastFrame:null,appearance:createAppearanceLock()};
+  const planner=createWaypointPlanner(), readRange=()=>current;
+  const follower=createPersonFollower({now:()=>tick,wallClock:()=>wall,readRange,requestPlan:q=>{
+    if(q.mapId!==gridId)throw Error('Map changed');
+    const reply=planner.plan(q);
+    lastPlan={query:q,grant:reply.followStep};
+    follower.acceptPlan({...reply,generation:q.generation,mapId:q.mapId});
+  }});
+  // Bind the existing projection to Pi time. There is no HTTP sensor fallback.
+  global.routePacketAge=stamp=>wall-stamp;
+  global.window={savedMaps:{navigationBlocked:false},botboxUwb:{read:readRange},
+    personFollow:{active:()=>true,fastTurn:()=>tick<fastUntil}};
+  const wait=reason=>({active:true,reason,v:0,w:0,remaining:0,vision:lastVision,gridId});
+  return async function step(p) {
+    if (p.recheck) {
+      // Pure geometry check. Never consume a second image, issue another
+      // command, advance the stall clock, or extend the original deadline.
+      const existing=proof;
+      proof=null;
+      if(!existing || existing.seq!==p.seq || existing.ticket!==p.ticket ||
+         p.previous!==gridId || !(p.grid?.id>gridId)) return {active:true,approved:false};
+      const {query,grant}=existing;
+      const checker=createWaypointPlanner();
+      checker.prepare(unpackGrid(p.grid),true);
+      const next=checker.plan({...query,mapId:p.grid.id}).followStep;
+      const approved=!!next && next.kind===grant.kind && next.aim===grant.aim &&
+        next.limited===grant.limited && next.d===grant.d && next.shortCurve===grant.shortCurve;
+      return {active:true,approved,gridId:p.grid.id};
+    }
+    proof=null;
+    const d=p.sensors, m=d.mapping;
+    tick=p.mono; wall=d.clock_ms;
+    if(!Number.isFinite(tick)||tick<=lastT||!Number.isFinite(wall))throw Error('Invalid clock');
+    lastT=tick;
+    if(!m?.pose||!m.reset||m.reset.pending||!m.wheels_online||!m.id||
+       (started&&ticket!==m.reset.ticket))throw Error('Position lost');
+    if(p.grid) {
+      if(p.grid.id!==m.id)throw Error('Map mismatch');
+      planner.prepare(unpackGrid(p.grid),true);
+      region=p.grid.crop_center ? {center:p.grid.crop_center,radius:p.grid.crop_radius,
+        offset:p.grid.crop_offset.map(x=>x/p.grid.stride)} : null;
+      gridId=m.id;
+    }
+    if(gridId===null)return wait('Waiting for occupancy map');
+    if(region && !(Math.hypot(m.pose[0]-region.center[0],m.pose[1]-region.center[1])<=region.radius))
+      throw Error('Local map needs refresh');
+    if(!started) {
+      ticket=m.reset.ticket;
+      follower.start(d,p.layout,gridId);
+      started=true;
+    } else follower.update(d,p.layout,gridId);
+    if(!follower.status().active) return {active:false,reason:follower.status().reason};
+    const radio=p.radio;
+    current=smoothRange(trackingRange(radio.rows,radio,Math.min(tick,radio.now),tick,p.spacing,p.height),tick);
+    if(epoch!==null && epoch!==radio.epoch) {
+      feed.appearance.interrupt();
+      follower.miss();
+    }
+    epoch=radio.epoch;
+    if(p.generation!==pause) {
+      pause=p.generation; gate=p.after;
+      feed.camera=feed.pending=feed.last=feed.lastFrame=null; feed.history.length=0;
+      feed.appearance.interrupt();
+      follower.miss();
+    }
+    feed.history.push(d);
+    while(feed.history.length>14)feed.history.shift();
+    if(!p.enabled) {
+      follower.miss();
+      if(!follower.command())return {active:false,reason:follower.status().reason};
+      return wait(p.reason || 'Waiting for supervision');
+    }
+    const c=p.camera;
+    if(c && Array.isArray(c.boxes) && c.stamp>gate && c.stamp<=wall+10 && c.frame>(feed.lastFrame||0)) {
+      const boxes=c.boxes;
+      boxes.poseMs=c.stamp;boxes.legs=[];
+      feed.camera={frame:c.frame,boxes,reid:c.reid};
+    }
+    const result=await getPeopleMap({aborted:false},feed,p.layout,true);
+    const {state,points,stamp,oldest,raw,boxCount,detail}=result;
+    if(state!=='unchanged') {
+      lastVision=detail || state;
+      if(state==='unlocalized') throw Error('Localization unavailable');
+      if(state==='camera-gap')follower.coast();
+      else if(state==='ok'||raw?.length||(state==='missed'&&boxCount===0))
+        follower.observe(points,stamp,oldest,raw,boxCount);
+      else follower.miss(state==='ambiguous'?'ambiguous':false);
+    }
+    const output=follower.command(), s=follower.status();
+    if(!output||!s.active)return {active:false,reason:s.reason};
+    let [v,w]=output;
+    // Keep measured actuator demand inside both the forward and mixer limits.
+    v=Math.min(v,.52-.6*Math.abs(w));
+    if(Math.abs(w)>.5)fastUntil=tick+850;
+    const age=wall-s.stamp;
+    const remaining=Math.floor(Math.min(150,s.deadline-tick,408-age,380-(current?.age??Infinity),
+      430-(wall-m.pose_stamp_ms),430-(wall-1000*d.lidar.stamp),430-(wall-m.pose_received_ms)));
+    const t=s.target;
+    const target=t && age>=0 && age<460 && current && current.age<380 && s.targetValid!==false ?
+      {x:t.x,y:t.y,radius:t.radius,age,uncertainty:t.uncertaintyM,estimated:!!s.paused||age>180,
+       meters:current.estimateMeters??current.meters} : null;
+    const expired=!(remaining>12);
+    if(!expired && (v||w) && lastPlan?.grant && lastPlan.grant.kind===s.maneuver &&
+       lastPlan.query.mapId===gridId && lastPlan.query.directOnly &&
+       Math.hypot(lastPlan.query.pose[0]-m.pose[0],lastPlan.query.pose[1]-m.pose[1])<=.35)
+      proof={...lastPlan,seq:p.seq,ticket};
+    const blocker=region && s.blocker?.cell ? {...s.blocker,
+      cell:s.blocker.cell.map((v,i)=>v+region.offset[i])} : s.blocker;
+    return {active:true,v:expired?0:v,w:expired?0:w,remaining:expired?0:remaining,gridId,
+      reason:expired&&(v||w)?'Waiting for a fresh position':s.reason,target,stamp:s.stamp,
+      vision:lastVision,...feed.appearance.diagnostics(),frame:feed.lastFrame,ageMs:s.stamp?age:null,radioAge:current?.age,
+      maneuver:s.maneuver,bearingError:s.bearingError,steerError:s.steerError,preferStraight:s.preferStraight,
+      blocker,stepMeters:s.stepMeters,shortCurve:s.shortCurve,
+      rangeUncertainty:current?.uncertaintyM,rangeJump:current?.jumpM,approachScale:current?.approachScale,
+      near:current?.near,range:current?.estimateMeters??current?.meters,rate:current?.radialMps,
+      paused:s.paused,blocked:s.motionBlocked||/blocked|waiting for turning|checking path/i.test(s.reason)};
+  };
+}
+module.exports={makeRunner,unpackGrid};
+if(require.main===module) {
+  console.info=console.error;
+  (async()=>{
+    const step=makeRunner();
+    for await(const line of require('node:readline').createInterface({input:process.stdin,terminal:false})) {
+      const p=JSON.parse(line);
+      const out=await step(p);
+      process.stdout.write(JSON.stringify({...out,seq:p.seq})+'\n');
+      if(!out.active)break;
+    }
+  })().catch(e=>{console.error('Follow decision worker',e.message);process.exitCode=1;process.stdin.destroy();});
+}
