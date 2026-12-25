@@ -15,8 +15,12 @@ if (dashboard.protocol !== 'http:' || dashboard.hostname !== '127.0.0.1') {
 async function readJSON(path, timeout = 500) {
   // The local server writes HTTP/1.1 headers and body separately. Closing
   // each loopback connection avoids a delayed ACK on the next short reply.
+  // On the Pi, Node can terminate a gzip response on connection close
+  // while it is still inflating a large map. The grid already contains a
+  // compressed PNG. Request plain JSON and keep full PNG validation.
   const response = await fetch(new URL(path, dashboard), {
-    headers: {Connection: 'close'}, signal: AbortSignal.timeout(timeout),
+    headers: {Connection: 'close', 'Accept-Encoding': 'identity'},
+    signal: AbortSignal.timeout(timeout),
   });
   if (!response.ok) throw new Error('Dashboard returned ' + response.status);
   return response.json();
