@@ -14,8 +14,8 @@ slam_toolbox:
     restamp_tf: true
     map_update_interval: 0.7
     minimum_time_interval: 0.075
-    minimum_travel_distance: 0.10
-    minimum_travel_heading: 0.085
+    minimum_travel_distance: 0.05
+    minimum_travel_heading: 0.04363323129985824  # 2.5 degrees
     check_min_dist_and_heading_precisely: true
     transform_timeout: 0.3
     tf_buffer_duration: 20.0

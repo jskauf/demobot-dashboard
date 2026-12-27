@@ -8,6 +8,12 @@
     return squared>=0 ? Math.sqrt(squared) : null;
   }
 
+  // Shared speed envelope for the radio fit and the displayed position.
+  const radialLimit=2; // meters per second
+  const predictionLimit=.15; // seconds
+  const followRows=2*40*1.2; // both receivers, 40 Hz, one second plus delivery margin
+  const bound=(n,limit)=>Math.max(-limit,Math.min(limit,n));
+
   // Average the last second of actual readings. No agreement threshold,
   // matched block requirement, or warm-up. Never consume chart replay data.
   function trackingRange(samples, packet, sent, now, spacing, height=80) {
@@ -61,46 +67,86 @@
     for (const a of data) for (const b of data) {
       if (b.dt-a.dt>=.12) slopes.push((a.r-b.r)/(b.dt-a.dt));
     }
-    const radialMps=slopes.length>=3 ? Math.max(-2,Math.min(2,median(slopes))) : 0;
+    const radialMps=slopes.length>=3 ? bound(median(slopes),radialLimit) : 0;
     const origin=median(data.map(q=>q.r+q.dt*radialMps));
-    const estimateMeters=Math.max(0,origin+radialMps*Math.min(age/1000,.15));
+    const estimateMeters=Math.max(0,origin+radialMps*Math.min(age/1000,predictionLimit));
     const uncertaintyM=median(data.map(q=>Math.abs(q.r+q.dt*radialMps-origin)+q.spread));
     const link=packet.link_generation??packet.online.slice().sort().join(',');
     const transition=Math.max(-Infinity,...Object.values(packet.link_since || {}));
     return {meters:floor(avg), slant:avg/100, height, latest:last.r, near:floor(near), age,
             estimateMeters, radialMps, uncertaintyM, spreadM:last.spread, source:last.values.size,
-            link, awaitingSample:last.t<transition, at:now-age, block:last.block, epoch:packet.epoch, spacing};
+            link, awaitingSample:last.t<transition, at:now-age, sampleAt:last.t,
+            block:last.block, epoch:packet.epoch, spacing};
   }
 
-  // Keep all received samples in the average. Only scale the permitted
-  // *increase* of approach speed after an unexpected jump. Closer evidence,
-  // observation times and brake thresholds must pass through unchanged.
+  // Filter the aiming point independently of the raw brake inputs and
+  // approach-speed limit. The filtered position never grants more travel.
   function createRangeSmoother() {
     let previous=null, stress=0, jumpM=0, lastTick=0;
+    let priorRound=null, round=null, positionMeters=null;
     return (r,now)=>{
       if(!r || r.awaitingSample || r.age>=380) {
         previous=null; stress=0; jumpM=0;
+        priorRound=round=positionMeters=null;
         return r;
       }
+      // The supervisor's tick starts before sensor reads. Only the receiver
+      // timestamp is invariant when a snapshot takes a few ms longer.
+      const at=r.sampleAt??r.at, lastAt=previous?.sampleAt??previous?.at;
       const same=previous && previous.epoch===r.epoch && previous.link===r.link &&
-        previous.height===r.height && previous.spacing===r.spacing && now>=lastTick &&
-        r.at>=previous.at && r.at-previous.at<380 && r.block>=previous.block;
+        previous.height===r.height && previous.spacing===r.spacing && now>=lastTick && now-lastTick<380 &&
+        at>=lastAt && at-lastAt<380 && r.block>=previous.block;
+      const elapsed=(now-lastTick)/1000;
       // Smooth recovery over two 5 Hz radio rounds, independent of control rate.
       stress=same ? stress*Math.exp(-(now-lastTick)/400) : 0;
       lastTick=now;
       if (!same) jumpM=0;
       else if (r.block!==previous.block) {
-        const dt=(r.at-previous.at)/1000;
-        jumpM=Math.max(0, Math.abs(r.latest-previous.latest)-2*dt);
+        const dt=(at-lastAt)/1000;
+        jumpM=Math.max(0, Math.abs(r.latest-previous.latest)-radialLimit*dt);
         stress=Math.max(stress,jumpM);
       }
       stress=Math.max(stress,r.uncertaintyM||0,r.spreadM||0);
-      previous=r;
       // Allow antenna separation and normal noise before easing forward
       // acceleration. A single receiver is sufficient and never has spread.
       const tolerance=Math.max(.15,(r.spacing||0)/100);
       const approachScale=Math.max(.20,1/(1+Math.max(0,stress-tolerance)/.30));
-      return {...r,jumpM,approachScale};
+
+      // Work at the radio timestamp. A second receiver for this block
+      // replaces its provisional fit. A faster camera or another control
+      // tick cannot count that same measurement as new evidence.
+      // A slant shorter than the height difference has no projectable
+      // horizontal position. Never seed the next track from an invented
+      // point at the axle. The raw close reading still stops motion.
+      if(r.meters===0) {
+        priorRound=round=positionMeters=null;
+        previous=r;
+        return {...r,jumpM,approachScale};
+      }
+      const continuing=same && round;
+      if(!continuing || previous.block!==r.block) priorRound=continuing ? round : null;
+      const horizon=Math.min(r.age/1000,predictionLimit);
+      const origin=Math.max(0,r.estimateMeters-r.radialMps*horizon);
+      if(!priorRound) round={at,meters:origin,rate:r.radialMps};
+      else {
+        const dt=(at-priorRound.at)/1000;
+        // A steady walking trajectory follows the measured slope. Let
+        // disagreement between receivers or residual fit error slow the
+        // correction without rejecting or changing the reported ranges.
+        const noise=Math.max(r.uncertaintyM||0,r.spreadM||0);
+        const tau=.08*(1+Math.min(4,noise/tolerance));
+        const gain=-Math.expm1(-dt/tau);
+        const rate=priorRound.rate+gain*(r.radialMps-priorRound.rate);
+        const delta=rate*dt+gain*(origin-priorRound.meters-rate*dt);
+        const meters=Math.max(0,priorRound.meters+bound(delta,radialLimit*dt));
+        round={at,meters,rate};
+      }
+      const aim=Math.max(0,round.meters+round.rate*horizon);
+      // USB bursts can deliver a full round after a short control interval.
+      // Bound the visible step at the control cadence too.
+      positionMeters=continuing ? positionMeters+bound(aim-positionMeters,radialLimit*elapsed) : aim;
+      previous=r;
+      return {...r,jumpM,approachScale,positionMeters,positionMps:round.rate};
     };
   }
 
@@ -144,7 +190,7 @@
     },
     read() {
       if (document.hidden || offline || !live) return null;
-      return trackingRange(rows.slice(-24).filter(r=>r[0]>resetAfter),live,sentAt,performance.now(),geometry.Spacing,heightDiff());
+      return trackingRange(rows.slice(-followRows).filter(r=>r[0]>resetAfter),live,sentAt,performance.now(),geometry.Spacing,heightDiff());
     }
   });
   const recorded = () => $('Source').value === 'test';

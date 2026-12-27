@@ -11,6 +11,9 @@ import time
 from collections import deque
 from pathlib import Path
 
+FOLLOW_HZ = 40
+FOLLOW_PERIOD_MS = 1000 // FOLLOW_HZ
+
 def mono():
     return time.monotonic_ns() // 1_000_000
 
@@ -104,7 +107,7 @@ class FollowService:
         self.latest_grid = latest_grid
         self.session = None
         self.state = dict(active=False, reason='Ready')
-        self.events = deque(maxlen=1200)
+        self.events = deque(maxlen=60 * FOLLOW_HZ)
         self.used = deque(maxlen=64)
         self.last_transition = None
 
@@ -229,11 +232,21 @@ class FollowService:
         worker=None
         why='Follow worker unavailable'
         try:
-            worker=subprocess.Popen([node,str(self.root/'follow_runner.js')],cwd=self.root,
+            started=mono()
+            worker=subprocess.Popen([node,str(self.root/'follow_runner.js'),'--ready'],cwd=self.root,
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=-1)
+            # A cold Node import is separate from deciding on a sensor packet.
+            # The robot stays at zero until the worker is ready, the original
+            # lease is current and a fresh observation passes every check.
+            if self._read_reply(worker,.35) != {'ready': True}:
+                raise ValueError('Follow worker initialization failed')
+            startup=mono()-started
             grid=None
             hold_trigger=None
             pending_check=None
+            # Private receipt for the previous decision. Only the supervisor
+            # knows what survived the final map check and the driver's ACK.
+            dispatch=None
             while not s['closed'].is_set():
                 if pending_check:
                     # A zero was sent on the missed cycle. Discard that one
@@ -261,11 +274,13 @@ class FollowService:
                 d=packet['sensors']
                 camera,health=self.camera.read()
                 packet.update(mono=start,seq=seq,enabled=enabled,after=s['after'],generation=generation,
-                              spacing=s['spacing'],height=s['height'],camera=camera)
+                              spacing=s['spacing'],height=s['height'],camera=camera,dispatch=dispatch)
                 out=self._exchange(worker,packet,.24)
                 if out.get('seq')!=seq or not out.get('active'):
                     why=out.get('reason') or 'Follow controller stopped'
                     break
+                out['workerStartMs']=startup
+                out['requestedV'],out['requestedW']=out['v'],out['w']
                 grid=out['gridId']
                 dispatch_grid=grid
                 out['gridRefresh']=packet.get('grid') is not None
@@ -301,7 +316,9 @@ class FollowService:
                         out.update(v=0,w=0,reason='Rechecking new map',blocked=True)
                 with self.lock:
                     if s is not self.session:return
-                    if generation!=s['generation']:continue
+                    if generation!=s['generation']:
+                        dispatch=None
+                        continue
                     why=self.interlock()
                     if why:break
                     now=mono()
@@ -325,17 +342,25 @@ class FollowService:
                     if ack.get('held_for_grid'):
                         v=w=0
                         out['reason']='Rechecking new map'
+                    # Do not acknowledge the worker's proposed request if
+                    # either recheck substituted a brake. Preserve the actual
+                    # lease, including shortening by the supervision deadline.
+                    accepted_at=mono()
+                    dispatch=dict(seq=seq,v=v,w=w,at=accepted_at,until=until)
+                    out['acceptedMs']=accepted_at-start
+                    out['leaseMs']=max(0,until-accepted_at) if (v or w) else 0
                     # Preserve the initial cause separately while the displayed
                     # reason tracks the current condition on every decision.
                     hold_trigger=None if (v or w) else (hold_trigger or out['reason'])
                     out['holdTrigger']=hold_trigger
-                    self.state=dict(active=True,reason=out['reason'],target=out.get('target'),gridId=dispatch_grid,
+                    self.state=dict(active=True,control_hz=FOLLOW_HZ,reason=out['reason'],target=out.get('target'),gridId=dispatch_grid,
                                     holdTrigger=hold_trigger,
                                     stamp=out.get('stamp'),vision=out.get('vision'),time=wall())
                     self._event({**out,'v':v,'w':w,'ack':True,'detector':health,'computeMs':now-start,
                                  'tickMs':mono()-start,'rpm':ack.get('rpm'),'rpmStamp':ack.get('rpm_stamp_ms'),
                                  'poseStamp':d['mapping'].get('pose_stamp_ms'),'scan':d['lidar'].get('id')})
-                s['closed'].wait(max(.001,(50-(mono()-start))/1000))
+                # Charge work to this cycle. Never burst through a missed deadline.
+                s['closed'].wait(max(.001,(FOLLOW_PERIOD_MS-(mono()-start))/1000))
         except TimeoutError:
             why='Follow worker delayed'
         except Exception as exc:

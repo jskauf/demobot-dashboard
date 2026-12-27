@@ -388,6 +388,8 @@ function createWaypointPlanner() {
       // Use exactly the worker's collision tests, with no A* search or endpoint
       // adjustment on the control thread. Missing detail remains non-free.
       const target = request.goals[0];
+      if (checkStraightOnly === 'pivot') return !blocker(request.pose,.03) &&
+        !request.remembered.some(p=>distance(p,request.pose)<=request.radius+.03+(p[2]||0));
       if (checkStraightOnly === 'correction') return correctionClear(target);
       if (checkStraightOnly === 'exit') {
         // An exit authorizes zero steering. Test the actual heading, including
@@ -629,6 +631,7 @@ function createWaypointPlanner() {
     return { legs, straight, pivotOrigin, usedDetail, ...(correction ? {correction} : {}), adjusted };
   }
   return {prepare, plan: request => plan(request), checkStraight: request => plan(request, true),
+    checkPivot: request => plan(request,'pivot'),
     checkCorrection: request => plan(request, 'correction'),
     checkExit: request => plan(request, 'exit')};
 }
@@ -778,7 +781,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let running = false, goals = [], legs = [], nextGoal = 0, loopToStart = false, startPose = null, routeLevel = 0;
   let sensorData = null, layout = null, pose = null, bodyHits = [], obstacles = [], resetTicket = null;
   let mapId = null, generation = 0, pending = false, planningAt = -Infinity, plannedAt = -Infinity;
-  let usedDetail = false, voiceMove = false, axial = null;
+  let usedDetail = false, voiceMove = false, axial = null, side = null;
   let followStep = null;
   let plannedBlocker=null, guardBlocker=null, lastMotionWall=null, brakeWall=null;
   let exitRequired = false, exitWaitSince = null;
@@ -790,7 +793,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let observation = 0, requestedObservation = -1, approvedObservation = -1;
   let holdReason = '', recoveryScan = null, recoveryPose = null, needsPoseRecovery = false;
   let grid = null, awaitingReplan = false;
+  let voiceMotion = null;
   const detourHits = new Map();
+  const memoryCell = .08;
+  let lastFollowScan = null;
   const routeTargets = () => loopToStart && startPose ? [...goals, startPose] : goals;
   function stopRoute(reason) {
     if (!running) return;
@@ -813,6 +819,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     lastProgress = pausedProgress = null;
     lastMotionWall = brakeWall = null;
     detourHits.clear();
+    lastFollowScan = null;
     mapId = null;
     invalidateRoute();
   }
@@ -821,7 +828,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (![0, 1, 2].includes(params.level) || !Array.isArray(params.goals) || !params.goals.length || params.goals.length > 24 ||
         !params.goals.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) throw new Error('Invalid route');
     voiceMove = params.voiceMove === true;
-    axial = null;
+    axial = side = voiceMotion = null;
     if (voiceMove) {
       const origin = params.startPose;
       if (params.level!==0 || params.goals.length!==1 || params.loopToStart ||
@@ -830,6 +837,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       const along=dx*Math.cos(h)+dy*Math.sin(h);
       if (Math.abs(dy*Math.cos(h)-dx*Math.sin(h))<1e-6)
         axial={origin:origin.slice(),sign:Math.sign(along),length:Math.abs(along)};
+      else if (Math.abs(along)<1e-6) {
+        const sign=Math.sign(dy*Math.cos(h)-dx*Math.sin(h));
+        side={sign,length:Math.hypot(dx,dy),phase:'out',start:null};
+      } else throw Error('Invalid voice axis');
     }
     goals = params.goals.map(p => p.slice());
     loopToStart = Boolean(params.loopToStart);
@@ -967,7 +978,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     bodyHits = hits.bodyHits;
     obstacles = hits.obstacles;
     observation++;
-    if (directOnly && pose) rememberObstacles(updatedAt);
+    if (directOnly && pose) rememberObstacles(updatedAt,hits.polar);
     planRoute();
   }
   function invalidateRoute() {
@@ -982,16 +993,85 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     plannedAt = -Infinity;
     planningAt = -Infinity;
   }
-  function rememberObstacles(at) {
+  // Only negative evidence needs a stationary, well registered scan. A live
+  // return still blocks immediately, including while moving or braking.
+  function freeSpaceEvidence(polar) {
+    const {lidar,drive,mapping:m} = sensorData;
+    const stamp=lidar.stamp*1000, prev=lastFollowScan, clock=wallClock();
+    lastFollowScan={id:lidar.id,stamp,pose:pose.slice(),time:m.pose_stamp_ms,ticket:resetTicket};
+    if (!prev || !detourHits.size || !polar || sensingIssue() || m.reset?.pending ||
+        prev.ticket!==resetTicket || stamp-prev.stamp<55 || stamp-prev.stamp>180 ||
+        clock-stamp<0 || clock-stamp>220 || !(m.pose_stamp_ms>prev.time) ||
+        !(drive.rpm?.length===2 && drive.rpm.every(r=>r===0)) ||
+        !(clock-drive.rpm_stamp_ms>=0 && clock-drive.rpm_stamp_ms<=220) ||
+        distance(prev.pose,pose)>.015 || Math.abs(angleDiff(prev.pose[2],pose[2]))>.025) return null;
+
+    // Scan timestamps refer to revolution midpoint. Interpolate the nearby
+    // poses, never extrapolate through unobserved motion.
+    const f=Math.max(0,Math.min(1,(stamp-prev.time)/(m.pose_stamp_ms-prev.time)));
+    if (Math.abs(stamp-(prev.time+f*(m.pose_stamp_ms-prev.time)))>50) return null;
+    const measured=[prev.pose[0]+f*(pose[0]-prev.pose[0]),prev.pose[1]+f*(pose[1]-prev.pose[1]),
+      prev.pose[2]+f*angleDiff(pose[2],prev.pose[2])];
+    const laser=layout.lidar, origin=robotPoint(laser.x,laser.y,measured);
+    // Only beams that survived the chassis filter can establish free space.
+    // A nearer, invalid or masked return breaks the fan. Keep both sides of
+    // 0° adjacent and conservatively decline a fan crossing the rear seam.
+    const valid=new Map(polar);
+    const wrap=a=>((a%360+540)%360)-180;
+    const rays=[];
+    for (const [angle,r,q] of lidar.points) {
+      if (!Number.isFinite(angle)) continue;
+      const a=wrap(angle);
+      const good=valid.get(angle)===r && Number.isFinite(r) && r>=.12 && r<=12 &&
+        (q===undefined || (Number.isFinite(q) && q>0)) &&
+        !laser.wheel_masks_deg.some(([lo,hi])=>(a+360)%360>=lo && (a+360)%360<=hi);
+      rays.push([a,good?r:0]);
+    }
+    rays.sort((a,b)=>a[0]-b[0]);
+    return point=>{
+      // Cover the entire quantized cell, plus registration uncertainty.
+      const pad=memoryCell/Math.SQRT2+.025;
+      const dx=Math.round(point[0]/memoryCell)*memoryCell-origin[0];
+      const dy=Math.round(point[1]/memoryCell)*memoryCell-origin[1];
+      const d=Math.hypot(dx,dy);
+      if (!(d>.12+pad)) return false;
+      const angle=wrap(laser.yaw_deg+(measured[2]-Math.atan2(dy,dx))*180/Math.PI);
+      const half=Math.asin(pad/d)*180/Math.PI;
+      // Require continuous coverage on both flanks. With the C1's nominal
+      // ~0.7° spacing, two missing adjacent rays cannot certify a cell.
+      let i=0;
+      while (i+1<rays.length && rays[i+1][0]<angle-half) i++;
+      if (!rays.length || rays[i][0]>angle-half) return false;
+      for (;i<rays.length;i++) {
+        if (rays[i][1]<=d+pad) return false;
+        if (rays[i][0]>=angle+half) return true;
+        if (!rays[i+1] || rays[i+1][0]-rays[i][0]>1.25) return false;
+      }
+      return false;
+    };
+  }
+  function rememberObstacles(at,polar) {
     for (const [cell, hit] of detourHits) if (hit.expires < at && !exitRequired) detourHits.delete(cell);
+    if (directOnly) {
+      const scan=sensorData.lidar;
+      if (!scan?.id || !Number.isFinite(scan.stamp) || (lastFollowScan &&
+          (scan.id<=lastFollowScan.id || scan.stamp*1000<=lastFollowScan.stamp))) return;
+      const clears=freeSpaceEvidence(polar);
+      for (const [cell,hit] of detourHits) {
+        if (hit.point[3]!=='LiDAR' || hit.point[2] || cell.startsWith('prior:')) continue;
+        hit.clearScans=clears?.(hit.point) ? (hit.clearScans||0)+1 : 0;
+        if (hit.clearScans>=3) detourHits.delete(cell);
+      }
+    }
     for (const point of obstacles) {
       if (distance(point, pose) > 1.2) continue;
-      const cell = point.slice(0, 2).map(value => Math.round(value / 0.08)).join(',');
+      const cell = point.slice(0, 2).map(value => Math.round(value / memoryCell)).join(',');
       if (detourHits.get(cell)?.point[2]) continue;
       detourHits.set(cell, {point, expires: at + 6000});
     }
   }
   function planRoute() {
+    if (side) return; // no waypoint steering or detours for a relative translation
     const targets = routeTargets();
     if (
       !running ||
@@ -1101,7 +1181,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const prior = lastProgress, state = progress[prior.mode], m = sensorData.mapping;
     const turn = prior.mode === 'turning';
     const delta = (a,b) => turn ? angleDiff(b[2],a[2])*prior.direction : forwardDelta(a,b);
-    state.elapsed += Math.max(0,tick-prior.at);
+    state.elapsed += Math.max(0,Math.min(tick,prior.until??tick)-prior.at);
     // SLAM and odometry are sampled asynchronously. Keep separate totals
     // over the same commanded intervals, never credit an unchanged stamp,
     // and never pay a negative SLAM correction back by driving farther.
@@ -1165,13 +1245,14 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         }
       }
     } else if (lastProgress) {
-      const previous = lastProgress.pose, previousMode = lastProgress.mode;
+      const previous = side ? lastProgress.odom : lastProgress.pose, previousMode = lastProgress.mode;
+      const measured = side ? m.odom_pose : pose;
       const state = progress[previousMode];
       state.elapsed += tick - lastProgress.at;
       if (previousMode === 'turning') {
-        state.amount += angleDiff(pose[2], previous[2]) * lastProgress.direction;
+        state.amount += angleDiff(measured[2], previous[2]) * lastProgress.direction;
       } else {
-        state.amount += lastProgress.linearSign * forwardDelta(previous, pose);
+        state.amount += lastProgress.linearSign * forwardDelta(previous, measured);
       }
       if (state.amount >= lastProgress.threshold) {
         state.amount = state.elapsed = 0;
@@ -1203,6 +1284,18 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     brakeWall=null;
     // Measure the filtered command actually returned to the drive loop.
     Object.assign(lastProgress,motionMeasure(v,w));
+  }
+  // Called before consuming a new sensor packet. Until the downstream
+  // checks finish, the last proposed motion is provisional. Discard just
+  // that interval on a brake, retaining all prior stall evidence.
+  function confirmFollowOutput(v,w,at,until) {
+    if (!directOnly || !lastProgress) return;
+    if (!(v || w) || until<=at) {
+      lastProgress=null;
+      if (lastMotionWall!==null && brakeWall===null) brakeWall=wallClock();
+      return;
+    }
+    Object.assign(lastProgress,motionMeasure(v,w),{at,until});
   }
   function pauseFollowMotion() {
     if (directOnly && lastMotionWall!==null && brakeWall===null) brakeWall=wallClock();
@@ -1292,6 +1385,72 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const straightCap=kind==='forward' && intent.tag ? (intent.turnCap ?? .52) : .52;
     return checkedMotion(Math.min(straightCap,kind==='advance' ? .32 : .52,Math.max(.22,Math.min(d-progress,intent.advance)*1.9)),0);
   }
+  // Only bridge a background grid refresh for the same uninterrupted motion.
+  // Never carry a motor command: recompute the entire sweep with live hits.
+  function voiceGridReady() {
+    if (!grid?.free) return false;
+    const m=sensorData.mapping, prev=voiceMotion;
+    if (m.id===mapId && !awaitingReplan) return true;
+    if (!prev || now()-prev.verifiedAt>350 || now()-prev.at>150 ||
+        !Number.isSafeInteger(m.id) || m.id<mapId || m.id<prev.latest ||
+        (m.id!==mapId && prev.grid!==mapId) ||
+        !prev.odom || m.odom_pose?.length!==3 || !m.odom_pose.every(Number.isFinite) ||
+        !(Math.abs(wallClock()-m.odom_stamp_ms)<=350)) return false;
+    // Compare the new pose with wheel travel in the last verified frame.
+    const rot=prev.pose[2]-prev.odom[2], c=Math.cos(rot), s=Math.sin(rot);
+    const dx=m.odom_pose[0]-prev.odom[0], dy=m.odom_pose[1]-prev.odom[1];
+    return Math.hypot(pose[0]-prev.pose[0]-c*dx+s*dy,
+                      pose[1]-prev.pose[1]-s*dx-c*dy)<=.04 &&
+      Math.abs(angleDiff(pose[2],m.odom_pose[2]+rot))<=.08;
+  }
+  function sideCommand() {
+    const m=sensorData.mapping, od=m.odom_pose, rpm=sensorData.drive.rpm;
+    const fail=reason=>{stopRoute('Voice move stopped · '+reason);return null};
+    const age=wallClock()-m.odom_stamp_ms;
+    if (od?.length!==3 || !od.every(Number.isFinite) || !Number.isFinite(age) ||
+        age< -30 || age>350 || rpm?.length!==2 || !rpm.every(Number.isFinite))
+      return fail('wheel odometry unavailable');
+    if (!voiceGridReady()) {guardMessage='Checking clearance';return [0,0];}
+    if (!side.start) {
+      side.start=od.slice();
+      side.heading=od[2]+side.sign*Math.PI/2;
+      side.pivot=od.slice();
+    }
+    const {phase,heading,start,length}=side;
+    const turning=phase!=='straight';
+    const delta=angleDiff(phase==='back'?start[2]:heading,od[2]);
+    const remaining=turning ? length : length-forwardDelta(side.line,od);
+    if (turning && distance(side.pivot,od)>.04) return fail('wheel center moved');
+    if (!turning && (Math.abs(delta)>.08 || remaining>length+.04 || remaining<-.04 ||
+        Math.abs((od[1]-side.line[1])*Math.cos(heading)-(od[0]-side.line[0])*Math.sin(heading))>.05))
+      return fail('straight path changed');
+    const radius=Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055;
+    rememberObstacles(now());
+    const remembered=Array.from(detourHits.values(),hit=>hit.point);
+    const target=robotPoint(Math.max(.06,remaining)*Math.cos(delta),Math.max(.06,remaining)*Math.sin(delta),pose);
+    verifier.prepare(grid,true);
+    const q={pose,goals:[target],radius,footprint:layout.footprint,obstacles,remembered};
+    if (turning && !verifier.checkPivot(q)) return fail('turning space blocked');
+    if (phase!=='back' && remaining>.03 && !verifier.checkStraight(q)) return fail('straight path blocked');
+    if (!turning && remaining>.03 && !verifier.checkStraight({...q,goals:[robotPoint(remaining+.05,0,pose)]}))
+      return fail('path ahead blocked');
+    guardMessage=phase==='out'?'Turning 90°':turning?'Returning to original heading':'Driving straight';
+    if (turning ? Math.abs(delta)<=Math.min(.026,.032/length) : remaining<=.03) {
+      lastProgress=null;
+      if (side.settle==null) side.settle=wallClock();
+      if (wallClock()-side.settle<150 || m.odom_stamp_ms<=side.settle ||
+          !(sensorData.drive.rpm_stamp_ms>side.settle) || rpm.some(r=>r!==0)) return [0,0];
+      side.settle=null;
+      if (phase==='back') {nextGoal=1;stopRoute('Arrived · original heading restored');return null;}
+      if (phase==='out') {side.phase='straight';side.line=od.slice();}
+      else {side.phase='back';side.pivot=od.slice();}
+      return [0,0];
+    }
+    side.settle=null;
+    if (turning) return checkedMotion(0,-Math.sign(delta)*Math.min(.60,Math.max(.13,Math.abs(delta)*1.4)));
+    if (bodyHits.some(([x,y])=>x>.1 && x<.42 && Math.abs(y)<.28)) return fail('LiDAR ahead');
+    return checkedMotion(Math.min(.58,Math.max(.15,remaining*1.9)),0);
+  }
   function axialCommand() {
     const {origin,sign,length}=axial;
     const remaining=length-sign*forwardDelta(origin,pose);
@@ -1299,19 +1458,80 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const stop = reason => { stopRoute('Voice move stopped · '+reason); return null; };
     if (Math.abs(offset)>.04 || Math.abs(angleDiff(pose[2],origin[2]))>.08 ||
         remaining>length+.04 || remaining<=0) return stop('heading or path changed');
-    if (!straightLeg || legs[0]?.length!==1 || !grid?.free || sensorData.mapping.id!==mapId ||
-        awaitingReplan || now()-plannedAt>650) {
+    if (!straightLeg || legs[0]?.length!==1 || !voiceGridReady() || now()-plannedAt>650) {
       guardMessage='Checking straight path';
       return pauseForExitCheck();
     }
     const reverse=sign<0;
+    let reverseLimit=.35;
     if (reverse) {
-      // The tail masks the central rear laser sector. Require live rear echoes.
+      // The tail masks the central rear laser sector. Require fresh rear packets.
       const rear=layout.ultrasonic.filter(s=>Math.cos(s.yaw_deg*Math.PI/180)<0);
-      if (rear.length<2 || rear.some(s=>{
-        const r=sensorData.ultrasonic?.[s.channel];
-        return r?.state!=='live' || !Number.isFinite(r.meters) || r.meters<.30;
-      })) return stop('rear clearance unverified');
+      if (rear.length<2) return stop('rear sensors unavailable');
+      const missing=[];
+      // For a transverse wall project each ray onto the rearward axis.
+      // Reserve 10 cm beyond the tail plus travel while polling, expiring
+      // commands and braking. This cannot detect objects between beams.
+      const tail=Math.min(...layout.footprint.map(([x])=>x));
+      const clearance=.10;
+      const rpm=sensorData.drive?.rpm;
+      const metresPerRPM=layout.wheel_radius_m*2*Math.PI/60;
+      if (!(metresPerRPM>0) || rpm?.length!==2 || !rpm.every(Number.isFinite))
+        return stop('wheel feedback unavailable');
+      const speed=Math.max(...rpm.map(Math.abs))*metresPerRPM;
+      axial.echoes ??= new Map();
+      for (const sensor of rear) {
+        const r=sensorData.ultrasonic?.[sensor.channel];
+        if (r?.limit==='near') return stop('obstacle behind');
+        const far=r?.state==='out_of_range' && r.limit==='far' &&
+          r.meters===null && Number.isSafeInteger(r.raw_um) && r.raw_um>4500000 && r.raw_um<0xffffff;
+        const live=r?.state==='live' && Number.isFinite(r.meters);
+        if (!far && !live && r?.state!=='no_echo') return stop(sensor.name+' communication or data failure');
+        const previous=axial.echoes.get(sensor.channel);
+        if (!Number.isSafeInteger(r.id) || r.id<=0 || (previous &&
+            (r.id<previous.id || (r.id===previous.id &&
+              (r.state!==previous.state || r.meters!==previous.meters || (far && r.raw_um!==previous.raw_um))))))
+          return stop(sensor.name+' invalid sample');
+        if (!previous || previous.id!==r.id)
+          axial.echoes.set(sensor.channel,{id:r.id,at:now(),renewed:!!previous,state:r.state,meters:r.meters,raw_um:far?r.raw_um:null});
+        const sample=axial.echoes.get(sensor.channel);
+        if (now()-sample.at>950) return stop(sensor.name+' reading stale');
+        // A far reply is a completed measurement, not a distance estimate.
+        // At startup the first packet may be cached. Observe a new poll first.
+        if (far) {
+          if (!sample.renewed) missing.push(sensor.name+' awaiting fresh reading');
+          continue;
+        }
+        if (!live) {
+          missing.push(sensor.name+' no echo');
+          continue;
+        }
+        const gap=-Math.cos(sensor.yaw_deg*Math.PI/180)*r.meters-(sensor.x-tail);
+        // First observation may be cached for up to three seconds.
+        // Once refreshed allow one sensor cycle, 500 ms drive expiry,
+        // 300 ms braking allowance and 150 ms capture/dispatch latency.
+        const horizon=(sample.renewed ? .95 : 3)+.50+.30+.15;
+        const allowed=(gap-clearance)/horizon;
+        if (!Number.isFinite(allowed) || allowed<=0 || speed>allowed ||
+            (allowed<2*metresPerRPM && !sample.renewed)) {
+          if (gap>clearance && !sample.renewed && speed===0) {
+            missing.push(sensor.name+' awaiting fresh reading');
+          }
+          else return stop('rear clearance limit');
+        }
+        reverseLimit=Math.min(reverseLimit,Math.floor(allowed/metresPerRPM)/20);
+      }
+      if (missing.length) axial.waitSince ??= now();
+      if (axial.waitSince!=null && now()-axial.waitSince>=900)
+        return stop(axial.missingReason || 'rear reading timed out');
+      if (missing.length) {
+        axial.missingReason=missing.join(' · ');
+        guardMessage='Waiting · '+axial.missingReason;
+        lastProgress=null;
+        return [0,0];
+      }
+      axial.waitSince=null;
+      if (reverseLimit<.10) return stop('rear stopping margin');
     }
     const footprint=reverse ? layout.footprint.map(([x,y])=>[-x,y]) : layout.footprint;
     const lead=Math.max(...footprint.map(p=>p[0]));
@@ -1326,9 +1546,34 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (!verifier.checkStraight({pose,goals:[end],radius,footprint,obstacles,remembered}))
       return stop('straight path not clear');
     guardMessage='';
-    return checkedMotion(sign*Math.min(reverse ? .35 : .58,Math.max(.22,remaining*1.9)),0);
+    return checkedMotion(sign*Math.min(reverse ? reverseLimit : .58,Math.max(.15,remaining*1.9)),0);
   }
   function command(intent) {
+    if (!voiceMove) return decide(intent);
+    const tick=now(), prev=voiceMotion;
+    if (prev && prev.observation===observation) {
+      voiceMotion=null;
+      return [0,0];
+    }
+    const cmd=decide(intent);
+    voiceMotion=null;
+    if (!cmd?.some(Boolean)) return cmd;
+    const m=sensorData.mapping, axis=cmd[0] ? 0 : 1;
+    const matched=m.id===mapId && !awaitingReplan;
+    const same=prev && prev.axis===axis && prev.value*cmd[axis]>0 && tick-prev.at<=150;
+    if (!matched && !same) {lastProgress=null;return [0,0];}
+    // Ramp up over several 20 Hz ticks. Never raise a lower clearance or
+    // braking limit, and never increase speed during a grid handoff.
+    const dt=same ? Math.min(100,tick-prev.at)/1000 : .05;
+    const cap=(same ? Math.abs(prev.value) : 0)+(matched ? dt*2.4 : 0);
+    cmd[axis]=Math.sign(cmd[axis])*Math.min(Math.abs(cmd[axis]),cap);
+    if (lastProgress) Object.assign(lastProgress,motionMeasure(...cmd));
+    voiceMotion={axis,value:cmd[axis],at:tick,observation,latest:m.id,grid:mapId,
+      verifiedAt:matched ? tick : prev.verifiedAt,pose:matched ? pose.slice() : prev.pose,
+      odom:matched ? m.odom_pose?.slice() : prev.odom};
+    return cmd;
+  }
+  function decide(intent) {
     check = '';
     correctionAngle = null;
     if (!running) return null;
@@ -1391,6 +1636,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       }
       return followCommand(intent);
     }
+    if (side) return sideCommand();
     const returning = loopToStart && nextGoal === goals.length;
     const homeDistance = returning ? distance(pose, startPose) : Infinity;
     const atStart = homeDistance <= 0.05;
@@ -1528,7 +1774,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     return hits.slice(-256);
   }
-  return {start, beginFollowSession, retarget, update, followOutput, pauseFollowMotion, stoppedAfterMotion, setGridId, acceptPlan, command, stop: stopRoute, nearbyReturns, sensingIssue, status: () => ({
+  return {start, beginFollowSession, retarget, update, followOutput, confirmFollowOutput, pauseFollowMotion, stoppedAfterMotion, setGridId, acceptPlan, command, stop: stopRoute, nearbyReturns, sensingIssue, status: () => ({
     running, check, correctionAngle, maneuver:followStep?.kind, reason: guardMessage || planMessage, nextGoal, legs, goals, loopToStart, startPose,
     blocker:guardBlocker??plannedBlocker, stepMeters:followStep?.d, shortCurve:!!followStep?.shortCurve,
     rpmStampMs: sensorData?.drive?.rpm_stamp_ms ?? null,
@@ -3068,7 +3314,7 @@ function associatePeople(feed,boxes,pose,stamp,ticket,range,visualOnly=false,rei
   tracks.others=tracks.others.filter(p=>stamp-p.stamp<1600);
   if (!boxes.length || visualOnly) feed.appearance?.interrupt(visualOnly?'no tag':'empty');
   if (!boxes.length) return [];
-  const r=Math.max(.5,range.estimateMeters??range.meters);
+  const r=Math.max(.5,range.positionMeters??range.estimateMeters??range.meters);
   const seen=boxes.map(b=>({b,stamp,r,heading:pose[2]+cameraRay((b[0]+b[2])/2),
     h:b[3]-b[1],w:b[2]-b[0],cropped:b[1]<.02 || b[3]>.98}));
   const usable=p=>p.w>=.04 && p.h>0 && p.b[4]>=.60;
@@ -3285,6 +3531,15 @@ async function getPeopleMap(signal, feed, layout, requireTag=false, localPreview
     boxes=associatePeople(feed,boxes,m.pose,stamp,m.reset?.ticket,range,false,reid);
     if (!boxes) {
       feed.last=null;
+      // ReID and geometry can check the *same* exposure while the drive
+      // remains stopped. This is never a display point or a confirmed target.
+      const pending=feed.appearance?.checking?.(stamp);
+      const point=pending && tagPersonPoint([pending.box],m.pose,range);
+      if (point && feed.identities?.wearer) {
+        point.trackId=feed.identities.wearer.id;
+        return {state:'ambiguous',detail:'confirming identity',stamp,oldest,
+          checking:{point,number:pending.number}};
+      }
       return {state:'ambiguous',detail:detected>1?detected+' competing boxes':'identity uncertain'};
     }
   } else if (range && detected>1) boxes=foregroundBoxes(boxes);
@@ -3305,8 +3560,14 @@ async function getPeopleMap(signal, feed, layout, requireTag=false, localPreview
       const age=Math.max(0,Math.min(.30,routePacketAge(when)/1000));
       const captured=Math.max(0,range.estimateMeters-(range.radialMps||0)*age);
       const aligned=tagPersonPoint(boxes,m.pose,{...range,meters:captured});
-      if (aligned) {
-        point.x=aligned.x; point.y=aligned.y;
+      // Filter the aiming point, but preserve the unfiltered capture
+      // projection separately as a conservative limit on travel.
+      point.rawXY=aligned ? [aligned.x,aligned.y] : [point.x,point.y];
+      const position=Number.isFinite(range.positionMeters) ?
+        Math.max(0,range.positionMeters-(range.positionMps??0)*age) : captured;
+      const filtered=tagPersonPoint(boxes,m.pose,{...range,meters:position}) || aligned;
+      if (filtered) {
+        point.x=filtered.x; point.y=filtered.y;
         point.captureRange=captured;
       }
     }
@@ -3381,7 +3642,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     const lead=Math.max(-.20,Math.min(.20,bearingRate*dt));
     const dx=target.x-lastPose[0], dy=target.y-lastPose[1];
     const bearing=Math.atan2(dy,dx)+lead;
-    const r=Math.max(0,Math.hypot(dx,dy)+(radio.radialMps||0)*dt);
+    const r=Math.max(0,Math.hypot(dx,dy)+(radio.positionMps??radio.radialMps??0)*dt);
     return {...target,x:lastPose[0]+r*Math.cos(bearing),y:lastPose[1]+r*Math.sin(bearing),
       lead, observedAt:lastSeen, predictionMs:Math.round(1000*dt),
       uncertaintyM:Math.hypot(radio.uncertaintyM||0,.04*r,.5*age/1000)};
@@ -3395,6 +3656,21 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     holdingDistance=awaitingCamera=false;
     reason=message;
     return [0,0];
+  }
+  function dispatch(v,w,at,until) {
+    route.confirmFollowOutput(v,w,at,until);
+    if ((v || w) && until>now()) {
+      if (v!==lastSpeed) speedRate=0;
+      lastSpeed=v;
+      lastSteer=w;
+      if (forward) forward.speed=Math.min(forward.speed,v);
+      return;
+    }
+    // Never coast on a rejected proposal. A fresh observation is needed
+    // if the hold happened during a detection gap.
+    if (dropout) awaitingCamera=true;
+    dropout=forward=null;
+    lastSpeed=lastSteer=speedRate=0;
   }
   function filteredCommand() {
     heldForGrid = false;
@@ -3498,6 +3774,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     if (expired!==true) gap.parked = false;
     if (expired==='ambiguous') gap.ambiguous=true;
     gap.candidate = null;
+    gap.checkingBearing=false;
     reason = gap.ambiguous ? 'Paused · confirming identity' : 'Paused · looking for person';
   }
   // Bridge a brief missing detection inside the last approved approach.
@@ -3528,8 +3805,17 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     if (readRange ? t-dropout.start>=followResponse.gapMs : dropout.frames>2) return miss();
     reason = 'Following · last position';
   }
-  function observe(points, stamp, oldest, allPoints, boxCount) {
+  function observe(points, stamp, oldest, allPoints, boxCount, checking=0) {
     if (!active || sensorHold) return;
+    if ((checking || gap?.candidate?.checking) && (waitingGrid!==null || route.sensingIssue()))
+      return miss('ambiguous');
+    if (checking) {
+      // Only a locked, tagged track may accumulate provisional evidence.
+      // First revoke any motion plan. A new sequence starts from zero.
+      if (!locked || !readRange || !target?.trackId || ![1,2].includes(checking))
+        return miss('ambiguous');
+      if (checking===1 || gap?.candidate?.checking!==1) miss('ambiguous');
+    }
     const t = now(), age = wallClock()-oldest;
     if (locked && !gap && (t >= deadline || stamp-lastSeen > 420 || wallClock()-lastSeen > 450)) miss(true);
     const valid = p => p && [p.x,p.y,p.radius].every(Number.isFinite) && p.radius > 0;
@@ -3568,27 +3854,60 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
           // three coherent post-gap measurements and a fresh plan below.
           if (readRange && !nearbyOnly && dt>1 && hasBearing(q) && q.identityVerified &&
               target.trackId!=null && q.trackId===target.trackId) return true;
-          // The maximum sideways travel in meters alone can span the
-          // whole image at close range. Also constrain angular error from
-          // the predicted trajectory, even during the first second.
-          if (!hasBearing(q) ||
-              Math.abs(angleDiff(cameraAim(q),cameraAim(expected))) > (gap.ambiguous ? .32 : .55) ||
-              dist(q,expected) >= (gap.ambiguous ? .65 : 1.4)) return false;
-          return !nearbyOnly || (dist(q,expected)<=.26+dt*1.9 && dist(q,target)<=.22+dt*2.05);
+          if (!hasBearing(q)) return false;
+          const residual=Math.abs(angleDiff(cameraAim(q),cameraAim(expected)));
+          const errorM=dist(q,expected), traveled=dist(q,target);
+          const plausible=errorM<=.26+dt*1.9 && traveled<=.22+dt*2.05;
+          const ordinary=residual<=(gap.ambiguous ? .32 : .55) &&
+            errorM<(gap.ambiguous ? .65 : 1.4);
+          if (ordinary) return !nearbyOnly || plausible;
+          // At short range a small sideways step spans a large angle.
+          // Widen only AFTER repeated appearance evidence on the original
+          // track. Require a physically reachable bearing from both the
+          // last measurement and its prediction. No provisional point,
+          // alternate identity or stale radio can open this wider region.
+          if (checking || !nearbyOnly || !plausible || !q.identityVerified ||
+              !readRange || !target.trackId || q.trackId!==target.trackId ||
+              !sameRangeSource(q.uwb,target.uwb)) return false;
+          const radius=Math.max(.95,Math.min(q.uwb.meters,target.uwb.meters));
+          const travelAngle=Math.atan2(.15+1.9*dt,radius);
+          return residual<=travelAngle &&
+            Math.abs(angleDiff(cameraAim(q),cameraAim(target)))<=travelAngle;
         }
         if (!nearbyOnly) return !gap.ambiguous || dist(q,expected)<.65;
         return dist(q,expected) <= Math.min(.95,.26+dt*.94) &&
           dist(q,target) <= Math.min(1.45,.22+dt*1.6);
       };
       const candidates = raw.filter(nearby);
-      if (candidates.length !== 1 || (!nearbyOnly && boxCount !== 1)) return miss();
+      if (candidates.length !== 1 || (!nearbyOnly && boxCount !== 1)) {
+        miss();
+        if (!checking && raw.length===1 && raw[0].identityVerified &&
+            target.trackId && raw[0].trackId===target.trackId) {
+          gap.checkingBearing=true;
+          reason='Paused · checking new bearing';
+        }
+        return;
+      }
       const q = candidates[0];
       if (raw.some(other=>other !== q && dist(q,other)<.90)) return miss();
-      const prev = gap.candidate;
+      gap.checkingBearing=!!q.identityVerified && !checking;
+      let prev = gap.candidate;
+      // Never widen the reacquisition gate with an unverified point. After
+      // long absences, link changes and inconsistent evidence, keep the
+      // original independent three-frame check on the newly matched person.
+      if (checking && (!nearbyOnly || !hasBearing(q) || q.trackId!==target.trackId ||
+          !sameRangeSource(q.uwb,target.uwb) || motionHold)) return miss('ambiguous');
+      if (prev?.checking && (!nearbyOnly || prev.checking!==(checking || 3)-1 ||
+          (!checking && !q.identityVerified) || prev.q.trackId!==q.trackId ||
+          !freshRange(prev.q.uwb,t) || motionHold)) prev=null;
       const delta = stamp-(prev?.stamp ?? 0);
       const count = prev && delta <= 400 && (!readRange || sameRangeSource(prev.q.uwb,q.uwb)) &&
         dist(prev.q,q) <= .16+(readRange ? .0019 : .0016)*delta ? prev.count+1 : 1;
-      gap.candidate = {q,stamp,count,nearby:nearbyOnly || (count>1 && prev.nearby)};
+      gap.candidate = {q,stamp,count,checking,nearby:nearbyOnly || (count>1 && prev.nearby)};
+      if (checking) {
+        reason='Paused · confirming identity';
+        return;
+      }
       reason = 'Paused · confirming person';
       if (count < (gap.candidate.nearby && !gap.ambiguous ? 2 : 3)) {
         // A fresh, already paired camera bearing and a live tag can
@@ -3605,7 +3924,13 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
         }
         return;
       }
-      const matches = points.filter(other=>dist(q,other)<.23 && nearby(other));
+      // The normal display smoother discards ambiguous frames. Its tagged
+      // confirmation rule requires two distinct, consistent observations.
+      // Three consecutive checked exposures already satisfy a tighter bound
+      // above. Only the current verified point can enter the motion planner.
+      const joint = !points.length && prev?.checking===2 && count===3 &&
+        q.identityVerified && delta>0 && delta<=380 && nearbyOnly;
+      const matches = (joint ? [q] : points).filter(other=>dist(q,other)<.23 && nearby(other));
       if (matches.length !== 1) return miss();
       p = matches[0];
       gap = null;
@@ -3713,7 +4038,8 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     if (motionHold) {
       // A healthy radio does not release a brake. Report what is actually
       // missing now while waiting for a fresh, verified camera match.
-      reason=gap?.ambiguous ? 'Paused · confirming identity' :
+      reason=gap?.checkingBearing ? 'Paused · checking new bearing' :
+        gap?.ambiguous ? 'Paused · confirming identity' :
         gap?.candidate ? 'Paused · confirming person' :
         gap ? 'Paused · looking for person' : 'Paused · waiting for camera';
       return [0,0];
@@ -3735,7 +4061,10 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     const dx=target.x-lastPose[0], dy=target.y-lastPose[1];
     const located=Math.hypot(dx,dy);
     const bearing = Math.atan2(predicted.y-lastPose[1],predicted.x-lastPose[0]);
-    const r=readRange ? Math.min(located,liveRange.meters,liveRange.estimateMeters??Infinity) : located;
+    const unfiltered=target.rawXY ?
+      Math.hypot(target.rawXY[0]-lastPose[0],target.rawXY[1]-lastPose[1]) : located;
+    const r=readRange ? Math.min(located,unfiltered,liveRange.meters,liveRange.estimateMeters??Infinity,
+      liveRange.positionMeters??Infinity) : located;
     if (r < .95) {
       if (readRange) return inhibit('Paused · person too close');
       miss();
@@ -3910,7 +4239,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     const turnLimit = readRange && level===1 && state.maneuver==='track' ? followTurnMax : .38;
     return [Math.min(cap,Math.max(0,motion[0])),Math.max(-turnLimit,Math.min(turnLimit,motion[1]))];
   }
-  return {start, stop, update, setGrid, observe, miss, coast, command:filteredCommand, acceptPlan,
+  return {start, stop, update, setGrid, observe, miss, coast, dispatch, command:filteredCommand, acceptPlan,
     status: () => ({active, target:predictedTarget(), reason, waitingGrid:waitingGrid!==null,
       maneuver:route.status().maneuver, bearingError:intent?.observedError, steerError:intent?.error,
       blocker:route.status().blocker,stepMeters:route.status().stepMeters,shortCurve:route.status().shortCurve,

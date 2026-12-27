@@ -10,11 +10,17 @@ const reds=Uint8Array.from({length:256},(_,a)=>a>100?18:Math.round(177-1.37*a));
 // samples. Neither the public camera packet nor the planner needs descriptors.
 function createAppearanceLock() {
   const seeds=[];
+  // Pin a corroborated candidate independently of the current streak.
+  // A different person who steps into the same box must not overwrite it.
+  let anchor=null, acquisition=null;
   // Initial OSNet cosine thresholds. Keep full precision for comparisons
   // and report only rounded scores for later calibration on this camera.
   const strong=.70, contradiction=.50, margin=.12;
   let owner=null, previous=null, challenge=false, lastGood=0, status='geometry';
-  let identityScore=null, identityMargin=null;
+  let identityScore=null, identityMargin=null, identityIssue=null;
+  // Mirror the detector's minimum crop dimensions on the 640 x 360 input.
+  const cropWidth=p=>Math.round(640*p.b[2])-Math.round(640*p.b[0]);
+  const smallCrop=p=>cropWidth(p)<12 || Math.round(360*p.b[3])-Math.round(360*p.b[1])<24;
   function decode(s) {
     if(typeof s!=='string' || s.length!==684) return null;
     const bytes=Buffer.from(s,'base64');
@@ -33,9 +39,9 @@ function createAppearanceLock() {
   }
   function interrupt(reason='waiting') {
     status=reason;
-    identityScore=identityMargin=null;
+    identityScore=identityMargin=identityIssue=null;
     previous=null;
-    if(seeds.length<3) seeds.length=0;
+    if(owner===null) { seeds.length=0; acquisition=null; }
     else if(reason!=='empty') challenge=true;
   }
   function reject(reason) {
@@ -45,22 +51,47 @@ function createAppearanceLock() {
     return {chosen:null};
   }
   function decide({seen,chosen,prior,continuation,reid,stamp,range,projectable,consistent}) {
-    identityScore=identityMargin=null;
+    identityScore=identityMargin=identityIssue=null;
+    // The 640-wide detector can return a sliver of background at the
+    // border which is too narrow for a 12 px appearance crop. Only exclude
+    // a detached, weak, short fragment beside a real full candidate. Keep
+    // indices aligned and keep all overlapping, tall or credible rivals.
+    if(chosen && seen.length>1 && Array.isArray(reid) && reid.length===seen.length) {
+      const keep=seen.map((p,i)=>({p,v:reid[i]})).filter(({p,v})=>{
+        if(p===chosen || v!==null || p.b[4]>=.60 || cropWidth(p)>=12 ||
+           p.h>=.35*chosen.h || (p.b[0]!==0 && p.b[2]!==1)) return true;
+        const gap=Math.max(p.b[0],chosen.b[0])-Math.min(p.b[2],chosen.b[2]);
+        return gap<=.10;
+      });
+      seen=keep.map(row=>row.p);
+      reid=keep.map(row=>row.v);
+    }
     const multi=seen.length>1;
     const vectors=Array.isArray(reid) && reid.length===seen.length ? reid.map(decode) : [];
-    if(seeds.length<3) {
-      // Acquire only the sole, already geometrically associated wearer.
-      // A low-mounted camera often clips the head or feet at close range.
-      if(!continuation || stamp-lastGood>380 || multi) seeds.length=0;
+    if(owner===null) {
+      // Geometric association can warm up in parallel. It never reaches
+      // the motion controller until three exposures confirm one wearer.
       const v=vectors[0];
-      if(!multi && chosen && v && projectable(chosen) && chosen.h>=.22 && chosen.w>=.05 &&
-          chosen.b[4]>=.65 && chosen.b[0]>.01 && chosen.b[2]<.99 &&
-          seeds.every(a=>cosine(a,v)>=strong)) {
-        seeds.push(v);
-        lastGood=stamp;
-        if(seeds.length===3) owner=prior.id;
-      } else if(!chosen || v) seeds.length=0;
-      status=seeds.length===3?'enrolled':seeds.length?'enrolling':'geometry';
+      if(!continuation || stamp<=lastGood || stamp-lastGood>380 ||
+         acquisition?.epoch!==range.epoch || acquisition?.link!==range.link)
+        seeds.length=0;
+      const issue=multi ? 'ambiguous' : !v ? 'no descriptor' :
+        !chosen || !projectable(chosen) || chosen.h<.22 || chosen.w<.05 ||
+        chosen.b[4]<.65 || chosen.b[0]<=.01 || chosen.b[2]>=.99 ? 'geometry' :
+        [seeds,anchor].some(group=>group?.some(a=>cosine(a,v)<strong)) ? 'mismatch' : null;
+      if(issue) {
+        interrupt(issue);
+        return {chosen:null};
+      }
+      seeds.push(v);
+      acquisition={epoch:range.epoch,link:range.link};
+      lastGood=stamp;
+      if(seeds.length===2 && !anchor) anchor=seeds.slice();
+      if(seeds.length===3) {
+        owner=prior.id;
+        anchor=acquisition=null;
+      }
+      status=owner===null?'enrolling':'enrolled';
       return {chosen};
     }
     // Freeze the original samples for the entire session. A likely match
@@ -69,6 +100,11 @@ function createAppearanceLock() {
     const needsProof=challenge || multi || !chosen || stamp-prior.stamp>=380 || stamp-lastGood>=380;
     if(!vectors.length || vectors.some(v=>!v)) {
       previous=null;
+      // A partial reply does not reveal why inference was incomplete.
+      // Keep counts distinct from detections below the crop threshold.
+      const scored=vectors.filter(Boolean).length;
+      identityIssue=seen.some((p,i)=>!vectors[i] && smallCrop(p)) ? 'small crop' :
+        scored ? scored+' of '+seen.length+' people scored' : 'appearance unavailable';
       if(needsProof || status==='empty') return reject('no descriptor');
       status='no descriptor';
       return {chosen};
@@ -92,10 +128,12 @@ function createAppearanceLock() {
     // Mixed crops are poor identity evidence even with a high similarity.
     if(seen.some(q=>q!==p && Math.min(q.b[2],p.b[2])-Math.max(q.b[0],p.b[0])>
         .15*Math.min(q.w,p.w))) return reject('ambiguous');
-    const count=previous && previous.multi===multi && stamp>previous.p.stamp &&
+    // The winning person must stay consistent across consecutive frames.
+    // A separate bystander can enter or leave without changing that proof.
+    const count=previous && stamp>previous.p.stamp &&
       stamp-previous.p.stamp<=380 && previous.epoch===range.epoch && previous.link===range.link &&
       consistent(previous.p,p) && cosine(previous.v,v)>=strong ? previous.count+1 : 1;
-    previous={p,v,count,multi,epoch:range.epoch,link:range.link};
+    previous={p,v,count,epoch:range.epoch,link:range.link};
     if(needsProof && count<3) {
       challenge=true;
       status='checking';
@@ -106,7 +144,21 @@ function createAppearanceLock() {
     status='matched';
     return {chosen:p,verified:count>=3};
   }
-  return {decide,interrupt,diagnostics:()=>({identity:status,identityScore,identityMargin})};
+  // A provisional match can ONLY accumulate stationary, geometric evidence.
+  // Never return a vector or a pending match from an earlier exposure.
+  function checking(stamp) {
+    if (status!=='checking' || !challenge || previous?.p.stamp!==stamp) return null;
+    return {box:previous.p.b, number:previous.count};
+  }
+  const acquisitionReason=()=>({
+    'no descriptor':'Waiting for appearance data',
+    mismatch:'Appearance changed · show original wearer or restart Follow',
+    ambiguous:'Show only the tag wearer',
+    enrolling:'Confirming tag wearer',
+    geometry:'Waiting for a clear view of the wearer'
+  })[status];
+  return {decide,interrupt,checking,ready:()=>owner!==null,acquisitionReason,
+    diagnostics:()=>({identity:status,identityScore,identityMargin,identityIssue})};
 }
 
 function unpackGrid(grid) {
@@ -129,7 +181,8 @@ function unpackGrid(grid) {
   return gridFromPixels(pixels,w,h,grid,1,grid.stride);
 }
 
-function makeRunner() {
+function makeRunner({supervised=false}={}) {
+  let pendingDispatch=null;
   let lastPlan=null, proof=null, region=null;
   const smoothRange=createRangeSmoother();
   let gridId=null, started=false, current=null, fastUntil=0, epoch=null, pause=null, gate=0;
@@ -168,6 +221,20 @@ function makeRunner() {
     tick=p.mono; wall=d.clock_ms;
     if(!Number.isFinite(tick)||tick<=lastT||!Number.isFinite(wall))throw Error('Invalid clock');
     lastT=tick;
+    if(pendingDispatch) {
+      const prev=pendingDispatch, a=p.dispatch;
+      pendingDispatch=null;
+      if(p.generation!==prev.generation) follower.dispatch(0,0,tick,tick);
+      else {
+        if(!a || a.seq!==prev.seq || !(a.seq<p.seq) ||
+           !Number.isSafeInteger(a.at) || a.at<prev.start || a.at>tick ||
+           !Number.isSafeInteger(a.until) ||
+           !((a.v===0 && a.w===0) || (a.v===prev.v && a.w===prev.w && a.until<=prev.until)))
+          throw Error('Invalid Follow dispatch receipt');
+        follower.dispatch(a.v,a.w,a.at,a.until);
+        if(Math.abs(a.w)>.5 && a.until>tick) fastUntil=a.at+850;
+      }
+    }
     if(!m?.pose||!m.reset||m.reset.pending||!m.wheels_online||!m.id||
        (started&&ticket!==m.reset.ticket))throw Error('Position lost');
     if(p.grid) {
@@ -200,7 +267,8 @@ function makeRunner() {
       follower.miss();
     }
     feed.history.push(d);
-    while(feed.history.length>14)feed.history.shift();
+    // Keep the original 700 ms of pose history when decisions outpace the camera.
+    while(feed.history.length>28 || wall-feed.history[0].clock_ms>=700)feed.history.shift();
     if(!p.enabled) {
       follower.miss();
       if(!follower.command())return {active:false,reason:follower.status().reason};
@@ -217,25 +285,38 @@ function makeRunner() {
     if(state!=='unchanged') {
       lastVision=detail || state;
       if(state==='unlocalized') throw Error('Localization unavailable');
-      if(state==='camera-gap')follower.coast();
+      // Keep provisional geometry out of both the planner and its ramp.
+      // Still run command() every tick to service sensing and stop checks.
+      if(!feed.appearance.ready()) follower.miss();
+      else if(state==='ambiguous' && result.checking) {
+        const {point,number}=result.checking;
+        follower.observe([],stamp,oldest,[point],1,number);
+      } else if(state==='camera-gap')follower.coast();
       else if(state==='ok'||raw?.length||(state==='missed'&&boxCount===0))
         follower.observe(points,stamp,oldest,raw,boxCount);
       else follower.miss(state==='ambiguous'?'ambiguous':false);
     }
     const output=follower.command(), s=follower.status();
     if(!output||!s.active)return {active:false,reason:s.reason};
+    if(!feed.appearance.ready() && s.reason.startsWith('Looking for a person'))
+      s.reason=feed.appearance.acquisitionReason() || s.reason;
     let [v,w]=output;
     // Keep measured actuator demand inside both the forward and mixer limits.
     v=Math.min(v,.52-.6*Math.abs(w));
-    if(Math.abs(w)>.5)fastUntil=tick+850;
+    if(!supervised && Math.abs(w)>.5)fastUntil=tick+850;
     const age=wall-s.stamp;
     const remaining=Math.floor(Math.min(150,s.deadline-tick,408-age,380-(current?.age??Infinity),
       430-(wall-m.pose_stamp_ms),430-(wall-1000*d.lidar.stamp),430-(wall-m.pose_received_ms)));
     const t=s.target;
     const target=t && age>=0 && age<460 && current && current.age<380 && s.targetValid!==false ?
       {x:t.x,y:t.y,radius:t.radius,age,uncertainty:t.uncertaintyM,estimated:!!s.paused||age>180,
-       meters:current.estimateMeters??current.meters} : null;
+       meters:current.positionMeters??current.estimateMeters??current.meters} : null;
     const expired=!(remaining>12);
+    if(v||w) {
+      if(expired) follower.dispatch(0,0,tick,tick);
+      else if(supervised)
+        pendingDispatch={seq:p.seq,generation:p.generation,start:tick,until:tick+remaining,v,w};
+    }
     if(!expired && (v||w) && lastPlan?.grant && lastPlan.grant.kind===s.maneuver &&
        lastPlan.query.mapId===gridId && lastPlan.query.directOnly &&
        Math.hypot(lastPlan.query.pose[0]-m.pose[0],lastPlan.query.pose[1]-m.pose[1])<=.35)
@@ -247,6 +328,7 @@ function makeRunner() {
       vision:lastVision,...feed.appearance.diagnostics(),frame:feed.lastFrame,ageMs:s.stamp?age:null,radioAge:current?.age,
       maneuver:s.maneuver,bearingError:s.bearingError,steerError:s.steerError,preferStraight:s.preferStraight,
       blocker,stepMeters:s.stepMeters,shortCurve:s.shortCurve,
+      positionMeters:current?.positionMeters,positionMps:current?.positionMps,
       rangeUncertainty:current?.uncertaintyM,rangeJump:current?.jumpM,approachScale:current?.approachScale,
       near:current?.near,range:current?.estimateMeters??current?.meters,rate:current?.radialMps,
       paused:s.paused,blocked:s.motionBlocked||/blocked|waiting for turning|checking path/i.test(s.reason)};
@@ -256,7 +338,10 @@ module.exports={makeRunner,unpackGrid};
 if(require.main===module) {
   console.info=console.error;
   (async()=>{
-    const step=makeRunner();
+    // The Pi supervisor requests the ready handshake and sends receipts.
+    // Standalone deterministic replays may supply observations only.
+    const step=makeRunner({supervised:process.argv.includes('--ready')});
+    if (process.argv.includes('--ready')) process.stdout.write('{"ready":true}\n');
     for await(const line of require('node:readline').createInterface({input:process.stdin,terminal:false})) {
       const p=JSON.parse(line);
       const out=await step(p);

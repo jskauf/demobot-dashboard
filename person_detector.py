@@ -78,15 +78,88 @@ def _appearance(rgb, boxes, infer, meta, partial):
         right, bottom = round(x1*width), round(y1*height)
         if right-left >= 12 and bottom-top >= 24:
             candidates.append((score, i, (left,top,right,bottom)))
-    for _, i, rect in sorted(candidates, key=lambda c: -c[0])[:REID_LIMIT]:
-        crop = rgb.crop(rect).resize((128,256), Image.Resampling.BILINEAR)
-        output, = infer(np.array(crop, dtype=np.uint8)[None,...]).values()
+    ranked = sorted(candidates, key=lambda c: -c[0])[:REID_LIMIT]
+    count = len(ranked)
+    if not count:
+        return result
+    def image(rect):
+        return rgb.crop(rect).resize((128,256), Image.Resampling.BILINEAR)
+
+    # Batch only within this exposure. Never wait for another frame, reuse
+    # identities from earlier frames, or reorder the detector's box indices.
+    supported = getattr(infer, 'verified_batches', None)
+    if isinstance(supported, set) and count in supported:
+        try:
+            batch = np.empty((count,256,128,3), dtype=np.uint8)
+            for j, (_, _, rect) in enumerate(ranked):
+                batch[j] = image(rect)
+            vectors = _batch_descriptors(infer, batch)
+        except Exception as exc:
+            # Retire this size if the driver or output shape changes. Return
+            # the boxes only on this frame; never queue a retry past expiry.
+            supported.discard(count)
+            print(f'OSNet batch {count} disabled: {type(exc).__name__}', file=sys.stderr, flush=True)
+            return result
+        for (_, i, _), vector in zip(ranked, vectors):
+            result[i] = vector
+        if partial is not None:
+            partial[-1] = dict(meta, reid=result.copy())
+        return result
+
+    for _, i, rect in ranked:
+        crop = image(rect)
+        output, = infer(np.asarray(crop, dtype=np.uint8)[None,...]).values()
         result[i] = _descriptor(output)
         if partial is not None:
-            # On timeout the worker may be starting the next crop. Keep the
-            # returned snapshot immutable even while those results arrive.
             partial[-1] = dict(meta, reid=result.copy())
     return result
+
+
+def _batch_descriptors(infer, batch):
+    import numpy as np
+    output, = infer(batch).values()
+    out = np.asarray(output)
+    if out.ndim < 2 or out.shape[0] != len(batch) or out.size != len(batch)*REID_DIM:
+        raise ValueError('Unexpected OSNet batch layout')
+    return [_descriptor(row) for row in out]
+
+
+def _verify_batches(infer, trials=3):
+    """Compare order and descriptors against the serial model on synthetic images."""
+    import numpy as np
+    from statistics import median
+    # Different inputs expose replicated, missing or swapped rows. Only the
+    # supported sizes survive the check, never the synthetic images or codes.
+    rng = np.random.default_rng(157)
+    images = rng.integers(0,256,(REID_LIMIT,256,128,3),dtype=np.uint8)
+    for i in range(REID_LIMIT):
+        images[i,:48*(i+1),:,i%3] = 0
+    references = []
+    serial = []
+    for x in images:
+        start = time.monotonic()
+        output, = infer(x[None,...]).values()
+        references.append(_descriptor(output))
+        serial.append((time.monotonic()-start)*1000)
+    if None in references or len(set(references)) != len(images):
+        raise ValueError('Inconclusive OSNet reference outputs')
+    verified = set()
+    timing = {'per_crop':round(median(serial),2)}
+    for n in range(2,REID_LIMIT+1):
+        durations = []
+        for i in range(trials):
+            order = [(i+j)%len(images) for j in range(n)]
+            batch = images[order]
+            start = time.monotonic()
+            actual = _batch_descriptors(infer,batch)
+            durations.append((time.monotonic()-start)*1000)
+            if actual != [references[j] for j in order]:
+                break
+        else:
+            timing[str(n)] = round(median(durations),2)
+            if median(durations) < n*median(serial):
+                verified.add(n)
+    return verified,timing
 
 
 def _probe_reid(infer):
@@ -135,6 +208,16 @@ def detector(*, check_reid=False):
             try:
                 appearance = network(REID_MODEL)
                 latency = _probe_reid(appearance)
+                appearance.verified_batches = set()
+                try:
+                    sizes, times = _verify_batches(appearance)
+                    appearance.verified_batches = sizes
+                    print(f'OSNet batch verification: {sorted(sizes)}, median ms {times}',
+                          file=sys.stderr, flush=True)
+                except Exception as exc:
+                    print('OSNet using single crops:',type(exc).__name__,file=sys.stderr,flush=True)
+                    # Confirm that the serial path is still operational.
+                    _probe_reid(appearance)
                 reidentify = appearance
                 print(f'OSNet ready: {REID_DIM} features, probe {latency} ms', file=sys.stderr, flush=True)
             except Exception as error:

@@ -83,6 +83,7 @@ class VoiceSpin:
                         origin = gyro['yaw']
                         epoch = gyro['epoch']
                         base, previous_pose = list(odom), list(pose)
+                        start_pose = list(pose)
                         first = progress = now
                         first_scan = data['lidar']['id']
                 if origin is not None:
@@ -109,8 +110,17 @@ class VoiceSpin:
                         raise NeedsSeed(f'Wheels moved off center by {travel*100:.1f} cm')
                     if heading_error > .14:
                         raise NeedsSeed(f'Heading readings differ by {math.degrees(heading_error):.1f}°')
+                    # A SLAM correction changes map coordinates without
+                    # changing integrated yaw. Bound both a single step and
+                    # cumulative displacement, then cover BOTH centers.
+                    shift = math.dist(start_pose[:2], pose[:2])
+                    if max(map_step,shift) > .12:
+                        raise NeedsSeed(f'Map position jumped {max(map_step,shift)*100:.1f} cm')
                     if map_step > .04:
-                        raise NeedsSeed(f'Map position jumped {map_step*100:.1f} cm')
+                        if travel > .02 or heading_error > .08 or abs(sum(rpm)) > 1:
+                            raise NeedsSeed('Map correction with uncertain wheel motion')
+                        print('Voice turn: rechecking map step cm',round(map_step*100,1),
+                              'wheel displacement cm',round(travel*100,2),flush=True)
                     if not self.moving and braking is None:
                         if (rpm != [0,0] or abs(gyro['rate']) >= .03 or abs(turn) > .015
                                 or now-self.requested > 1.25):
@@ -118,7 +128,10 @@ class VoiceSpin:
                     if center is None or checked_id != tile_id or math.dist(center[:2], pose[:2]) > .01:
                         center = list(pose)
                         radius = max(math.hypot(*p) for p in layout['footprint']) + CLEARANCE
-                        if not mapped_turn_clear(tile, center, radius + .04):
+                        # Enclose the full sweep at the original and corrected
+                        # centers, including the existing wheel-travel margin.
+                        midpoint = [(a+b)/2 for a,b in zip(start_pose[:2],center[:2])] + [center[2]]
+                        if not mapped_turn_clear(tile, midpoint, radius + .04 + shift/2):
                             raise NeedsSeed('Turning space not clear on map')
                         checked_id = tile_id
                     if turn-peak >= .015:

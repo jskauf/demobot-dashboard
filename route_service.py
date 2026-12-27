@@ -1,5 +1,6 @@
 """Run one waypoint route per explicit start and retain its diagnostic transitions."""
 
+from base64 import b64decode
 from collections import deque
 import json
 import math
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+import zlib
 
 
 # Only publish route measurements. The worker also receives a private drive lease and PIN.
@@ -18,6 +20,8 @@ DIAGNOSTIC_FIELDS = (
     'pose', 'poseStampMs', 'poseAgeMs', 'poseReceiptAgeMs', 'poseEmittedMs',
     'odomPose', 'odomStampMs', 'odomWheelSampleId', 'odomWheelStampMs',
     'rpmSampleId', 'rpmStampMs', 'rpmAgeMs',
+    'standby', 'runtimeInitMs', 'workerInitMs', 'startToRunnerMs', 'startToGridMs',
+    'startToMotionMs', 'gridCacheHit', 'gridBuildMs',
 )
 
 
@@ -53,6 +57,8 @@ class RouteService:
         self.root = root
         self.lock = lock
         self.proc = None
+        self.instance = secrets.token_hex(16)
+        self.standby = None
         self.token = ''
         self.owner = ''
         self.pin = ''
@@ -62,6 +68,46 @@ class RouteService:
         self.events = deque(maxlen=120)
         self.recent_samples = deque(maxlen=8)
         self.last_sample = -math.inf
+
+    def grid_packet(self, revision, tile, raw, ticket):
+        """Validated dashboard snapshot, before the display palette and Y flip."""
+        if (ticket is None or not revision or not tile or not raw or raw['id'] != revision
+                or any(raw[k] != tile[k] for k in ('width', 'height', 'origin', 'resolution'))
+                or len(raw['raw_cells']) != tile['width'] * tile['height']):
+            raise ValueError('Grid and map do not match')
+        header = {k: tile[k] for k in ('width', 'height', 'origin', 'resolution')}
+        header.update(version=1, instance=self.instance, id=revision, ticket=ticket)
+        # Reuse the exact zlib stream decoded by map_image. The bridge limits
+        # its entire JSON request to 2 MB. Cover the metadata and cells together.
+        if len(raw['cells']) > 2_000_000:
+            raise ValueError('Grid payload too large')
+        packet = (json.dumps(header, allow_nan=False, separators=(',', ':')).encode('ascii')
+                  + b'\n' + b64decode(raw['cells'], validate=True))
+        return zlib.crc32(packet).to_bytes(4, 'big') + packet
+
+    def _spawn(self, *args):
+        node = shutil.which('node') or str(Path.home() / '.local/bin/node')
+        return subprocess.Popen([node, str(self.root / 'route_runner.js'), *args], cwd=self.root,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                encoding='utf-8', bufsize=1)
+
+    def prepare_voice(self):
+        """One idle runtime. No operator, lease, credentials, goals or sensor history."""
+        with self.lock:
+            if self.proc is None and self.standby is None:
+                try:
+                    self.standby = self._spawn('--standby')
+                except OSError:
+                    pass  # Start normally on demand.
+
+    def discard_standby(self):
+        with self.lock:
+            proc, self.standby = self.standby, None
+            if proc is not None:
+                # EOF ends the idle reader. Keep waits off the drive lock.
+                proc.stdin.close()
+                proc.stdout.close()
+                threading.Thread(target=self.reap_stopped, args=(proc,), daemon=True).start()
 
     def status(self):
         with self.lock:
@@ -93,6 +139,7 @@ class RouteService:
                 and (not moving or (self.state['running'] and not self.cancelled)))
 
     def start(self, data, botdrive, *, voice_move=None):
+        started_ms = round(time.time() * 1000)
         data = validate_start(data)
         # This comes from the local voice lease only. HTTP request fields
         # cannot opt into temporary route semantics or inject an arm epoch.
@@ -104,11 +151,10 @@ class RouteService:
                     or not .30479 <= math.dist(data['startPose'][:2], data['goals'][0]) <= 3.04801):
                 return 409, {'error': 'Invalid voice movement'}
             data.update(voiceMove=True, voiceTicket=ticket, voiceArm=arm,
-                        voiceIssuedMs=round(time.time()*1000))
+                        voiceIssuedMs=started_ms)
         with self.lock:
             if self.proc is not None:
                 return 409, {'error': 'A route is already active or stopping'}
-            node = shutil.which('node') or str(Path.home() / '.local/bin/node')
             code, drive = botdrive('/status')
             if code != 200:
                 return code, drive
@@ -126,10 +172,12 @@ class RouteService:
                     or not drive.get('online') or drive.get('level') != data['level']
                     or drive.get('driver') not in (None, '', 'web:' + data['id'])):
                 return 409, {'error': 'Drive state changed before route start'}
+            if self.standby is not None and self.standby.poll() is not None:
+                self.discard_standby()
+            data.update(startedMs=started_ms, standby=self.standby is not None, instance=self.instance)
             try:
-                proc = subprocess.Popen([node, str(self.root / 'route_runner.js')], cwd=self.root,
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                        encoding='utf-8', bufsize=1)
+                proc = self.standby or self._spawn()
+                self.standby = None
             except OSError:
                 return 503, {'error': 'Onboard waypoint runtime unavailable'}
             self.proc = proc

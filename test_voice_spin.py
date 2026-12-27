@@ -44,7 +44,9 @@ class Sim(Bot):
         if self.case == 'slip' and self.angle>.2:
             m['odom_pose'][0]=.06
         if self.case == 'pose_shift' and self.angle>.2:
-            m['pose'][1]=.06
+            m['pose'][1]=.16
+        if self.case == 'step74' and self.angle>.2:
+            m['pose'][1]=.074
         if self.case in ('map_correction','map_correction_blocked'):
             m['pose'][1]=min(.065, self.angle*.04)
         if self.case == 'heading' and self.angle>.2:
@@ -82,9 +84,20 @@ class TestSpin(unittest.TestCase):
         self.assertEqual(b.sends.count(0), 1)
         # Even when the tile ID does not change, recheck at the corrected center.
         b=Sim('map_correction_blocked')
-        with patch('voice_spin.mapped_turn_clear',side_effect=lambda tile,p,r: p[1]<.045):
+        with patch('voice_spin.mapped_turn_clear',side_effect=lambda tile,p,r: p[1]<.0225):
             self.assertIn('Turning space not clear',b.simulate())
         self.assertLess(b.angle,1.6)
+        self.assertEqual(b.sends[-1],0)
+
+    def test_recheck_74mm_step(self):
+        for level in (0,1):
+            b=Sim('step74',level)
+            self.assertEqual(b.simulate(),'360° turn complete')
+            self.assertAlmostEqual(b.angle,math.tau,delta=.02)
+            self.assertEqual(b.sends.count(0),1)
+        b=Sim('step74')
+        with patch('voice_spin.mapped_turn_clear',side_effect=lambda tile,p,r: p[1]<.03):
+            self.assertIn('Turning space not clear',b.simulate())
         self.assertEqual(b.sends[-1],0)
 
     def test_specific_motion_stop_causes(self):

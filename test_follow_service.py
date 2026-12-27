@@ -99,7 +99,7 @@ class Sim:
     def read(self):
         if not self.frames:
             return None, 'unavailable'
-        return dict(frame=self.i, stamp=self.wall()-35, boxes=[[.39,.1,.61,.89,.95]]), 'boxes'
+        return dict(frame=self.i, stamp=self.wall()-35, boxes=[[.39,.1,.61,.89,.95]],reid=['AQEB'*170+'AQE=']), 'boxes'
 
     def snapshot(self, last_grid):
         self.i += 1
@@ -222,7 +222,8 @@ class TestFollowService(unittest.TestCase):
         s.on_sample = snapshot
         s.run()
         self.assertEqual(starts,[409,200])
-        self.assertEqual(s.moving(),[2,3])
+        # A clean identity first becomes eligible on frame three.
+        self.assertEqual(s.moving(),[3])
         self.assertNotEqual(old['token'],s.token)
         self.assertEqual(s.f.session['arm'],'arm-B')
         self.assertTrue(s.f.status()['active'])
@@ -332,7 +333,7 @@ class TestFollowService(unittest.TestCase):
         s.on_sample = close
         def passing():
             x = .5 - .015*s.i
-            return dict(frame=s.i, stamp=s.wall()-35, boxes=[[x-.11,.1,x+.11,.89,.95]]), 'boxes'
+            return dict(frame=s.i, stamp=s.wall()-35, boxes=[[x-.11,.1,x+.11,.89,.95]],reid=['AQEB'*170+'AQE=']), 'boxes'
         s.read = passing
         s.run()
         self.assertEqual(s.moving(), [])
@@ -452,7 +453,7 @@ class TestFollowService(unittest.TestCase):
             packet['grid'] = dict(GRID,id=revision) if last!=revision else None
         s.on_sample = moving
         s.run()
-        self.assertEqual(s.moving(), list(range(2,23)))
+        self.assertEqual(s.moving(), list(range(3,23)))
         for i, now, cmd, grid, ticket in s.sent:
             self.assertEqual(grid, 1+i//5)
             self.assertEqual(ticket, 9)

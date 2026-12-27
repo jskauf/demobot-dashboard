@@ -1,5 +1,6 @@
 """Read-only Qorvo FiRa telemetry. Never send commands to a USB board."""
 from collections import deque
+from itertools import islice
 import re
 import secrets
 import threading
@@ -7,6 +8,11 @@ import time
 
 ANCHORS = {1: "000760228868", 2: "000760228787"}
 HISTORY_MS = 330_000  # five minutes plus space to warm up a trailing average
+ROWS_PER_SECOND = 40 * len(ANCHORS)
+# Allow one extra second for serial bursts and both ends of the history window.
+HISTORY_CAP = (HISTORY_MS // 1000 + 1) * ROWS_PER_SECOND
+FOLLOW_WINDOW_MS = 1200  # one-second fit plus a margin for late packets
+FOLLOW_CAP = ROWS_PER_SECOND * FOLLOW_WINDOW_MS // 1000
 HEADER = b"SESSION_INFO_NTF:"
 PEER = re.compile(rb'\[\s*mac_address\s*=\s*0x0+\s*,\s*status\s*=\s*"([A-Z0-9_]+)"((?:[^\[\]]|\[cm\])*)\]')
 BLOCK = re.compile(rb'\bblock_index\s*=\s*(\d{1,10})\b')
@@ -59,7 +65,7 @@ class Ranges:
     def __init__(self):
         self.lock = threading.Lock()
         self.epoch = secrets.token_hex(8)
-        self.events = deque(maxlen=4800)
+        self.events = deque(maxlen=HISTORY_CAP)
         self.cursor = 0
         self.connected = set()
         self.link_generation = 0
@@ -97,9 +103,17 @@ class Ranges:
     def latest_for_follow(self):
         """Copy just the working window for the control loop."""
         with self.lock:
+            rows = []
+            if self.events:
+                cutoff = self.events[-1][0] - FOLLOW_WINDOW_MS
+                for row in islice(reversed(self.events), FOLLOW_CAP):
+                    if row[0] <= cutoff:
+                        break
+                    rows.append(row)
+                rows.reverse()
             return dict(epoch=self.epoch, now=now_ms(), link_generation=self.link_generation,
                         link_since=dict(self.link_since), online=sorted(self.connected),
-                        rows=[self.events[i] for i in range(-min(24,len(self.events)),0)])
+                        rows=rows)
 
     def snapshot(self, epoch='', after=0):
         with self.lock:
@@ -109,7 +123,8 @@ class Ranges:
                 rows = list(self.events)
             else:
                 count = self.cursor-after
-                rows = [self.events[i] for i in range(-count, 0)]
+                rows = list(islice(reversed(self.events), count))
+                rows.reverse()
             return dict(epoch=self.epoch, now=now, cursor=self.cursor, reset=reset,
                         link_generation=self.link_generation, link_since=dict(self.link_since),
                         online=sorted(self.connected), latest=dict(self.latest),

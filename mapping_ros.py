@@ -70,6 +70,7 @@ class TrailDecoder:
     def __init__(self):
         self.worker = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'))
         self.future = self.pending = None
+        self.next_preview = 0.
         self.discard = False
 
     def push(self, raw, loaded_after_ms):
@@ -83,7 +84,8 @@ class TrailDecoder:
             done, self.future = self.future, None
             if not self.discard:
                 result = done.result()
-        if self.pending is not None:
+        if self.pending is not None and time.monotonic() >= self.next_preview:
+            self.next_preview = time.monotonic() + 1.
             args, self.pending = self.pending, None
             self.discard = False
             self.future = self.worker.submit(decode_trajectory, *args)
@@ -92,6 +94,7 @@ class TrailDecoder:
     def clear(self):
         # A graph already being decoded can finish after a map load or reset.
         self.discard = True
+        self.next_preview = 0.
         self.pending = None
 
     def close(self):
@@ -157,6 +160,7 @@ class DemoBotMapping(Node):
         self.server_ticket = None
         self.last_pose_warning = self.last_bulk_warning = -10.
         self.wheel_stamp_ms = self.wheel_sample_id = self.odom_stamp_ms = None
+        self.wheel_generation = None
         self.latest_map = self.pending_map = None
         self.map_signature = None
         self.trajectory = None
@@ -186,7 +190,7 @@ class DemoBotMapping(Node):
         self.publish_sensor_frames()
         self.create_timer(.05, self.read_motion)
         self.create_timer(.035, self.update_odometry)
-        self.create_timer(.10, self.update_dashboard)
+        self.create_timer(.05, self.update_dashboard)
 
     def publish_sensor_frames(self):
         def static_frame(name, geometry):
@@ -211,17 +215,30 @@ class DemoBotMapping(Node):
                 motion = json.load(response)
             self.gyro = motion['gyro']
             wheels = motion['wheels']
-            if wheels and wheels['online'] and len(wheels['rpm']) == 2:
-                speed_per_rpm = math.tau * GEOMETRY['wheel_radius_m'] / 60
-                left, right = [rpm * speed_per_rpm for rpm in wheels['rpm']]
-                self.linear_speed = (left + right) / 2
-                self.turn_speed = (right - left) / GEOMETRY['wheel_track_m']
-                self.wheel_stamp_ms = wheels.get('rpm_stamp_ms')
-                self.wheel_sample_id = wheels.get('rpm_sample_id')
-                acquired = self.wheel_stamp_ms or wheels.get('status_received_ms')
-                age = (time.time() * 1000 - acquired) / 1000 if acquired else 0
-                self.last_speed = time.monotonic() - age if age >= -.05 else 0.
-        except (OSError, ValueError, KeyError):
+            if not wheels or not wheels['online'] or len(wheels['rpm']) != 2:
+                self.last_speed = -math.inf
+                self.wheel_sample_id = self.wheel_stamp_ms = None
+                return
+            generation = wheels.get('drive_generation')
+            sample = wheels['rpm_sample_id']
+            stamp = wheels['rpm_stamp_ms']
+            if generation == self.wheel_generation and self.wheel_sample_id is not None and sample <= self.wheel_sample_id:
+                # Do not reset freshness from a duplicate dashboard poll.
+                return
+            now = time.monotonic()
+            acquired = wheels.get('rpm_mono_ms')
+            age = now - acquired/1000 if acquired is not None else time.time() - stamp/1000
+            if not -.001 <= age <= .7:
+                self.last_speed = -math.inf
+                return
+            speed_per_rpm = math.tau * GEOMETRY['wheel_radius_m'] / 60
+            left, right = [rpm * speed_per_rpm for rpm in wheels['rpm']]
+            self.linear_speed = (left + right) / 2
+            self.turn_speed = (right - left) / GEOMETRY['wheel_track_m']
+            self.wheel_stamp_ms, self.wheel_sample_id = stamp, sample
+            self.wheel_generation = generation
+            self.last_speed = now - age
+        except (OSError, ValueError, KeyError, TypeError):
             pass
 
     def update_odometry(self):

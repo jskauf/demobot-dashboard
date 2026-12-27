@@ -87,15 +87,30 @@ test('worker publishes the exact new revision, discards stale plan requests and 
   const tile = fixture({width:128,height:128,depth:1,colors:[free],rows:new Uint8Array(128*17)});
   tile.origin=[-1,-1,0];
   tile.resolution=.02;
+  // The planner requests a native grid with a revision, epoch and reset ticket.
+  // Retain the image as an independent reference for the decoded free cells.
+  const {png, ...geometry} = tile;
+  const meta = {...geometry, version:1, instance:'a'.repeat(32), ticket:5};
+  function gridPacket(id) {
+    const header = Buffer.from(JSON.stringify({...meta,id})+'\n');
+    const data = deflateSync(Buffer.alloc(tile.width * tile.height));
+    const body = Buffer.concat([Buffer.alloc(4), header, data]);
+    body.writeUInt32BE(crc32(body.subarray(4)));
+    return body;
+  }
+  const broken = gridPacket(79);
+  broken[broken.length-1] ^= 1;
   const worker = new Worker(`
     const {workerData} = require('node:worker_threads');
     globalThis.fetch = async url => {
-      if (url.pathname !== '/api/map') throw new Error('Unexpected request');
-      return {ok:true,json:async()=>workerData.tiles.shift()};
+      if (url.pathname !== '/api/route/grid') throw new Error('Unexpected request');
+      const body = workerData.tiles.shift();
+      return new Response(body, {headers:{'Content-Type':'application/octet-stream',
+        'Content-Length':String(body.length)}});
     };
     require(workerData.runner);
   `, {eval:true, workerData:{runner:require.resolve('./route_runner.js'),
-    tiles:[tile,{...tile,id:78},{...tile,id:79,png:'bad'}]}});
+    tiles:[gridPacket(77),gridPacket(78),broken]}});
   t.after(()=>worker.terminate());
   async function exchange(packet) {
     const next=once(worker,'message',{signal:AbortSignal.timeout(3000)});
@@ -103,11 +118,12 @@ test('worker publishes the exact new revision, discards stale plan requests and 
     return (await next)[0];
   }
   for (const id of [77,78]) {
-    const msg=await exchange({type:'grid'});
+    const msg=await exchange({type:'grid',request:{...meta,id}});
     assert.equal(msg.type,'grid');
     assert.equal(msg.id,id);
     assert.equal(msg.grid.free.length,128*128);
     assert(msg.grid.free.every(x=>x===1));
+    assert.deepEqual(msg.grid.free,gridFromPixels(decodeMapPixels(tile),128,128,tile,1).free);
   }
   const request={generation:1,mapId:77,pose:[0,0,0],goals:[[.5,0]],
     first:0,returnIndex:-1,obstacles:[],remembered:[],radius:.45,
@@ -118,5 +134,5 @@ test('worker publishes the exact new revision, discards stale plan requests and 
   assert.equal(reply.result.mapId,78);
   assert.equal(reply.result.generation,2);
   assert.deepEqual(reply.result.legs,[[[.5,0]]]);
-  assert.equal((await exchange({type:'grid'})).type,'error');
+  assert.equal((await exchange({type:'grid',request:{...meta,id:79}})).type,'error');
 });

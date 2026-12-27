@@ -8,6 +8,8 @@ from urllib.request import Request, urlopen
 
 import rclpy
 from rclpy.node import Node
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.time import Time
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage, LaserScan, Range, Temperature
@@ -36,7 +38,12 @@ class DemoBotSensors(Node):
         self.slam_scan = self.create_publisher(LaserScan, '/demobot/slam_scan', qos_profile_sensor_data)
         self.seen = {}
         self.last_heartbeat = 0
-        self.create_timer(.065, self.publish_samples)
+        self.revision = 0
+        # Independent callback groups, one request in flight per source.
+        # Sensor reads long-poll for the next LiDAR/sonar sample.
+        self.camera_group = MutuallyExclusiveCallbackGroup()
+        self.create_timer(.05, self.publish_camera, callback_group=self.camera_group)
+        self.create_timer(.0125, self.publish_samples)
 
     def publish(self, key, sample_id, msg, frame, stamp=None):
         msg.header.stamp = (self.get_clock().now() if stamp is None else stamp).to_msg()
@@ -45,11 +52,23 @@ class DemoBotSensors(Node):
         self.seen[key] = sample_id
 
     def publish_camera(self):
-        with urlopen(DASHBOARD + '/api/camera.jpg', timeout=.5) as response:
+        previous = self.seen.get('camera', 0)
+        try:
+            with urlopen(DASHBOARD + '/api/camera.jpg?after=' + str(previous), timeout=.20) as response:
+                if response.status == 204:
+                    return
+                frame = int(response.headers['X-Frame-Id'])
+                captured = int(response.headers.get('X-Capture-Ms') or 0)
+                data = response.read(1_000_001)
+            if frame == previous or not 0 < len(data) <= 1_000_000:
+                return
             result = CompressedImage()
             result.format = 'jpeg'
-            result.data = response.read()
-            self.publish('camera', int(response.headers['X-Frame-Id']), result, 'camera_optical_frame')
+            result.data = data
+            stamp = Time(nanoseconds=captured*1_000_000) if captured else None
+            self.publish('camera', frame, result, 'camera_optical_frame', stamp)
+        except (OSError, ValueError, TypeError):
+            pass
 
     def publish_scan(self, scan, wall_restore=False):
         message = LaserScan()
@@ -102,8 +121,11 @@ class DemoBotSensors(Node):
 
     def publish_samples(self):
         try:
-            with urlopen(DASHBOARD + '/api/telemetry', timeout=.5) as response:
+            request = Request(DASHBOARD + '/internal/sensors?after=' + str(self.revision),
+                              headers={'Authorization': f'Bearer {TOKEN}'})
+            with urlopen(request, timeout=.25) as response:
                 data = json.load(response)
+            self.revision = data['revision']
             now = time.monotonic()
             if now - self.last_heartbeat > 2:
                 request = Request(DASHBOARD + '/internal/ros', data=b'', headers={'Authorization': f'Bearer {TOKEN}'})
@@ -123,19 +145,21 @@ class DemoBotSensors(Node):
                     msg = Temperature()
                     msg.temperature = thermal[key + '_c']
                     self.publish(key, sample_id, msg, frame)
-            if data['camera']['id'] and data['camera']['id'] != self.seen.get('camera'):
-                self.publish_camera()
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError, KeyError):
+            # Back off during dashboard startup or restart.
+            time.sleep(.10)
 
 def main():
     rclpy.init()
     node = DemoBotSensors()
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
+        executor.shutdown()
         node.destroy_node()
         rclpy.try_shutdown()
 

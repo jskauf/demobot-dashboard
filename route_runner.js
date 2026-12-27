@@ -1,10 +1,11 @@
 'use strict';
 
 const { Worker, isMainThread, parentPort } = require('node:worker_threads');
-const { decodeMapPixels } = require('./map_png.js');
+const { gridHeader, decodeGrid } = require('./route_grid.js');
 const { createRouteTrace } = require('./route_trace.js');
 const readline = require('node:readline');
-const { createWaypointPlanner, createRouteController, gridFromPixels } = require('./web/map.js');
+const { createWaypointPlanner, createRouteController } = require('./web/map.js');
+const runtimeInitMs = Math.round(process.uptime()*1000);
 
 // The only drive endpoint used here is the dashboard's guarded local command path.
 const dashboard = new URL(process.env.BOTBOX_DASHBOARD_URL || 'http://127.0.0.1:8090');
@@ -15,15 +16,28 @@ if (dashboard.protocol !== 'http:' || dashboard.hostname !== '127.0.0.1') {
 async function readJSON(path, timeout = 500) {
   // The local server writes HTTP/1.1 headers and body separately. Closing
   // each loopback connection avoids a delayed ACK on the next short reply.
-  // On the Pi, Node can terminate a gzip response on connection close
-  // while it is still inflating a large map. The grid already contains a
-  // compressed PNG. Request plain JSON and keep full PNG validation.
   const response = await fetch(new URL(path, dashboard), {
     headers: {Connection: 'close', 'Accept-Encoding': 'identity'},
-    signal: AbortSignal.timeout(timeout),
+    signal: AbortSignal.timeout(timeout), redirect:'error',
   });
   if (!response.ok) throw new Error('Dashboard returned ' + response.status);
   return response.json();
+}
+
+async function readGrid() {
+  const response = await fetch(new URL('/api/route/grid', dashboard), {
+    headers: {Connection:'close', 'Accept-Encoding':'identity', 'X-BotBox-Grid':'1'},
+    signal: AbortSignal.timeout(1500), redirect:'error',
+  });
+  const length = Number(response.headers.get('Content-Length'));
+  if (response.status !== 200 || response.headers.get('Content-Type') !== 'application/octet-stream' ||
+      response.headers.has('Content-Encoding') || !Number.isSafeInteger(length) || length < 6 || length > 2_000_000) {
+    await response.body?.cancel();
+    throw Error('Invalid grid response');
+  }
+  const packet = Buffer.from(await response.arrayBuffer());
+  if (packet.length !== length) throw Error('Incomplete grid');
+  return packet;
 }
 
 // Spoken distances specify one exact endpoint. The normal waypoint planner
@@ -65,27 +79,48 @@ function voiceMoveIssue(route, sample, lastMotion, now) {
 
 async function plannerThread() {
   const planner = createWaypointPlanner();
-  let loadedId = null;
+  let loadedId = null, cached = null, activated = false;
   parentPort.on('message', async ({type, request}) => {
     try {
-      if (type === 'grid') {
-        const tile = await readJSON('/api/map', 1500);
-        if (!Number.isSafeInteger(tile.id) || tile.id <= 0) throw new Error('Invalid occupancy grid ID');
-        const pixels = decodeMapPixels(tile);
-        const grid = gridFromPixels(pixels, tile.width, tile.height, tile, 1);
+      if (type === 'warm') {
+        const packet = await readGrid();
+        if (activated) return;
+        const grid = decodeGrid(gridHeader(packet));
+        planner.prepare(grid);
+        cached = {packet, grid};
+      } else if (type === 'grid') {
+        activated = true;
+        const packet = await readGrid();
+        const tile = gridHeader(packet);
+        if (tile.instance !== request.instance || tile.ticket !== request.ticket ||
+            !Number.isSafeInteger(request.id) || request.id <= 0 || tile.id < request.id)
+          throw Error('Map reset or revision changed');
+        if (tile.id > request.id) {
+          parentPort.postMessage({type:'superseded'});
+          return;
+        }
+        // A new read must match every byte of the prewarmed snapshot,
+        // including the instance, reset, revision, geometry and cell data.
+        const started = performance.now();
+        const gridCacheHit = Boolean(cached?.packet.equals(packet));
+        const grid = gridCacheHit ? cached.grid : decodeGrid(tile);
+        cached = null;
+        const gridBuildMs = Math.round(performance.now() - started);
         // Send the verified cells immediately. This worker finishes the cost
         // grid synchronously before it can process a plan for this revision.
         // The controller compares known-free cells around the current leg when a grid arrives.
         const free = grid.free.slice();
-        parentPort.postMessage({type, id: tile.id, grid: {width: grid.width, height: grid.height,
+        parentPort.postMessage({type, id: tile.id, ticket:tile.ticket, gridCacheHit, gridBuildMs,
+          grid: {width: grid.width, height: grid.height,
           origin: grid.origin, step: grid.step, free}}, [free.buffer]);
-        planner.prepare(grid);
+        if (!gridCacheHit) planner.prepare(grid);
         loadedId = tile.id;
       } else if (type === 'plan' && loadedId === request.mapId) {
         const result = planner.plan(request);
         parentPort.postMessage({type, result: {...result, generation: request.generation, mapId: request.mapId}});
       }
     } catch (error) {
+      if (type === 'warm') return; // A real request must still pass every check.
       parentPort.postMessage({type: 'error', reason: 'Waypoint ' + type + ' unavailable: ' + error.message});
     }
   });
@@ -110,12 +145,21 @@ function previousReturns(latest) {
 }
 function run() {
   const input = readline.createInterface({input: process.stdin, terminal: false});
+  const workerStarted = performance.now();
   const planner = new Worker(__filename);
+  const timing = {runtimeInitMs};
+  planner.once('online', () => { timing.workerInitMs = Math.round(performance.now()-workerStarted); });
+  if (process.argv.includes('--standby')) {
+    planner.postMessage({type:'warm'});
+    // Initialize the HTTP runtime too. Never retain layout or telemetry.
+    void readJSON('/api/layout', 1000).catch(() => {});
+  }
   let route = null;
   let controller = null;
   let geometry = null;
   let latest = null;
   let gridId = null;
+  let resetTicket = null;
   let loadingGrid = false;
   let gridMismatchAt = null;
   let lastHealthy = performance.now();
@@ -130,7 +174,7 @@ function run() {
   const trace = createRouteTrace();
 
   function publish(state) {
-    const serialized = JSON.stringify(state);
+    const serialized = JSON.stringify({...state, ...timing});
     if (lastState === serialized && performance.now() - lastReport < 1000) return;
     lastState = serialized;
     lastReport = performance.now();
@@ -150,7 +194,7 @@ function run() {
       headers: {Connection: 'close', 'Content-Type': 'application/json', 'X-DemoBot-Drive': '1',
         'X-DemoBot-Route': route.routeToken, Origin: dashboard.origin},
       body: JSON.stringify({id: route.id, pin: route.pin || '', v, w, time_ms: Date.now()}),
-      signal: AbortSignal.timeout(650),
+      signal: AbortSignal.timeout(650), redirect:'error',
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Drive command rejected');
@@ -182,9 +226,9 @@ function run() {
     }
     await planner.terminate();
     const ended = status(false, finishing);
-    if (latest) trace.sample(latest, ended, {motion:'stopped', velocity:[0,0], gridId});
+    if (latest) trace.sample(latest, ended, {...timing, motion:'stopped', velocity:[0,0], gridId});
     void trace.close();
-    publish(ended);
+    if (route) publish(ended);
     input.close();
     process.stdin.destroy();
   }
@@ -193,7 +237,7 @@ function run() {
     if (loadingGrid || !latest?.mapping?.id || latest.mapping.id === gridId) return;
     loadingGrid = true;
     if (gridMismatchAt === null) gridMismatchAt = performance.now();
-    planner.postMessage({type: 'grid'});
+    planner.postMessage({type:'grid', request:{id:latest.mapping.id, ticket:resetTicket, instance:route.instance}});
   }
 
   planner.on('message', message => {
@@ -202,11 +246,18 @@ function run() {
       void finish(message.reason);
       return;
     }
-    if (message.type === 'grid') {
+    if (message.type === 'superseded' || message.type === 'grid') {
+      loadingGrid = false;
+      // A newer pose revision may have arrived during decompression.
+      // Do not restart the mismatch deadline while waiting for the next read.
+      if (message.type === 'superseded' || message.id !== latest.mapping?.id ||
+          message.ticket !== latest.mapping.reset?.ticket || latest.mapping.reset?.pending) return;
       gridLoadMs = gridMismatchAt === null ? null : Math.round(performance.now()-gridMismatchAt);
+      timing.startToGridMs ??= Date.now()-route.startedMs;
+      timing.gridCacheHit = message.gridCacheHit;
+      timing.gridBuildMs = message.gridBuildMs;
       gridId = message.id;
       gridMismatchAt = null;
-      loadingGrid = false;
       controller.setGridId(gridId, message.grid);
     } else {
       const issue = voicePlanIssue(route, message.result);
@@ -242,7 +293,8 @@ function run() {
           void finish(reason);
           return;
         }
-        if (latest.mapping?.reset?.pending) {
+        if (latest.mapping?.reset?.pending || latest.mapping?.reset?.ticket !== resetTicket ||
+            (gridId !== null && latest.mapping.id < gridId)) {
           void finish('Map reset');
           return;
         }
@@ -277,18 +329,19 @@ function run() {
         return;
       }
       const decided = performance.now();
-      const timing = {tickMs, readMs, decisionMs:Math.round(decided-started), gridId, gridLoadMs,
+      const cycle = {tickMs, readMs, decisionMs:Math.round(decided-started), gridId, gridLoadMs,
         gridWaitMs:gridMismatchAt === null ? 0 : Math.round(decided-gridMismatchAt)};
       if (command.some(Boolean) || lastDrive?.some(Boolean)) {
         if (route.voiceMove && command.some(Boolean)) lastVoiceMotion = Date.now();
         lastDrive = command;
         inFlight = send(...command);
         await inFlight;
+        if (command.some(Boolean)) timing.startToMotionMs ??= Date.now()-route.startedMs;
       }
       if (finishing === null) {
         const motion = command[0] ? 'driving' : command[1] ? 'turning' : 'holding';
         const reason = issue ? 'Holding · ' + issue : state.reason;
-        trace.sample(latest, state, {...timing, sendMs:Math.round(performance.now()-decided),
+        trace.sample(latest, state, {...timing, ...cycle, sendMs:Math.round(performance.now()-decided),
           motion, reason, velocity:command});
         publish({...state, reason, motion, velocity: command, rpm: latest?.drive?.rpm || null});
       }
@@ -302,16 +355,19 @@ function run() {
   async function start(parameters) {
     if (route || finishing !== null) return;
     route = parameters;
+    timing.standby = route.standby;
+    timing.startToRunnerMs = Date.now()-route.startedMs;
     publish(status(true, 'Starting onboard planner'));
     try {
-      geometry = await readJSON('/api/layout', 1000);
-      latest = await readJSON('/api/telemetry', 500);
+      [geometry, latest] = await Promise.all([readJSON('/api/layout', 1000), readJSON('/api/telemetry', 500)]);
       if (finishing !== null) return;
       if (!latest.drive?.online || !latest.drive.armed || latest.drive.estop || latest.drive.fault ||
           latest.drive.level !== route.level || ![0, 1, 2].includes(route.level)) {
         throw new Error('Drive is unavailable for this speed');
       }
-      if (!latest.mapping?.pose || !latest.mapping.id || latest.mapping.reset?.pending) throw new Error('Map pose unavailable');
+      resetTicket = latest.mapping?.reset?.ticket;
+      if (!latest.mapping?.pose || !latest.mapping.id || latest.mapping.reset?.pending ||
+          !Number.isSafeInteger(resetTicket) || resetTicket < 0) throw new Error('Map pose unavailable');
       controller = createRouteController({
         now: () => performance.now(), wallClock: () => Date.now(),
         requestPlan: request => planner.postMessage({type: 'plan', request}),

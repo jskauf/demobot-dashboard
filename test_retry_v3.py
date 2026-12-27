@@ -23,7 +23,7 @@ def updated_grid(cell=None):
 
 
 class PacedSim(Sim):
-    # Charge the 50 ms period between decisions. A snapshot does not consume
+    # Charge the configured period between decisions. A snapshot does not consume
     # an entire control cycle, so each test can supply its own worker latency.
     def snapshot(self, last_grid):
         self.i+=1
@@ -42,7 +42,8 @@ class GridRetryTests(unittest.TestCase):
             clock = patch.object(service, name, func)
             clock.start()
             self.addCleanup(clock.stop)
-        self.trigger = 4
+        # The camera is delayed 35 ms. Require three post-enable exposures.
+        self.trigger = 35 // service.FOLLOW_PERIOD_MS + 4
         self.revision = updated_grid()
         self.checks = []
         self.evaluations = []
@@ -104,7 +105,7 @@ class GridRetryTests(unittest.TestCase):
         self.assertEqual(len(self.retries),1)
         retry, replay = self.retries[0]
         self.assertTrue(replay['approved'])
-        self.assertEqual((retry['seq'],retry['previous'],retry['ticket']),(4,1,9))
+        self.assertEqual((retry['seq'],retry['previous'],retry['ticket']),(self.trigger,1,9))
         self.assertNotIn('camera',retry)
         self.assertNotIn('radio',retry)
         packet, out = self.decision()
@@ -122,8 +123,8 @@ class GridRetryTests(unittest.TestCase):
         self.assertEqual([p['camera']['frame'] for p,_ in self.evaluations],
                          list(range(1, len(self.evaluations)+1)))
         self.assertEqual([cmd['seq'] for _,_,cmd,_,_ in s.sent],list(range(1,len(s.sent)+1)))
-        self.assertIn(5,s.moving())
-        self.assertEqual(self.evaluations[4][1]['gridId'],2)
+        self.assertIn(self.trigger+1,s.moving())
+        self.assertEqual(self.evaluations[self.trigger][1]['gridId'],2)
 
     def changed_cell(self, cell):
         self.revision = updated_grid(cell)
@@ -143,7 +144,7 @@ class GridRetryTests(unittest.TestCase):
     def test_invalidated_pose_or_scan_stops_without_recheck(self):
         self.revision = False
         self.s.run()
-        self.assertIn((4,1), self.checks)
+        self.assertIn((self.trigger,1), self.checks)
         self.assertFalse(self.retries)
         self.assert_held()
         self.assertTrue(self.event()['blocked'])
@@ -199,7 +200,7 @@ class GridRetryTests(unittest.TestCase):
         s.run()
         self.assertTrue(self.retries[0][1]['approved'])
         self.assertEqual(len(self.retries),1)
-        self.assertEqual(self.checks.count((4,1)),1)
+        self.assertEqual(self.checks.count((self.trigger,1)),1)
         self.assertEqual(self.at_dispatch()[0][3],2)
         self.assert_held()
         self.assertEqual(self.event()['reason'],'Rechecking new map')
@@ -230,7 +231,7 @@ class GridRetryTests(unittest.TestCase):
             self.s.run()
         self.assert_held()
         self.assertTrue(self.event()['recheckLate'])
-        self.assertIn(5,self.s.moving())
+        self.assertIn(self.trigger+1,self.s.moving())
         self.assertEqual(len(self.checks),len(set(self.checks)))
 
     def test_stuck_recheck_cannot_reuse_approval_or_keep_lease(self):
@@ -244,7 +245,7 @@ class GridRetryTests(unittest.TestCase):
         self.assert_held()
         self.assertIsNone(self.s.token)
         self.assertEqual(self.s.f.status()['reason'],'Follow worker delayed')
-        self.assertFalse(any(i>=4 for i in self.s.moving()))
+        self.assertFalse(any(i>=self.trigger for i in self.s.moving()))
 
     def test_approval_too_late_for_this_tick_brakes_even_with_valid_lease(self):
         def late(*_):
@@ -254,7 +255,7 @@ class GridRetryTests(unittest.TestCase):
         self.assertTrue(self.retries[0][1]['approved'])
         self.assertTrue(self.event()['recheckLate'])
         self.assert_held()
-        self.assertIn(5,self.s.moving())
+        self.assertIn(self.trigger+1,self.s.moving())
 
     def test_wrong_reply_sequence_revokes_lease(self):
         def corrupt(worker,packet,reply):

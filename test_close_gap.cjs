@@ -13,7 +13,7 @@ test('after a close visual gap, reject a sole opposite-side bystander and recove
     cells:deflateSync(Buffer.alloc(200*200)).toString('base64')};
   const rows=[];
   const history=new Map();
-  for (let ms=100;ms<=2900;ms+=100) {
+  for (let ms=100;ms<=3000;ms+=100) {
     const t=10000+ms;
     const center=ms===500 || (ms>=1000 && ms<=2000) ? null :
       ms<=900 ? .30 : ms<=2500 ? .70 : .31;
@@ -23,7 +23,7 @@ test('after a close visual gap, reject a sole opposite-side bystander and recove
       mono:t,enabled:true,generation:1,after:0,layout,spacing:13,height:80,
       grid:ms===100 ? grid : null,
       radio:{epoch:'tag',now:t,online:[1,2],rows:rows.slice(-24)},
-      camera:{frame:ms,stamp:t-40,boxes},
+      camera:{frame:ms,stamp:t-40,boxes,reid:boxes.map(()=>Buffer.alloc(512,center===.70?255:1).toString('base64'))},
       sensors:{clock_ms:t,ros:{online:true},
         drive:{level:1,armed:true,online:true,rpm:[0,0],rpm_stamp_ms:t-20},
         mapping:{id:1,reset:{ticket:1},pose:[0,0,0],pose_stamp_ms:t-73,
@@ -46,7 +46,7 @@ test('after a close visual gap, reject a sole opposite-side bystander and recove
     if (ms>=2100) assert.equal(out.target,null,'bystander assigned the tag at '+ms+' ms');
   }
   assert.equal(history.get(2600).w,0,'a single returning frame must not release the brake');
-  const recovered=history.get(2900);
+  const recovered=history.get(3000);
   assert.ok(recovered.w<0 && recovered.target?.y>0 && recovered.stamp>original.stamp,
     'fresh observations near the original bearing must restore the correct turn');
 });

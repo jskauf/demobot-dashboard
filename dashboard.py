@@ -28,6 +28,7 @@ from PIL import Image
 from smbus2 import SMBus, i2c_msg
 
 from drive_stream import PORT as DRIVE_STREAM_PORT, run_drive_stream
+from sonar_schedule import MAX_AGE as SONAR_MAX_AGE, SonarSchedule
 from map_library import MapLibrary
 from map_sweep import MapSweep, NeedsSeed
 from route_service import RouteService
@@ -36,6 +37,7 @@ from person_detector import People
 from uwb import ANCHORS, Ranges
 from follow_service import FollowService, BearingFeed
 from follow_grid import crop_grid
+from control_timing import DriveSnapshots, next_slot
 
 ROOT = Path(__file__).resolve().parent
 CAMERA = '/dev/v4l/by-id/usb-Arducam_Technology_Co.__Ltd._Arducam_1080P_Low_Light_UC684-video-index0'
@@ -53,6 +55,9 @@ last_web_motion = (0.0, 0.0, 0.0)
 drive_turn_gain = 0.6
 lock = threading.RLock()
 drive_lock = threading.RLock()
+drive_snapshots = DriveSnapshots()
+sensor_update = threading.Condition(lock)
+sensor_revision = 0
 routes = RouteService(ROOT, drive_lock)
 voice = VoiceService(
     ROOT, drive_lock, routes, lambda *args: botdrive(*args),
@@ -87,13 +92,16 @@ commands = {}
 sequence = 0
 
 def record(key, value):
-    global sequence
+    global sequence, sensor_revision
     with lock:
         sequence += 1
         samples[key] = (sequence, time.monotonic(), value)
+        if key == 'lidar' or key.startswith('ultrasonic_'):
+            sensor_revision = sequence
+            sensor_update.notify_all()
         if key == 'camera':
             camera_times[sequence] = time.time_ns() // 1_000_000
-            if len(camera_times)>8:
+            if len(camera_times)>24:
                 del camera_times[next(iter(camera_times))]
         return sequence
 
@@ -192,7 +200,7 @@ def voice_turn_inputs():
             or not voice_turn_speed_ok):
         raise NeedsSeed('Check drive settings, route and map')
     for channel in channels:
-        if not sample(f'ultrasonic_{channel}', 1.25)[1]:
+        if not sample(f'ultrasonic_{channel}', SONAR_MAX_AGE)[1]:
             raise NeedsSeed('Waiting for fresh distance readings')
     with lock:
         return telemetry(), sample('map', math.inf), robot_geometry, sample('gyro', .15)[1]
@@ -204,7 +212,7 @@ def sweep_inputs():
             or not scan_speed_ok):
         raise NeedsSeed('Scan unavailable. Check drive settings, route and voice control.')
     for channel in channels:
-        if not sample(f'ultrasonic_{channel}',1.25)[1]:
+        if not sample(f'ultrasonic_{channel}', SONAR_MAX_AGE)[1]:
             raise NeedsSeed('Waiting for fresh distance readings')
     return telemetry(),sample('gyro',.15)[1],robot_geometry
 
@@ -235,12 +243,25 @@ def close_process(proc):
             commands.pop(proc, None)
 
 def camera():
+    # Native UVC MJPEG goes directly to the detector. Validate the first
+    # image before publishing. Fall back for devices with nonstandard JPEG.
+    for fps, copy in ((30, True), (20, True), (20, False), (15, False)):
+        if stop_event.is_set():
+            break
+        try:
+            capture_frames(fps, copy)
+        except (ValueError, OSError) as exc:
+            print(f'Camera {fps} fps, native={copy}: {exc}', flush=True)
+
+
+def capture_frames(fps, copy):
+    codec = ['-c:v','copy'] if copy else ['-q:v','10','-threads','2']
     proc = hardware_process('camera', [
         'ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'v4l2', '-input_format', 'mjpeg',
-        '-video_size', '%dx%d' % CAMERA_SIZE, '-framerate', '15', '-i', CAMERA, '-q:v', '10',
-        '-threads', '2', '-flush_packets', '1',
-        '-f', 'mpjpeg', 'pipe:1',
+        '-video_size', '%dx%d' % CAMERA_SIZE, '-framerate', str(fps), '-i', CAMERA, *codec,
+        '-flush_packets', '1', '-f', 'mpjpeg', 'pipe:1',
     ])
+    verified = False
     try:
         while not stop_event.is_set():
             line = proc.stdout.readline()
@@ -249,25 +270,64 @@ def camera():
             if not line.lower().startswith(b'content-length:'):
                 continue
             length = int(line.split(b':', 1)[1])
-            if not 0 < length < 2_000_000:
-                return
+            if not 0 < length < 990_000:
+                raise ValueError('Camera frame exceeds detector input limit')
             while (separator := proc.stdout.readline()) not in (b'\r\n', b'\n'):
                 if not separator:
                     return
             frame = proc.stdout.read(length)
-            if len(frame) == length and frame.startswith(b'\xff\xd8'):
-                frame_id = record('camera', frame)
-                try:
-                    with Image.open(BytesIO(frame)) as source:
-                        source.draft('RGB', DRIVING_CAMERA_SIZE)
-                        preview = source.resize(DRIVING_CAMERA_SIZE, Image.Resampling.BILINEAR)
-                        output = BytesIO()
-                        preview.save(output, format='JPEG', quality=52)
-                    record('camera_preview', (frame_id, output.getvalue()))
-                except OSError:
-                    continue
+            if len(frame) != length or not frame.startswith(b'\xff\xd8'):
+                raise ValueError('Incomplete MJPEG frame')
+            if not verified:
+                with Image.open(BytesIO(frame)) as source:
+                    if source.size != CAMERA_SIZE or source.format != 'JPEG':
+                        raise ValueError('Unexpected camera format')
+                    source.load()
+                verified = True
+                print(f'Camera {fps} fps, native={copy}', flush=True)
+            record('camera', frame)
     finally:
         close_process(proc)
+
+
+preview_lock = threading.Lock()
+def camera_preview():
+    # Driving previews are only needed by connected display clients. Keep
+    # image work outside the capture path and the global sample lock.
+    with preview_lock:
+        frame_id, frame = sample('camera')
+        if not frame:
+            return 0, None
+        _, cached = sample('camera_preview')
+        if cached and cached[0] == frame_id:
+            return cached
+        try:
+            with Image.open(BytesIO(frame)) as source:
+                source.draft('RGB', DRIVING_CAMERA_SIZE)
+                preview = source.resize(DRIVING_CAMERA_SIZE, Image.Resampling.BILINEAR)
+                output = BytesIO()
+                preview.save(output, format='JPEG', quality=52)
+            result = (frame_id, output.getvalue())
+            record('camera_preview', result)
+            return result
+        except (ValueError, OSError):
+            return 0, None
+
+
+def parked_display(frame):
+    # Copying native UVC JPEGs saves compute and latency in the detector, but
+    # can triple bandwidth in the browser. Repack only large parked previews,
+    # at display cadence. Never modify the frame used for ROS or detection.
+    if len(frame) <= 60_000:
+        return frame
+    try:
+        with Image.open(BytesIO(frame)) as source:
+            output = BytesIO()
+            source.save(output, format='JPEG', quality=52, subsampling=2)
+            return output.getvalue() if output.tell() < len(frame) else frame
+    except (OSError, ValueError):
+        return frame
+
 
 def lidar():
     proc = hardware_process('lidar', [str(LIDAR_CAPTURE), LIDAR_PORT])
@@ -399,20 +459,30 @@ def check_sonar_stop(bus, channel, reading):
     return reading
 
 def measure_ranges():
+    schedule = SonarSchedule()
+
+    def poll(bus, channel):
+        started = time.monotonic()
+        try:
+            reading = check_sonar_stop(bus, channel, read_range(bus, channel))
+        except OSError:
+            reading = {'state': 'unavailable', 'reason': 'i2c', 'meters': None}
+            stop_event.wait(.12)
+        if reading is not None:
+            record(f'ultrasonic_{channel}', reading)
+            schedule.complete(channel, started, time.monotonic(), reading)
+
     with SMBus(3) as bus:
         fcntl.flock(bus.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             while not stop_event.is_set():
-                for channel in (0, 3, 1, 4, 2):
+                for channel in schedule.sweep():
                     if stop_event.is_set():
                         return
-                    try:
-                        reading = check_sonar_stop(bus, channel, read_range(bus, channel))
-                    except OSError:
-                        reading = {'state': 'unavailable', 'reason': 'i2c', 'meters': None}
-                        stop_event.wait(.12)
-                    if reading is not None:
-                        record(f'ultrasonic_{channel}', reading)
+                    poll(bus, channel)
+                if not stop_event.is_set() and schedule.extra(
+                        time.monotonic(), last_web_motion, sample('drive_status', .5)[1], sonar_stops):
+                    poll(bus, schedule.next_rear())
         finally:
             bus.write_byte(0x70, 0)
 
@@ -490,6 +560,7 @@ def watch_hardware():
                     proc.kill()
 
 def botdrive(path, data=None):
+    issued = time.monotonic()
     request = Request(f'http://127.0.0.1{path}')
     if data is not None:
         request.add_header('Content-Type', 'application/json')
@@ -497,10 +568,17 @@ def botdrive(path, data=None):
     try:
         with urlopen(request, timeout=.3) as result:
             status = json.load(result)
-            return result.status, {key: status[key] for key in (
+            reply = {key: status[key] for key in (
+                'drive_generation', 'drive_seq', 'drive_skipped_slots', 'rpm_mono_ms',
                 'armed', 'online', 'estop', 'fault', 'volts', 'level', 'levels',
                 'message', 'web_arm_session', 'driver', 'rpm', 'rpm_stamp_ms', 'rpm_sample_id', 'remote', 'pin', 'mine', 'follow_active', 'follow_capable',
             ) if key in status}
+            if result.status == 200:
+                with lock:
+                    fresh = drive_snapshots.accept(reply, issued, time.monotonic(), time.time_ns()//1_000_000)
+                    if fresh is not None:
+                        record('drive_status', fresh)
+            return result.status, reply
     except HTTPError as error:
         return error.code, {'error': 'Incorrect drive PIN' if error.code == 403 else 'Drive request rejected'}
     except (OSError, ValueError):
@@ -618,17 +696,18 @@ def forward_motion(data, route_token=None, *, voice_ack=False, spin=False, follo
         return code, status
 
 def watch_drive():
+    due = time.monotonic()
     while not stop_event.is_set():
+        # Never make arm, stop, or steering wait behind a status HTTP read.
+        # A concurrent command response can supersede this poll.
+        code, _ = botdrive('/status')
         with drive_lock:
-            code, status = botdrive('/status')
-            voice.watch(status if code == 200 else None)
-            if code == 200:
-                status['status_received_ms'] = round(time.time() * 1000)
-                record('drive_status', status)
-                if sonar_stops and status.get('armed'):
-                    stop_approach(status)
-        # Preserve the wheel sample freshness budget through scan startup.
-        stop_event.wait(.04 if sweep.key else .075 if follow.session else .14)
+            status = sample('drive_status', .35)[1] if code == 200 else None
+            voice.watch(status)
+            if status and sonar_stops and status.get('armed'):
+                stop_approach(status)
+        due = next_slot(due, .04 if sweep.key else .05, time.monotonic())
+        stop_event.wait(max(0., due - time.monotonic()))
 
 def map_image(payload, *, include_raw=False):
     width = payload['width']
@@ -692,7 +771,7 @@ def telemetry(compact=False):
         ros = {**ros, 'topics': topics}
     ultrasonic = {}
     for channel in channels:
-        sample_id, reading = sample(f'ultrasonic_{channel}')
+        sample_id, reading = sample(f'ultrasonic_{channel}', SONAR_MAX_AGE)
         ultrasonic[str(channel)] = {
             'id': sample_id,
             **(reading or {'state': 'unavailable', 'meters': None}),
@@ -779,13 +858,15 @@ class Handler(BaseHTTPRequestHandler):
     def stream_telemetry(self):
         encoder = zlib.compressobj(1, zlib.DEFLATED, 31) if 'gzip' in self.headers.get('Accept-Encoding', '') else None
         self.stream('text/event-stream; charset=utf-8', encoded=encoder is not None)
+        due = time.monotonic()
         while not stop_event.is_set():
             data = json.dumps(telemetry(compact=True), allow_nan=False, separators=(',', ':')).encode()
             event = b'data: ' + data + b'\n\n'
             if encoder is not None:
                 event = encoder.compress(event) + encoder.flush(zlib.Z_SYNC_FLUSH)
             self.write_chunk(event)
-            stop_event.wait(.075)
+            due = next_slot(due, .050, time.monotonic())
+            stop_event.wait(max(0., due - time.monotonic()))
 
     def stream_camera(self, driving):
         with_people = self.headers.get('X-BotBox-People') == '1'
@@ -798,14 +879,17 @@ class Handler(BaseHTTPRequestHandler):
             now = time.monotonic()
             if now >= next_frame:
                 if driving:
-                    _, preview = sample('camera_preview')
-                    frame_id, frame = preview or (0, None)
+                    frame_id, frame = camera_preview()
                 else:
                     frame_id, frame = sample('camera')
                 if frame and frame_id != sent_id:
-                    # Always ship boxes and the exact input JPEG together.
+                    # Use the same capture and dimensions for overlay and video.
+                    # Only the network copy is recompressed.
                     if with_people:
                         boxes = frame_people(frame_id, frame)
+                    if not driving:
+                        frame = parked_display(frame)
+                    if with_people:
                         frame = struct.pack('!H', len(boxes)) + boxes + frame
                     self.write_chunk(struct.pack('!II', frame_id, len(frame)) + frame)
                     sent_id = frame_id
@@ -835,6 +919,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, uwb.snapshot(match[1] or '', int(match[2] or 0)))
         elif self.path in ('/api/follow/status','/api/follow/trace'):
             self.send(200,follow.status(trace=self.path.endswith('/trace')))
+        elif match := re.fullmatch(r'/internal/sensors[?]after=([0-9]{1,20})', self.path):
+            if self.client_address[0] != '127.0.0.1' or self.headers.get('Authorization') != f'Bearer {ros_token}':
+                self.send(403, {'error':'ROS bridge authentication required'})
+                return
+            # Long poll only the most recent samples. No queue to grow while
+            # the bridge is busy. The timeout keeps the ROS heartbeat alive.
+            after = int(match[1])
+            with sensor_update:
+                sensor_update.wait_for(lambda: sensor_revision != after or stop_event.is_set(), .12)
+                revision = sensor_revision
+            packet = telemetry()
+            self.send(200, {**{k:packet[k] for k in ('lidar','ultrasonic','thermal','slam_wall_restore')},
+                            'revision':revision})
         elif self.path == '/api/telemetry':
             self.send(200, telemetry())
         elif self.path == '/api/live':
@@ -852,6 +949,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(503, {'error': 'Waiting for SLAM map'})
             else:
                 self.send(200, {'id': map_id, **tile})
+        elif self.path == '/api/route/grid':
+            if self.client_address[0] != '127.0.0.1' or self.headers.get('X-BotBox-Grid') != '1':
+                self.send(403, {'error': 'Local planner only'})
+                return
+            # These immutable snapshots were published together. Do all
+            # encoding and network I/O outside the sensor lock.
+            with lock:
+                map_id, tile = sample('map', math.inf)
+                _, raw = sample('follow_grid', math.inf)
+                ticket = None if map_reset['pending'] else map_reset['ticket']
+            try:
+                packet = routes.grid_packet(map_id, tile, raw, ticket)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                self.send(503, {'error': 'Waiting for matching occupancy data'})
+                return
+            self.send(200, packet, 'application/octet-stream')
         elif self.path == '/api/maps':
             self.send(200, map_library.status())
         elif self.path.startswith('/api/maps/preview?id='):
@@ -863,12 +976,13 @@ class Handler(BaseHTTPRequestHandler):
             route, _, query = self.path.partition('?')
             slow = route.endswith('preview.jpg')
             if slow:
-                _, preview = sample('camera_preview')
-                sample_id, frame = preview or (0, None)
+                sample_id, frame = camera_preview()
             else:
                 sample_id, frame = sample('camera')
             size = SLOW_CAMERA_SIZE if slow else CAMERA_SIZE
             headers = {'X-Frame-Id': str(sample_id), 'X-Frame-Width': str(size[0]), 'X-Frame-Height': str(size[1])}
+            with lock:
+                headers['X-Capture-Ms'] = str(camera_times.get(sample_id, 0))
             if frame is None:
                 self.send(503, {'error': 'Waiting for camera'})
             elif query == f'after={sample_id}':

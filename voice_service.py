@@ -47,6 +47,7 @@ class Session:
     arm_session: str | None = None
     authorized_wake: bool = False
     confirmed: bool = False
+    listener_ready: bool = False
     wake_ms: float | None = None
     wiggle: WakeWiggle | None = None
     spin: VoiceSpin | None = None
@@ -142,6 +143,13 @@ class VoiceService:
                 and (s.arm_session is None or drive.get('web_arm_session') == s.arm_session)
                 and drive.get('driver') in (None, '', 'web:' + s.key[0]))
 
+    def prepare_route(self, s):
+        # Only a confirmed listening session can keep a single idle runtime.
+        # A consumed process exits with its route and is never reused.
+        if (s.confirmed and s.listener_ready and s.level is not None and
+                (s.route or (s.level == 0 and s.move_ticket is not None))):
+            self.routes.prepare_voice()
+
     def watch(self, drive):
         with self.lock:
             armed = bool(drive and drive.get('armed') and drive.get('online') and not drive.get('fault') and not drive.get('estop'))
@@ -165,6 +173,7 @@ class VoiceService:
                     s.spin_end_ms = self.clock()*1000
                     self.state['state'] = 'listening'
                     self.event('command', self.routes.state.get('reason') or 'Voice move ended')
+                    self.prepare_route(s)
 
     def enable(self, data):
         key = draft_key(data)
@@ -218,8 +227,11 @@ class VoiceService:
                 if code != 200 or not self.authorized(s, drive):
                     self.cancel('Drive authorization changed')
                     return 409, {'error': self.state['reason']}
+            first = not s.confirmed
             s.confirmed = True
             s.expires = None if s.persistent else self.clock() + LEASE_SECONDS
+            if first:
+                self.prepare_route(s)
             return 200, self.status()
 
     def disable(self, data):
@@ -242,6 +254,8 @@ class VoiceService:
             if s is None:
                 return
             self.session = None
+            if s.listener_ready:
+                self.routes.discard_standby()
             self.retired.append(s.key)
             if s.spin:
                 s.spin.cancel()
@@ -323,6 +337,8 @@ class VoiceService:
                     s.spin.cancel()
                 return
             if kind == 'ready':
+                s.listener_ready = True
+                self.prepare_route(s)
                 self.state['state'] = 'listening'
                 self.event('ready', 'Listening for Hey BotBox')
             elif kind == 'levels':
@@ -404,6 +420,8 @@ class VoiceService:
         else:
             reason = 'Drive authorization expired'
         s.level = None
+        if s.listener_ready:
+            self.routes.discard_standby()
         s.pin = ''
         self.event('command', reason)
 
