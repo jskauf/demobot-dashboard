@@ -14,7 +14,7 @@ class PositionGuard:
         self.last_key = self.first_bad = self.worker = None
         self.samples = 0
         self.failed_key = None
-        self.stable = deque(maxlen=5)
+        self.stable = deque(maxlen=12)
 
     def context(self):
         lib = self.lib
@@ -45,7 +45,8 @@ class PositionGuard:
                     print('Live localization: checking persistent wall disagreement', key[1], flush=True)
             elif not observation['drift']:
                 self.first_bad = None
-            status = {k: observation.get(k) for k in ('state','drift','support','known','rays','stamp','scan_id')}
+            status = {k: observation.get(k) for k in ('state','drift','support','known','rays','stamp','scan_id',
+                     'source','extensionKnown','extensionSupport','newWallCells')}
             status.update(samples=self.samples, ambiguous=bool(self.first_bad is not None
                           and time.monotonic()-self.first_bad>=6 and observation['state']=='disagree'))
             # Relative voice moves use the already verified map frame. A
@@ -63,8 +64,12 @@ class PositionGuard:
                         observation['scan_id']<=self.stable[-1]['scan_id'] or
                         any(not nearby(self.stable[0][k],observation[k],.025,.035) for k in ('pose','odom'))):
                     self.stable.clear()
+                if self.stable and self.stable[-1].get('source') != observation.get('source'):
+                    self.stable.clear()
                 self.stable.append(observation)
-            status['stationarySupport'] = len(self.stable)==5 and .6<=stamp-self.stable[0]['stamp']<=1.4
+                while self.stable and stamp-self.stable[0]['stamp']>1.4:
+                    self.stable.popleft()
+            status['stationarySupport'] = len(self.stable)>=5 and .6<=stamp-self.stable[0]['stamp']<=1.4
             lib.position_status = status
             if (observation.get('confirmed') is not True or not observation['drift']
                     or observation['state'] != 'disagree' or self.failed_key == key

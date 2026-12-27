@@ -17,7 +17,7 @@ async function readJSON(path, timeout = 500) {
   // The local server writes HTTP/1.1 headers and body separately. Closing
   // each loopback connection avoids a delayed ACK on the next short reply.
   const response = await fetch(new URL(path, dashboard), {
-    headers: {Connection: 'close', 'Accept-Encoding': 'identity'},
+    headers: {Connection: 'close', 'Accept-Encoding': 'identity', 'X-BotBox-Runner':'1'},
     signal: AbortSignal.timeout(timeout), redirect:'error',
   });
   if (!response.ok) throw new Error('Dashboard returned ' + response.status);
@@ -169,12 +169,22 @@ function run() {
   let finishing = null;
   let lastState = '';
   let lastReport = 0;
+  let occupancyKey;
   let inFlight = Promise.resolve();
   let timer, previousTick = null, gridLoadMs = null;
   const trace = createRouteTrace();
 
   function publish(state) {
-    const serialized = JSON.stringify({...state, ...timing});
+    // Send geometry once per observation over the private supervisor pipe.
+    // The controller state and the route trace never contain this payload.
+    const key = state.running && controller && latest ?
+      [resetTicket,latest.mapping?.id,gridId,latest.lidar?.id].join('/') : null;
+    let occupancy;
+    if (key !== occupancyKey) {
+      occupancy = key ? controller.occupancy?.() ?? null : null;
+      occupancyKey = key;
+    }
+    const serialized = JSON.stringify({...state, ...timing, occupancy});
     if (lastState === serialized && performance.now() - lastReport < 1000) return;
     lastState = serialized;
     lastReport = performance.now();

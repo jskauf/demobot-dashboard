@@ -163,6 +163,9 @@ class DemoBotMapping(Node):
         self.wheel_generation = None
         self.latest_map = self.pending_map = None
         self.map_signature = None
+        self.grid_epoch = 0
+        self.grid_window = time.monotonic()
+        self.grids_received = self.grids_delivered = self.grid_peak_ms = 0
         self.trajectory = None
         self.trajectory_pending = False
         # Normal rclpy subscriptions materialize thousands of markers before
@@ -293,15 +296,11 @@ class DemoBotMapping(Node):
             return
         if self.loaded_after_ms and stamp_ms(grid.header.stamp) <= self.loaded_after_ms:
             return
-        origin = grid.info.origin
-        signature = (
-            grid.info.width, grid.info.height, grid.info.resolution,
-            origin.position.x, origin.position.y, get_yaw(origin.orientation),
-            zlib.crc32(grid.data.tobytes()),
-        )
-        if signature != self.map_signature:
-            self.map_signature = signature
-            self.latest_map = self.pending_map = grid
+        # The odometry timer shares this executor. Hand off the ROS message
+        # without copying or checksumming its multi-megabyte array here.
+        self.latest_map = self.pending_map = grid
+        self.grids_received += 1
+        self.deliver_bulk()
 
     def map_payload(self, grid):
         origin = grid.info.origin
@@ -311,7 +310,7 @@ class DemoBotMapping(Node):
             # ROS stores resolution as float32, which puts 1 cm just below 0.01.
             'resolution': round(grid.info.resolution, 8),
             'origin': [origin.position.x, origin.position.y, get_yaw(origin.orientation)],
-            'cells': b64encode(zlib.compress(grid.data.tobytes(), level=2)).decode(),
+            'cells': b64encode(zlib.compress(grid.data, level=2)).decode(),
         }
 
     def receive_trajectory(self, raw):
@@ -331,22 +330,37 @@ class DemoBotMapping(Node):
             self.trajectory = points
             self.trajectory_pending = True
 
-    def upload_bulk(self, grid, trajectory, ticket, revision):
+    def upload_bulk(self, grid, trajectory, ticket, revision, accepted_signature):
         data = {'ticket': ticket, 'revision': revision}
+        signature = None
         if grid is not None:
-            data['map'] = self.map_payload(grid)
+            origin = grid.info.origin
+            signature = (grid.info.width, grid.info.height, grid.info.resolution,
+                         origin.position.x, origin.position.y, get_yaw(origin.orientation),
+                         zlib.crc32(grid.data))
+            if signature != accepted_signature:
+                data['map'] = self.map_payload(grid)
+            elif trajectory is None:
+                return True, signature, 0
         if trajectory is not None:
             data['trajectory'] = trajectory
-        return post_mapping('/internal/mapping/bulk', data, 1.5)
+        reply = post_mapping('/internal/mapping/bulk', data, 1.5)
+        elapsed_ms = (time.monotonic_ns() - revision) // 1_000_000
+        return reply['accepted'], signature, max(1, elapsed_ms) if 'map' in data else 0
 
     def deliver_bulk(self):
         if self.bulk_future is not None:
             if not self.bulk_future.done():
                 return
             try:
-                reply = self.bulk_future.result()
-                if reply['accepted']:
-                    grid, trajectory = self.bulk_sent
+                accepted, signature, elapsed_ms = self.bulk_future.result()
+                grid, trajectory, ticket, epoch = self.bulk_sent
+                if accepted and ticket == self.server_ticket and epoch == self.grid_epoch:
+                    if signature is not None:
+                        self.map_signature = signature
+                    if elapsed_ms:
+                        self.grids_delivered += 1
+                        self.grid_peak_ms = max(self.grid_peak_ms, elapsed_ms)
                     if grid is self.pending_map:
                         self.pending_map = None
                     if trajectory is self.trajectory:
@@ -355,16 +369,25 @@ class DemoBotMapping(Node):
                 if time.monotonic() - self.last_bulk_warning > 5:
                     self.get_logger().warning(f'Map or trajectory upload failed: {error}')
                     self.last_bulk_warning = time.monotonic()
-            self.bulk_future = None
+            self.bulk_future = self.bulk_sent = None
+        now = time.monotonic()
+        if now - self.grid_window >= 30:
+            self.get_logger().info(f'Grid delivery over {now-self.grid_window:.1f}s '
+                                   f'received={self.grids_received} changed={self.grids_delivered} '
+                                   f'max_upload_ms={self.grid_peak_ms}')
+            self.grid_window = now
+            self.grids_received = self.grids_delivered = self.grid_peak_ms = 0
         if self.server_ticket is None or self.reset_future is not None or self.reset_done is not None:
             return
         trajectory = self.trajectory if self.trajectory_pending else None
         if self.pending_map is not None or trajectory is not None:
-            self.bulk_sent = (self.pending_map, trajectory)
-            self.bulk_future = self.io.submit(self.upload_bulk, *self.bulk_sent, self.server_ticket, time.monotonic_ns())
+            self.bulk_sent = (self.pending_map, trajectory, self.server_ticket, self.grid_epoch)
+            self.bulk_future = self.io.submit(self.upload_bulk, self.pending_map, trajectory,
+                                              self.server_ticket, time.monotonic_ns(), self.map_signature)
 
     def invalidate_graph_cache(self):
         self.trail_decoder.clear()
+        self.grid_epoch += 1
         self.latest_map = self.pending_map = self.map_signature = None
         self.trajectory = None
         self.trajectory_pending = False
@@ -465,12 +488,15 @@ class DemoBotMapping(Node):
                 reset = reply['reset']
                 if not reset and self.reset_future is None:
                     self.request_graph_operation(reply.get('map_operation'))
+                if self.server_ticket != reply['ticket']:
+                    self.map_signature = None
                 self.server_ticket = reply['ticket']
                 if self.reset_done and not reset:
                     self.reset_done = None
                 if self.trajectory is not None and not reply.get('has_trajectory', True):
                     self.trajectory_pending = True
                 if not reply.get('has_map', True) and self.pending_map is None and self.bulk_future is None:
+                    self.map_signature = None
                     self.pending_map = self.latest_map
                 if not reset and self.reset_future is None:
                     self.reset_ticket = self.server_ticket

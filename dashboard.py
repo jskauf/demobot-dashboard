@@ -5,6 +5,7 @@ import asyncio
 from base64 import b64decode, b64encode
 import binascii
 from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 import fcntl
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +15,7 @@ import json
 import math
 from pathlib import Path
 import re
+import queue
 import signal
 import socket
 import struct
@@ -30,6 +32,7 @@ from smbus2 import SMBus, i2c_msg
 from drive_stream import PORT as DRIVE_STREAM_PORT, run_drive_stream
 from sonar_schedule import MAX_AGE as SONAR_MAX_AGE, SonarSchedule
 from map_library import MapLibrary
+from lidar_rates import ScanRate, stable_pose
 from map_sweep import MapSweep, NeedsSeed
 from route_service import RouteService
 from voice_service import VoiceService
@@ -37,6 +40,8 @@ from person_detector import People
 from uwb import ANCHORS, Ranges
 from follow_service import FollowService, BearingFeed
 from follow_grid import crop_grid
+from floor_occupancy import LiveFloor
+from floor_updates import Edits, Evidence
 from control_timing import DriveSnapshots, next_slot
 
 ROOT = Path(__file__).resolve().parent
@@ -58,6 +63,12 @@ drive_lock = threading.RLock()
 drive_snapshots = DriveSnapshots()
 sensor_update = threading.Condition(lock)
 sensor_revision = 0
+scan_received = threading.Event()
+live_floor = LiveFloor()
+floor_frames = queue.Queue(maxsize=1)
+empty_floor = Edits()
+floor_edits = empty_floor
+pose_history = deque(maxlen=12)
 routes = RouteService(ROOT, drive_lock)
 voice = VoiceService(
     ROOT, drive_lock, routes, lambda *args: botdrive(*args),
@@ -99,6 +110,12 @@ def record(key, value):
         if key == 'lidar' or key.startswith('ultrasonic_'):
             sensor_revision = sequence
             sensor_update.notify_all()
+        if key == 'lidar':
+            scan_received.set()
+        elif key == 'map_pose':
+            pose_history.append((map_reset['ticket'],value))
+        if key in ('lidar', 'map_pose'):
+            live_floor.changed.set()
         if key == 'camera':
             camera_times[sequence] = time.time_ns() // 1_000_000
             if len(camera_times)>24:
@@ -114,7 +131,8 @@ def sample(key, maximum_age=3):
 
 def map_snapshot():
     with lock:
-        _, tile = sample('map', math.inf)
+        _, base = sample('source_grid', math.inf)
+        tile = base['tile'] if base else sample('map', math.inf)[1]
         _, pose = sample('map_pose', .75)
         scan_id, scan = sample('lidar', .6)
     return tile, pose or {}, {**(scan or {}), 'id': scan_id}, robot_geometry
@@ -135,10 +153,11 @@ def map_parked(action):
         return 'Press Stop to disarm the drive before loading a map'
     return ''
 
-def invalidate_loaded_map():
-    global bulk_revision
+def invalidate_loaded_map(edits=empty_floor):
+    global bulk_revision, floor_edits
     with lock:
-        for key in ('map', 'map_pose', 'trajectory', 'follow_grid'):
+        floor_edits = edits
+        for key in ('map', 'map_pose', 'trajectory', 'follow_grid', 'source_grid'):
             samples.pop(key, None)
         map_reset.update(ticket=map_reset['ticket'] + 1, pending=False, error=None)
         bulk_revision = 0
@@ -154,6 +173,23 @@ def map_restarted():
 map_library = MapLibrary(Path.home()/'demobot-maps'/'library', drive_lock, map_snapshot, map_parked,
                          invalidate_loaded_map, map_restarted)
 
+def capture_floor(tile):
+    with lock:
+        base = sample('source_grid', math.inf)[1]
+        current = sample('map', math.inf)[1]
+        edits = floor_edits
+        if base is None or base['tile'] is not tile or current is None:
+            raise RuntimeError('Floor changed during save, retry when parked')
+    return current, edits.dump() if len(edits.hit) or len(edits.clear) else None
+
+def restore_floor(path):
+    saved = path / 'observations.json'
+    edits = Edits.load(json.loads(saved.read_text())) if saved.is_file() else empty_floor
+    return lambda: invalidate_loaded_map(edits)
+
+map_library.capture_floor = capture_floor
+map_library.restore_floor = restore_floor
+
 def suspend_for_position():
     # Called with drive_lock held. Manual takeover is independent of the map.
     if not (follow.session or routes.proc is not None or voice.status()['enabled']):
@@ -167,12 +203,51 @@ def suspend_for_position():
         print('Live localization: waiting for confirmed stop',flush=True)
 
 
+def localization_snapshot():
+    from drift_review import at_scan_time
+    with lock:
+        tile, packet, scan, geometry = map_snapshot()
+        history = [p for ticket,p in pose_history if ticket == map_reset['ticket']]
+    if scan.get('stamp'):
+        packet = at_scan_time(packet,history,scan['stamp'])
+    return tile,packet,scan,geometry
+
+
+def floor_snapshot(last_scan):
+    """One aligned frame per revolution. Never hold the sensor lock for IPC."""
+    from drift_review import at_scan_time
+    with lock:
+        sid, sweep = sample('lidar', .25)
+        _, pose = sample('map_pose', .25)
+        ticket = map_reset['ticket']
+        if not sid or sid == last_scan or not pose or map_reset['pending']:
+            return None
+        history = [p for epoch, p in pose_history if epoch == ticket]
+    stamp = sweep['stamp']
+    target = round(stamp*1000)
+    aligned = at_scan_time(pose, history, stamp)
+    if (aligned.get('pose_stamp_ms') != target or aligned.get('odom_stamp_ms') != target
+            or not aligned.get('wheels_online') or not aligned.get('odom_pose') or not aligned.get('pose')):
+        return None
+    # The durable grid has its own consumer. Never block the live obstacle
+    # reader, and never classify the same revolution as two observations.
+    try:
+        floor_frames.put_nowait((ticket, sweep, aligned['pose']))
+    except queue.Full:
+        pass
+    return dict(clock_ms=round(time.time()*1000), lidar=dict(id=sid, stamp=stamp, points=sweep['points']),
+                mapping=dict(reset=dict(ticket=ticket, pending=False), wheels_online=True,
+                             pose_stamp_ms=target, odom_stamp_ms=target, odom_pose=aligned['odom_pose']))
+
+
 def start_localization():
     from live_position import LivePosition
     from position_guard import PositionGuard
     guard = PositionGuard(map_library, lambda: None if map_reset['pending'] else map_reset['ticket'],
                           suspend_for_position, stop_event)
-    monitor = LivePosition(guard.context,map_snapshot,map_library.reference_preview,guard.report)
+    monitor = LivePosition(guard.context,localization_snapshot,map_library.reference_preview,
+                           guard.report, scan_event=scan_received, extension_loader=map_library.extension_preview)
+    map_library.freeze_extension = monitor.freeze_extension
     monitor.start(stop_event)
 
 
@@ -223,7 +298,8 @@ map_library.sweep = sweep
 voice_turn_speed_ok = scan_speed_ok = False
 
 def hardware_process(key, args):
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE)
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE,
+                            stdin=subprocess.PIPE if key=='lidar' and '--adaptive' in args else None)
     with lock:
         commands[proc] = (key, time.monotonic())
     return proc
@@ -330,7 +406,9 @@ def parked_display(frame):
 
 
 def lidar():
-    proc = hardware_process('lidar', [str(LIDAR_CAPTURE), LIDAR_PORT])
+    policy = ScanRate.load(ROOT)
+    adaptive = bool(policy.allowed)
+    proc = hardware_process('lidar', [str(LIDAR_CAPTURE), LIDAR_PORT] + (['--adaptive'] if adaptive else []))
     # The C1 cap faces down. Convert SDK angles once to clockwise bearings viewed from above.
     direction = -1 if robot_geometry['lidar']['inverted'] else 1
     previous_start = None
@@ -346,7 +424,15 @@ def lidar():
             start = first_us / 1_000_000
             period = .1 if previous_start is None else start - previous_start
             previous_start = start
+            if adaptive:
+                _,drive = sample('drive_status', .35)
+                change = policy.update(time.monotonic(), time.time()*1000, drive, period)
+                if change:
+                    proc.stdin.write(change)
+                    proc.stdin.flush()
+                    print('LiDAR target RPM', policy.rpm, flush=True)
             if not .06 <= period <= .14:
+                # A gap is not one long sweep. Use a nominal midpoint.
                 period = .1
             midpoint = start + period / 2
             wall_midpoint = time.time() + (midpoint - time.monotonic())
@@ -356,7 +442,9 @@ def lidar():
                 if .05 <= distance <= 12 and quality >> 2:
                     bearing = (direction * angle_q14 * 90 / 16384) % 360
                     points.append([round(bearing, 2) % 360, distance, quality >> 2])
-            record('lidar', {'points': points, 'stamp': wall_midpoint, 'period': period})
+            record('lidar', {'points': points, 'stamp': wall_midpoint, 'period': period,
+                             'targetRpm':policy.rpm if adaptive else None,
+                             'adaptive':sorted(policy.allowed)})
     finally:
         close_process(proc)
 
@@ -604,8 +692,8 @@ def camera_source():
 _follow_window = threading.local()
 
 def follow_snapshot(previous):
-    # Read the raw occupancy cells from the ROS bridge at the same revision
-    # as the pose. Neither rendering nor a browser map transfer is required.
+    # Read the working occupancy cells at the same revision as the pose.
+    # Neither rendering nor a browser map transfer is required.
     with lock:
         sensors = telemetry()
         revision = sensors['mapping']['id']
@@ -723,6 +811,12 @@ def map_image(payload, *, include_raw=False):
     raw = decoder.decompress(b64decode(payload['cells'], validate=True), width * height + 1)
     if len(raw) != width * height or not decoder.eof:
         raise ValueError('Invalid map cells')
+    tile = render_map(payload,raw)
+    return (tile,raw) if include_raw else tile
+
+def render_map(payload,raw):
+    width,height = payload['width'],payload['height']
+    resolution,origin = payload['resolution'],payload['origin']
     image = Image.frombytes('P', (width, height), raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
     colors = []
     for cell in range(256):
@@ -745,11 +839,75 @@ def map_image(payload, *, include_raw=False):
         'width': width, 'height': height, 'resolution': resolution, 'origin': origin,
         'png': b64encode(output.getvalue()).decode(),
     }
-    # Reuse validated immutable cells. They stay private to the Pi and are
-    # released when a newer revision replaces the sensor snapshot.
-    return (tile,raw) if include_raw else tile
+    return tile
 
-def telemetry(compact=False):
+def working_grid(base,edits):
+    raw = edits.apply(base)
+    if raw == base['raw_cells']:
+        return base['tile'],base
+    packet = dict(base,raw_cells=raw,cells=b64encode(zlib.compress(raw,1)).decode())
+    return render_map(base,raw),packet
+
+def decode_grid(payload):
+    tile,raw = map_image(payload,include_raw=True)
+    base = dict(payload,tile=tile,raw_cells=raw)
+    edits = floor_edits
+    return base,edits,working_grid(base,edits)
+
+def publish_grid(pair):
+    # Both versions are exchanged together under the existing sensor lock.
+    tile,grid = pair
+    revision = record('map', tile)
+    record('follow_grid',dict(grid,id=revision))
+
+def floor_trusted():
+    status = map_library.position_status or {}
+    return (not map_library.blocked and not status.get('drift') and
+            status.get('state') not in ('disagree','unavailable') and not status.get('ambiguous'))
+
+def revise_floor():
+    global floor_edits
+    epoch = evidence = None
+    due = 0
+    while not stop_event.is_set():
+        try:
+            ticket,scan,pose = floor_frames.get(timeout=.25)
+        except queue.Empty:
+            continue
+        try:
+            if not floor_trusted() or not 0 <= time.time()-scan['stamp'] <= .25:
+                evidence = epoch = None
+                continue
+            with lock:
+                base = sample('source_grid',math.inf)[1]
+                if base is None or ticket != map_reset['ticket'] or map_reset['pending']:
+                    continue
+                seed = floor_edits
+            if ticket != epoch:
+                evidence,epoch = Evidence(seed),ticket
+            evidence.observe(base,scan,pose,robot_geometry)
+            if not evidence.dirty or time.monotonic()<due:
+                continue
+            next_edits = evidence.freeze()
+            pair = working_grid(base,next_edits)
+            if not floor_trusted():
+                evidence = epoch = None
+                continue
+            with lock:
+                if (ticket != map_reset['ticket'] or map_reset['pending'] or
+                        base is not sample('source_grid',math.inf)[1]):
+                    continue
+                floor_edits = next_edits
+                if pair[1]['raw_cells'] != sample('follow_grid',math.inf)[1]['raw_cells']:
+                    publish_grid(pair)
+                evidence.dirty=False
+            due = time.monotonic()+.5
+        except Exception as error:
+            print('Floor revision skipped',str(error)[:160],flush=True)
+            evidence = epoch = None
+            stop_event.wait(.5)
+
+def telemetry(compact=False, *, viewer=False):
     camera_id, _ = sample('camera')
     lidar_id, sweep = sample('lidar')
     cpu_id, cpu = sample('cpu')
@@ -781,11 +939,26 @@ def telemetry(compact=False):
         'id': lidar_id,
         'stamp': sweep['stamp'] if sweep else None,
         'period': sweep['period'] if sweep else None,
+        'targetRpm': sweep.get('targetRpm') if sweep else None,
+        'adaptive': sweep.get('adaptive',[]) if sweep else [],
         'count': len(points),
         'nearest': min((distance for _, distance, _ in points), default=None),
-        'points': points[::2] if compact and len(points) > 210 else points,
+        # Every planner and map preview must see the same nearby returns.
+        'points': points,
     }
+    clock_ms = round(time.time() * 1000)
+    floor = None if not pose else live_floor.read(reset['ticket'], lidar_id, clock_ms)
+    # Active route and Follow workers export their actual decision inputs.
+    # Do not feed a previous decision back to the worker as a new observation.
+    navigation = None
+    if (viewer or compact) and pose and not reset['pending']:
+        frame = routes.occupancy or follow.occupancy
+        if (frame and frame.get('ticket') == reset['ticket'] and
+                0 < frame.get('scanId', 0) <= lidar_id and
+                -20 <= clock_ms - frame.get('stampMs', 0) <= 400):
+            navigation = frame
     return {
+        **({'navigation': navigation} if navigation else {}),
         'camera': {'id': camera_id},
         'lidar': lidar_data,
         'slam_wall_restore': map_library.wall_restore,
@@ -794,9 +967,9 @@ def telemetry(compact=False):
         'thermal': {'cpu_id': cpu_id, 'cpu_c': cpu, 'imu_id': imu_id, 'imu_c': imu},
         'ros': ros or {'online': False, 'topics': []},
         'drive': drive_status,
-        'clock_ms': round(time.time() * 1000),
+        'clock_ms': clock_ms,
         'mapping': {'id': map_id, 'trajectory_id': 0 if reset['pending'] else trajectory_id,
-                    'reset': reset, **(pose or {'pose': None, 'wheels_online': False})},
+                    'reset': reset, 'floor': floor, **(pose or {'pose': None, 'wheels_online': False})},
     }
 
 class Handler(BaseHTTPRequestHandler):
@@ -931,9 +1104,11 @@ class Handler(BaseHTTPRequestHandler):
                 revision = sensor_revision
             packet = telemetry()
             self.send(200, {**{k:packet[k] for k in ('lidar','ultrasonic','thermal','slam_wall_restore')},
+                            'steady':stable_pose(packet.get('drive'),packet.get('mapping') or {},
+                                                 sample('gyro',.12)[1],time.monotonic(),time.time()*1000),
                             'revision':revision})
         elif self.path == '/api/telemetry':
-            self.send(200, telemetry())
+            self.send(200, telemetry(viewer=self.headers.get('X-BotBox-Runner') != '1'))
         elif self.path == '/api/live':
             self.stream_telemetry()
         elif self.path in ('/api/camera-stream', '/api/camera-stream?driving=1'):
@@ -969,7 +1144,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, map_library.status())
         elif self.path.startswith('/api/maps/preview?id='):
             try:
-                self.send(200, map_library.preview(self.path.split('=', 1)[1]))
+                self.send(200, map_library.display_preview(self.path.split('=', 1)[1]))
             except (ValueError, OSError):
                 self.send(404, {'error': 'Saved map unavailable'})
         elif self.path.partition('?')[0] in ('/api/camera.jpg', '/api/camera-preview.jpg'):
@@ -1274,16 +1449,18 @@ class Handler(BaseHTTPRequestHandler):
         if type(revision) is not int or revision <= 0 or type(ticket) is not int:
             raise ValueError('Invalid grid revision')
         # Decode outside the sensor lock. A reset can occur during encoding.
-        tile,cells = map_image(data['map'],include_raw=True) if 'map' in data else (None,None)
+        incoming = decode_grid(data['map']) if 'map' in data else None
         points = data.get('trajectory')
         if points is not None:
             self.check_trajectory(points)
         with lock:
-            accepted = (not map_reset['pending'] and ticket == map_reset['ticket'] and revision > bulk_revision)
+            accepted = (not map_reset['pending'] and ticket == map_reset['ticket'] and revision > bulk_revision
+                        and (not incoming or incoming[1] is floor_edits))
             if accepted:
-                if tile is not None:
-                    revision_id = record('map', tile)
-                    record('follow_grid', {**data['map'], 'id':revision_id, 'raw_cells':cells})
+                if incoming:
+                    base,_,pair = incoming
+                    record('source_grid',base)
+                    publish_grid(pair)
                 if points is not None:
                     record('trajectory', points)
                 bulk_revision = revision
@@ -1296,6 +1473,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('Invalid trajectory')
 
     def receive_mapping(self, data, pose):
+        global floor_edits
         received = round(time.time() * 1000)
         completed = data.get('reset_done')
         info = {'pose': pose, 'wheels_online': bool(data['wheels_online']), 'pose_received_ms': received}
@@ -1310,7 +1488,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('Invalid odometry')
         info['odom_pose'] = odom
         # Support older combined bridge packets during an update.
-        tile,cells = map_image(data['map'],include_raw=True) if 'map' in data else (None,None)
+        incoming = decode_grid(data['map']) if 'map' in data else None
         points = data.get('trajectory')
         if points is not None:
             self.check_trajectory(points)
@@ -1322,7 +1500,8 @@ class Handler(BaseHTTPRequestHandler):
             if pending and completed and completed['ticket'] == pending:
                 if completed['ok']:
                     reset_succeeded = True
-                    for key in ('map', 'map_pose', 'trajectory', 'follow_grid'):
+                    floor_edits = empty_floor
+                    for key in ('map', 'map_pose', 'trajectory', 'follow_grid', 'source_grid'):
                         samples.pop(key, None)
                 map_reset.update(pending=False, error=None if completed['ok'] else 'SLAM reset failed')
                 pending = 0
@@ -1335,9 +1514,10 @@ class Handler(BaseHTTPRequestHandler):
                     (info['pose_emitted_ms'] or received) >= (previous.get('pose_emitted_ms') or 0)):
                 if points is not None:
                     record('trajectory', points)
-                if tile is not None:
-                    revision_id = record('map', tile)
-                    record('follow_grid', {**data['map'], 'id':revision_id, 'raw_cells':cells})
+                if incoming and incoming[1] is floor_edits and not reset_succeeded:
+                    base,_,pair = incoming
+                    record('source_grid',base)
+                    publish_grid(pair)
                 home = previous.get('home') if previous.get('home_ticket') == current_ticket else None
                 if home is None and verified and 'map' in samples and pose and info['wheels_online']:
                     home = pose[:2]
@@ -1393,7 +1573,9 @@ def main():
     for server in servers:
         server.origins = frozenset(args.origin)
         server.networks = tuple(args.network)
-    with ThreadPoolExecutor(max_workers=len(servers) + 9 + len(ANCHORS)) as pool:
+    with ThreadPoolExecutor(max_workers=len(servers) + 11 + len(ANCHORS)) as pool:
+        pool.submit(revise_floor)
+        pool.submit(live_floor.run, ROOT, floor_snapshot, stop_event)
         pool.submit(bearings.run, stop_event)
         for anchor in ANCHORS:
             pool.submit(uwb.run, anchor, stop_event)

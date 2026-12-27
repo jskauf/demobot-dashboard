@@ -1,0 +1,238 @@
+"""Recent positive LiDAR evidence for the working floor, in map coordinates.
+
+The serialized pose graph remains independent. Only measured endpoints and
+occupied pixels traversed by multiple clear rays can change here. A blind
+sector, an expired live dot or a missing frame makes no occupancy assertion.
+"""
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from map_matching import scan_points
+
+
+@dataclass(frozen=True)
+class Policy:
+    # One vote per revolution, independent of point density or dashboard rate.
+    confirm_s: float = 1.0
+    min_sweeps: int = 5
+    max_gap_s: float = 0.35
+    surface_m: float = 0.04  # shared live obstacle cell
+    end_margin_m: float = 0.08  # shared range deadband
+    max_spacing_deg: float = 2.0  # never infer open space from sparse beams
+
+
+def rotation(yaw):
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, s], [-s, c]])
+
+
+def pixels(grid, xy):
+    local = (xy - grid["origin"][:2]) @ rotation(-grid["origin"][2])
+    x, y = np.floor(local / grid["resolution"]).astype(np.int64).T
+    w, h = grid["width"], grid["height"]
+    inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+    return y[inside] * w + x[inside], inside
+
+
+def centers(grid, flat):
+    w = grid["width"]
+    xy = np.column_stack((flat % w, flat // w)) + 0.5
+    return xy * grid["resolution"] @ rotation(grid["origin"][2]) + grid["origin"][:2]
+
+
+class Edits:
+    """Immutable snapshot, portable across ROS grid growth and origin shifts."""
+
+    def __init__(self, hit=(), clear=()):
+        self.hit, self.clear = (np.array(p, dtype=float).reshape(-1, 2) for p in (hit, clear))
+        for a in (self.hit, self.clear):
+            if not np.isfinite(a).all():
+                raise ValueError("Invalid floor coordinates")
+            a.flags.writeable = False
+
+    def dump(self):
+        return dict(version=1, hit=self.hit.tolist(), clear=self.clear.tolist())
+
+    @classmethod
+    def load(cls, data):
+        if data.get("version") != 1:
+            raise ValueError("Unsupported floor revision")
+        return cls(data["hit"], data["clear"])
+
+    def apply(self, grid):
+        raw = grid["raw_cells"]
+        if not len(self.clear) and not len(self.hit):
+            return raw
+        data = np.frombuffer(raw, dtype=np.uint8).copy()
+        remove, _ = pixels(grid, self.clear)
+        # Never manufacture explored floor out of unknown space.
+        data[remove[(data[remove] >= 66) & (data[remove] <= 100)]] = 0
+        add, _ = pixels(grid, self.hit)
+        data[add] = 100
+        return data.tobytes()
+
+
+class Evidence:
+    """Single writer. Only the latest brief voting window can alter a cell."""
+
+    def __init__(self, edits, policy=Policy()):
+        self.policy = policy
+        self.hit = set(map(tuple, edits.hit.tolist()))
+        self.clear = set(map(tuple, edits.clear.tolist()))
+        self.last = None
+        self.grid = None
+        self.base = None
+        self.reset_votes()
+        self.dirty = False
+
+    def reset_votes(self):
+        self.positive = {}
+        self.negative = {}
+
+    def freeze(self):
+        return Edits(list(self.hit), list(self.clear))
+
+    def index(self, grid):
+        # Re-index world samples only when the source grid or the edits change.
+        self.grid = grid
+        self.pitch = max(grid["resolution"], self.policy.surface_m)
+        data = np.frombuffer(grid["raw_cells"], dtype=np.uint8)
+        self.raw = data
+        self.added = {}
+        self.removed = {}
+        for points, table in ((self.hit, self.added), (self.clear, self.removed)):
+            if points:
+                xy = np.array(list(points))
+                idx, inside = pixels(grid, xy)
+                for i, p in zip(idx.tolist(), xy[inside].tolist()):
+                    table.setdefault(i, set()).add(tuple(p))
+        if self.base is not grid:
+            self.base = grid
+            self.original = np.flatnonzero((data >= 66) & (data <= 100))
+            self.original_xy = centers(grid, self.original)
+        # Sparse changes must not rebuild the full map or construct thousands
+        # of Python objects on the sensor thread.
+        keep = np.ones(len(self.original), dtype=bool)
+        if self.removed:
+            ix = np.searchsorted(self.original, list(self.removed))
+            ix = ix[ix < len(keep)]
+            keep[ix] = ~np.isin(self.original[ix], list(self.removed))
+        extra = np.array(list(self.added), dtype=int)
+        self.occupied = np.concatenate((self.original[keep], extra))
+        self.xy = np.vstack((self.original_xy[keep], centers(grid, extra)))
+        keys = self.bin_ids(self.xy)
+        if self.hit:
+            keys = np.r_[keys, self.bin_ids(np.array(list(self.hit)))]
+        self.present = np.sort(keys)
+
+    def bin_ids(self, xy):
+        bins = np.rint(xy / self.pitch).astype(np.int64)
+        return (bins[:, 0] << 32) + (bins[:, 1] & 0xFFFFFFFF)
+
+    def votes(self, history, keys, stamp):
+        policy = self.policy
+        ready = []
+        for k in keys:
+            first, last, count = history.get(k, (stamp, stamp, 0))
+            if stamp - last > policy.max_gap_s:
+                first, count = stamp, 0
+            history[k] = (first, stamp, count + 1)
+            if count + 1 >= policy.min_sweeps and stamp - first >= policy.confirm_s:
+                ready.append(k)
+                del history[k]
+        for k in list(history):
+            if stamp - history[k][1] > policy.max_gap_s:
+                del history[k]
+        return ready
+
+    def through(self, origin, rays):
+        # Only a real crossing with another beam on the other side counts.
+        # Do not bridge a missing angular sector, range edge or nearer object.
+        if len(rays) < 3 or not len(self.occupied):
+            return []
+        ranges = np.linalg.norm(rays, axis=1)
+        order = np.argsort(np.arctan2(rays[:, 1], rays[:, 0]))
+        ordered = rays[order]
+        a = np.arctan2(ordered[:, 1], ordered[:, 0])
+        r = ranges[order]
+        step = np.median(np.diff(a))
+        if not 0 < step <= math.radians(self.policy.max_spacing_deg):
+            return []
+        a = np.r_[a[-1] - math.tau, a, a[0] + math.tau]
+        r = np.r_[r[-1], r, r[0]]
+        dx, dy = (self.xy - origin).T
+        radius = ranges.max()
+        ix = np.flatnonzero((np.abs(dx) < radius) & (np.abs(dy) < radius))
+        x, y = dx[ix], dy[ix]
+        distance = np.hypot(x, y)
+        azimuth = np.arctan2(y, x)
+        hi = np.searchsorted(a, azimuth)
+        lo = hi - 1
+        gap = a[hi] - a[lo]
+        near = np.minimum(azimuth - a[lo], a[hi] - azimuth)
+        res = self.grid["resolution"]
+        margin = max(self.policy.end_margin_m, 2 * res)
+        ok = (
+            (gap <= 1.6 * step)
+            & (distance * near <= res * 0.7)
+            & (distance > 0.12)
+            & (np.minimum(r[lo], r[hi]) > distance + margin)
+        )
+        return ix[ok].tolist()
+
+    def observe(self, grid, scan, pose, geometry):
+        stamp = scan["stamp"]
+        if self.last is not None and stamp <= self.last:
+            return
+        if self.last is not None and stamp - self.last > self.policy.max_gap_s:
+            self.reset_votes()
+        self.last = stamp
+        pts = scan_points(scan, geometry, degrees_per_bin=0.5)
+        if not len(pts):
+            return
+        if self.grid is not grid:
+            self.index(grid)
+        mount = geometry["lidar"]
+        rot = rotation(pose[2])
+        origin = np.array([mount["x"], mount["y"]]) @ rot + pose[:2]
+        world = pts @ rot + pose[:2]
+        _, inside = pixels(grid, world)
+        endpoints = world[inside]
+        bins = np.rint(endpoints / self.pitch).astype(np.int64)
+        ids = self.bin_ids(endpoints)
+        # Use the actual return closest to the bin centre. Scan direction
+        # must not bias thin objects towards the last ray of a sweep.
+        err = np.sum((endpoints - bins * self.pitch) ** 2, axis=1)
+        hits = {tuple(bins[i].tolist()): endpoints[i] for i in np.argsort(err)[::-1]}
+        idx = np.searchsorted(self.present, ids)
+        valid = idx < len(self.present)
+        valid[valid] = self.present[idx[valid]] == ids[valid]
+        known = set(map(tuple, bins[valid].tolist()))
+        free = {}
+        for j in self.through(origin, world - origin):
+            point = tuple(self.xy[j].tolist())
+            if tuple(round(v / self.pitch) for v in point) not in hits:
+                free[point] = int(self.occupied[j])
+        # Do not accumulate evidence across an intervening contradictory ray.
+        for p in list(self.negative):
+            if tuple(round(v / self.pitch) for v in p) in hits:
+                del self.negative[p]
+        lost = self.votes(self.negative, free, stamp)
+        won = self.votes(self.positive, hits.keys() - known, stamp)
+        if not lost and not won:
+            return
+        for point in lost:
+            i = free[point]
+            self.hit.difference_update(self.added.get(i, ()))
+            if 66 <= self.raw[i] <= 100:
+                self.clear.add(point)
+        if won:
+            idx, _ = pixels(grid, np.array([hits[k] for k in won]))
+            for i, p in zip(idx.tolist(), [hits[k].tolist() for k in won]):
+                self.clear.difference_update(self.removed.get(i, ()))
+                self.hit.add(tuple(p))
+        self.grid = None
+        self.dirty = True

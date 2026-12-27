@@ -183,6 +183,7 @@ function unpackGrid(grid) {
 
 function makeRunner({supervised=false}={}) {
   let pendingDispatch=null;
+  let occupancyKey;
   let lastPlan=null, proof=null, region=null;
   const smoothRange=createRangeSmoother();
   let gridId=null, started=false, current=null, fastUntil=0, epoch=null, pause=null, gate=0;
@@ -270,6 +271,7 @@ function makeRunner({supervised=false}={}) {
     // Keep the original 700 ms of pose history when decisions outpace the camera.
     while(feed.history.length>28 || wall-feed.history[0].clock_ms>=700)feed.history.shift();
     if(!p.enabled) {
+      occupancyKey=null;
       follower.miss();
       if(!follower.command())return {active:false,reason:follower.status().reason};
       return wait(p.reason || 'Waiting for supervision');
@@ -323,7 +325,12 @@ function makeRunner({supervised=false}={}) {
       proof={...lastPlan,seq:p.seq,ticket};
     const blocker=region && s.blocker?.cell ? {...s.blocker,
       cell:s.blocker.cell.map((v,i)=>v+region.offset[i])} : s.blocker;
-    return {active:true,v:expired?0:v,w:expired?0:w,remaining:expired?0:remaining,gridId,
+    // The supervisor keeps the last snapshot across faster control ticks.
+    // Rechecks never create a second observation or renew its timestamp.
+    const key=[p.generation,ticket,m.id,gridId,d.lidar?.id].join('/');
+    const occupancy=key===occupancyKey ? undefined : follower.occupancy?.() ?? null;
+    occupancyKey=key;
+    return {active:true,v:expired?0:v,w:expired?0:w,remaining:expired?0:remaining,gridId,occupancy,
       reason:expired&&(v||w)?'Waiting for a fresh position':s.reason,target,stamp:s.stamp,
       vision:lastVision,...feed.appearance.diagnostics(),frame:feed.lastFrame,ageMs:s.stamp?age:null,radioAge:current?.age,
       maneuver:s.maneuver,bearingError:s.bearingError,steerError:s.steerError,preferStraight:s.preferStraight,

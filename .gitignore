@@ -16,3 +16,4 @@ __pycache__/
 /wifi-networks.conf
 /backup-*/
 /models/osnet_x1_0.hef
+/lidar_rates.json

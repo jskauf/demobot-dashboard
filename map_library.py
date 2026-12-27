@@ -69,6 +69,8 @@ class MapLibrary:
         self.sweep = None
         self.search_plan = None
         self.wall_restore = False
+        self.freeze_extension = None
+        self.capture_floor = self.restore_floor = None
         self.position_lost = False
         self.position_status = None
 
@@ -136,6 +138,12 @@ class MapLibrary:
         return path
 
     def preview(self, identity):
+        # Localization never verifies its own newly integrated observations.
+        folder = self.directory(identity)
+        raw = folder / 'slam.json'
+        return json.loads((raw if raw.exists() else folder / 'preview.json').read_text())
+
+    def display_preview(self, identity):
         return json.loads((self.directory(identity) / 'preview.json').read_text())
 
     def reference_id(self, identity):
@@ -159,6 +167,17 @@ class MapLibrary:
 
     def reference_preview(self, identity):
         return self.preview(self.reference_id(identity))
+
+    def extension_preview(self, identity):
+        # A pinned ancestor supplies the original frame. Newer saved
+        # revisions supply only independent evidence beyond its footprint.
+        if self.reference_id(identity) == identity:
+            return None
+        directory = self.directory(identity)
+        vetted = directory / 'extension.json'
+        if vetted.is_file():
+            return json.loads(vetted.read_text())
+        return self.preview(identity)
 
     def operation_update(self, **fields):
         with self.condition:
@@ -212,6 +231,11 @@ class MapLibrary:
                 return 409, {'error': 'Search unavailable. Take a fresh scan.'}
             plan = self.search_plan if search else None
             self.search_plan = None
+            options = {}
+            if action == 'save' and identity and self.freeze_extension and self.reference_id(identity) != identity:
+                options['extension'] = self.freeze_extension(identity,self.instance)
+                if options['extension'] is None:
+                    return 409, {'error':'Wait for floor verification before saving'}
             self.operation = {'state': 'working', 'action': action, 'id': identity,
                               'message': 'Saving map' if action == 'save' else 'Matching live LiDAR to the saved map'}
             if action == 'load':
@@ -227,7 +251,7 @@ class MapLibrary:
                     if automatic:
                         self.operation['autoLocate'] = True
                     args += (True, None, automatic)
-            threading.Thread(target=self.run, args=args, daemon=True).start()
+            threading.Thread(target=self.run, args=args, kwargs=options, daemon=True).start()
             return 202, dict(self.operation)
 
     def bridge(self, result, instance=None):
@@ -306,6 +330,12 @@ class MapLibrary:
             meta = dict(id=identity, name=name, savedMs=round(time.time()*1000), backup=backup, pose=final['pose'])
             if replaces:
                 meta['replaces'] = replaces
+            if self.capture_floor:
+                current, edits = self.capture_floor(tile)
+                if edits is not None:
+                    self.write_json(path / 'slam.json', tile)
+                    self.write_json(path / 'observations.json', edits)
+                    tile = current
             self.write_json(path / 'preview.json', tile)
             self.write_json(path / 'meta.json', meta)
             return path, final['pose']
@@ -420,13 +450,6 @@ class MapLibrary:
                 live = prepare_map(handoff['tile'] if handoff else tile)
             except ValueError as exc:
                 raise NeedsSeed('Not enough live map detail') from exc
-        seed = align_grids(prepared, live, reference_pose, deadline)
-        def surround():
-            from map_alignment import confirm_surround
-            evidence = confirm_surround(prepared,live,reference_pose,seed,next_frame,
-                                        deadline,instance,odom)
-            check(self.snapshot()[1],time.time()*1000)
-            return evidence.pose,evidence
         if handoff and handoff.get('parked_scans'):
             # Only a recent same-boot, parked, independent map can cross a
             # restart. Check continuity on raw frames before matching again.
@@ -439,6 +462,36 @@ class MapLibrary:
                 scan,geometry=next_frame()
                 if not same_scene(old,scan,geometry):
                     raise NeedsSeed('View changed during restart')
+        # A full turn after a clean restart creates a second, independently
+        # observed occupancy grid. It may disambiguate duplicated corridors
+        # in an extended floor. Never match a graph against its own map.
+        identity = self.operation.get('id')
+        if (not self.active_id and (not self.recovery.exists() or (handoff and handoff.get('parked_scans'))) and not viewpoint
+                and identity and self.selected_id==identity and
+                (not handoff or handoff.get('parked_scans'))):
+            base_id = self.reference_id(identity)
+            if base_id != identity:
+                from floor_consensus import resolve
+                try:
+                    independent = prepare_map(tile) if completed and completed.views else live
+                    reference = prepare_map(self.preview(base_id))
+                    self.operation_update(message='Checking both floor revisions…')
+                    result = resolve(reference,prepared,independent,reference_pose,next_frame,
+                                     deadline,instance,odom)
+                    check(self.snapshot()[1],time.time()*1000)
+                    return result
+                except AlignmentInvalidated:
+                    raise
+                except (NeedsSeed,ValueError) as exc:
+                    print('Independent floor check inconclusive:',exc,flush=True)
+        seed = align_grids(prepared, live, reference_pose, deadline)
+        def surround():
+            from map_alignment import confirm_surround
+            evidence = confirm_surround(prepared,live,reference_pose,seed,next_frame,
+                                        deadline,instance,odom)
+            check(self.snapshot()[1],time.time()*1000)
+            return evidence.pose,evidence
+        if handoff and handoff.get('parked_scans'):
             return surround()
         if handoff:
             # Odometry can reset across restarts. A fresh, unseeded search
@@ -820,6 +873,8 @@ class MapLibrary:
         from map_matching import match_scan
         from map_alignment import WallMatch, DenseMatch, dense_restore_support, SurroundMatch, check_wall_pose
         from map_alignment import ParkedResume, parked_resume_support
+        from floor_consensus import FloorMatch
+        consensus = isinstance(sweep_match, FloorMatch)
         resume = isinstance(sweep_match, ParkedResume)
         surround = isinstance(sweep_match, SurroundMatch)
         dense_only = isinstance(sweep_match, DenseMatch)
@@ -839,8 +894,11 @@ class MapLibrary:
                     reason = self.parked('load')
                     if reason:
                         raise RuntimeError(reason)
+            # Parse before asking ROS to replace the graph. Install the
+            # corresponding evidence in the same epoch switch, even on rollback.
+            install = self.restore_floor(path) if self.restore_floor else self.invalidate
             self.ros('load', path, candidate)
-            self.invalidate()
+            install()
             after = round(time.time()*1000)
             if self.wall_restore:
                 self.verify_walls(prepared, sweep_match, after, restored=True)
@@ -869,12 +927,30 @@ class MapLibrary:
             if (not tile or not pose.get('wheels_online') or min(times) <= after or
                     any(abs(last_ms-t)>750 for t in times) or not nearby(candidate, reported, .35, .35)):
                 matches = global_checks = resume_globals = 0
+                supported.clear()
                 resume_checks.clear()
                 high_res.clear()
                 supported.clear()
                 continue
             if before is not None and not nearby(before, pose.get('odom_pose'), .03, .04):
                 raise AlignmentInvalidated('Robot moved during map restoration')
+            if consensus:
+                # Verify the actual ROS result and the frozen candidate with
+                # six additional consecutive raw scans from after graph load.
+                if (time.monotonic()-sweep_match.finished > 30 or
+                        not nearby(sweep_match.odometry,pose.get('odom_pose'),.03,.04)):
+                    raise AlignmentInvalidated('Surrounding wall evidence expired')
+                if (sweep_match.verify_transform(prepared,scan,geometry,reported) and
+                        sweep_match.corroborates(prepared,scan,geometry,candidate)):
+                    if supported and not nearby(supported[0],reported,.01,.01):
+                        supported.clear()
+                    supported.append(list(reported))
+                    if len(supported)>=6:
+                        print('Verified ROS pose in both revisions',reported,flush=True)
+                        return
+                else:
+                    supported.clear()
+                continue
             if active_grid is not None:
                 # A trusted older map may resolve a duplicate corridor. Its
                 # coordinates must still agree with the actual graph we loaded.
@@ -986,11 +1062,15 @@ class MapLibrary:
               'best paired', best_support, 'reported', reported, 'candidate', candidate, flush=True)
         raise RuntimeError('Restored pose could not be verified with fresh LiDAR and map transforms')
 
-    def run(self, action, identity, name, seed, auto_scan=False, search=None, automatic=False, *, correction=None):
+    def run(self, action, identity, name, seed, auto_scan=False, search=None, automatic=False, *, correction=None, extension=None):
         try:
             if action == 'save':
                 path, _ = self.save(name, replaces=identity)
                 try:
+                    if extension is not None:
+                        from adaptive_floor import vetted_preview
+                        self.write_json(path/'extension.json',
+                                        vetted_preview(self.preview(path.name), *extension))
                     with self.condition:
                         if self.unverified or (identity and self.active_id != identity):
                             raise RuntimeError('Map changed during save')

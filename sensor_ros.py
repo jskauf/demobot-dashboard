@@ -7,6 +7,7 @@ import time
 from urllib.request import Request, urlopen
 
 import rclpy
+from lidar_rates import MappingSweeps
 from rclpy.node import Node
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -37,6 +38,9 @@ class DemoBotSensors(Node):
         }
         self.slam_scan = self.create_publisher(LaserScan, '/demobot/slam_scan', qos_profile_sensor_data)
         self.seen = {}
+        self.mapping_sweeps = MappingSweeps()
+        self.parked_anchor = None
+        self.dense_scans = self.filled = self.scan_count = 0
         self.last_heartbeat = 0
         self.revision = 0
         # Independent callback groups, one request in flight per source.
@@ -70,7 +74,7 @@ class DemoBotSensors(Node):
         except (OSError, ValueError, TypeError):
             pass
 
-    def publish_scan(self, scan, wall_restore=False):
+    def publish_scan(self, scan, wall_restore=False, steady=None):
         message = LaserScan()
         bins = 720
         message.angle_min = -math.pi
@@ -101,6 +105,25 @@ class DemoBotSensors(Node):
 
         # The normal scan topic and the dashboard always retain every return.
         # During a parked graph load, localize using the same walls as the matcher.
+        anchor = self.parked_anchor
+        still = bool(steady and anchor and anchor[0]==steady[0] and not wall_restore and
+                     0<=time.time()-scan['stamp']<.20 and
+                     math.dist(anchor[1:3], steady[1:3])<=.005 and
+                     abs(math.remainder(anchor[3]-steady[3],math.tau))<=.005)
+        if not still:
+            self.parked_anchor = steady
+        extra = self.mapping_sweeps.update(scan,message.ranges,still)
+        self.scan_count += 1
+        if extra:
+            self.dense_scans += 1
+            self.filled += len(extra)
+            from copy import deepcopy
+            message = deepcopy(message)
+            for i,r in extra.items():
+                message.ranges[i] = r
+        if self.scan_count == 100:
+            self.get_logger().info(f'LiDAR mapping: {self.dense_scans}/100 dense, {self.filled} filled bins')
+            self.dense_scans = self.filled = self.scan_count = 0
         if wall_restore:
             from copy import deepcopy
             message = deepcopy(message)
@@ -133,7 +156,7 @@ class DemoBotSensors(Node):
                     self.last_heartbeat = now
             lidar = data['lidar']
             if lidar['id'] and lidar['id'] != self.seen.get('lidar'):
-                self.publish_scan(lidar, data.get('slam_wall_restore') is True)
+                self.publish_scan(lidar, data.get('slam_wall_restore') is True, data.get('steady'))
             for channel, reading in data['ultrasonic'].items():
                 if (reading['id'] and reading['state'] != 'unavailable'
                         and reading['id'] != self.seen.get(f'ultrasonic_{channel}')):

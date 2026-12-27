@@ -1,0 +1,20 @@
+[Unit]
+Description=Save changes to the verified BotBox floor when parked
+After=demobot-dashboard.service
+PartOf=demobot-dashboard.service
+
+[Service]
+User=demobot
+Group=demobot
+WorkingDirectory=/home/demobot/demobot-dashboard
+ExecStart=/usr/bin/python3 -Bu map_autosave.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/demobot/demobot-maps/library
+UMask=0077
+
+[Install]
+WantedBy=demobot-dashboard.service

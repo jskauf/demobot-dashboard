@@ -13,6 +13,7 @@ from pathlib import Path
 
 FOLLOW_HZ = 40
 FOLLOW_PERIOD_MS = 1000 // FOLLOW_HZ
+MAX_REPLY_BYTES = 1024 * 1024
 
 def mono():
     return time.monotonic_ns() // 1_000_000
@@ -106,6 +107,7 @@ class FollowService:
         self.snapshot, self.interlock, self.camera = snapshot, interlock, camera
         self.latest_grid = latest_grid
         self.session = None
+        self.occupancy = None  # Private, replace-only snapshot outside debug events.
         self.state = dict(active=False, reason='Ready')
         self.events = deque(maxlen=60 * FOLLOW_HZ)
         self.used = deque(maxlen=64)
@@ -122,6 +124,7 @@ class FollowService:
 
     def stop(self, why='Following stopped'):
         with self.lock:
+            self.occupancy = None
             s, self.session = self.session, None
             if s is None:
                 return
@@ -169,6 +172,7 @@ class FollowService:
             s['beat']=data['beat']
             s['expires']=mono()+max(0,450-max(0,wall()-data['sent']))
             if s['enabled']!=data['focused']:
+                self.occupancy = None
                 s['generation']+=1
                 s['after']=wall()
                 s['enabled']=data['focused']
@@ -206,6 +210,7 @@ class FollowService:
         if code!=200 or not result.get('mine'):
             return 409,{'error':'Drive did not grant Follow control'}
         s['expires']=mono()+450
+        self.occupancy=None
         self.session=s
         self.state=dict(active=True,reason='Looking for tag wearer')
         self.camera.enable(True)
@@ -224,9 +229,29 @@ class FollowService:
 
     @staticmethod
     def _read_reply(worker,timeout):
-        if not select.select([worker.stdout],[],[],timeout)[0]:
-            raise TimeoutError('Follow worker delayed')
-        return json.loads(worker.stdout.readline(16384))
+        # Wait for each chunk against the original deadline. A late recheck
+        # can resume a partial line, and no reply can grow without bound.
+        deadline = time.monotonic() + timeout
+        if not hasattr(worker, '_reply_buffer'):
+            worker._reply_buffer = bytearray()
+        data = worker._reply_buffer
+        start = 0
+        while True:
+            end = data.find(b'\n', start)
+            if end >= 0:
+                line = data[:end]
+                del data[:end+1]
+                return json.loads(line)
+            if len(data) >= MAX_REPLY_BYTES:
+                raise ValueError('Oversized Follow worker reply')
+            left = timeout if not start else deadline - time.monotonic()
+            if left <= 0 or not select.select([worker.stdout],[],[],left)[0]:
+                raise TimeoutError('Follow worker delayed')
+            start = len(data)
+            chunk = worker.stdout.read1(min(65536, MAX_REPLY_BYTES-start))
+            if not chunk:
+                raise ValueError('Incomplete Follow worker reply')
+            data.extend(chunk)
 
     def _run(self,s,node):
         worker=None
@@ -276,6 +301,8 @@ class FollowService:
                 packet.update(mono=start,seq=seq,enabled=enabled,after=s['after'],generation=generation,
                               spacing=s['spacing'],height=s['height'],camera=camera,dispatch=dispatch)
                 out=self._exchange(worker,packet,.24)
+                new_frame='occupancy' in out
+                frame=out.pop('occupancy', None)
                 if out.get('seq')!=seq or not out.get('active'):
                     why=out.get('reason') or 'Follow controller stopped'
                     break
@@ -353,6 +380,8 @@ class FollowService:
                     # reason tracks the current condition on every decision.
                     hold_trigger=None if (v or w) else (hold_trigger or out['reason'])
                     out['holdTrigger']=hold_trigger
+                    if new_frame:
+                        self.occupancy=frame if enabled and isinstance(frame,dict) else None
                     self.state=dict(active=True,control_hz=FOLLOW_HZ,reason=out['reason'],target=out.get('target'),gridId=dispatch_grid,
                                     holdTrigger=hold_trigger,
                                     stamp=out.get('stamp'),vision=out.get('vision'),time=wall())

@@ -57,6 +57,7 @@ class RouteService:
         self.root = root
         self.lock = lock
         self.proc = None
+        self.occupancy = None  # Replace-only worker snapshot, never part of public status.
         self.instance = secrets.token_hex(16)
         self.standby = None
         self.token = ''
@@ -180,6 +181,7 @@ class RouteService:
                 self.standby = None
             except OSError:
                 return 503, {'error': 'Onboard waypoint runtime unavailable'}
+            self.occupancy = None
             self.proc = proc
             self.owner = data['id']
             self.pin = data['pin']
@@ -215,6 +217,7 @@ class RouteService:
 
     def stop(self, reason, *, block_zero=False):
         with self.lock:
+            self.occupancy = None
             proc = self.proc
             if proc is not None:
                 # After a manual takeover even a late zero from the route could override the arrows.
@@ -254,7 +257,11 @@ class RouteService:
                         if k in data:
                             self.state[k] = data[k]
                     if not self.state['running']:
+                        self.occupancy = None
                         self.state.update(motion='stopped', velocity=[0, 0])
+                    elif 'occupancy' in data:
+                        frame = data['occupancy']
+                        self.occupancy = frame if isinstance(frame, dict) else None
                     self.event()
         except (OSError, ValueError):
             with self.lock:
@@ -266,6 +273,7 @@ class RouteService:
             proc.wait()
             with self.lock:
                 if self.proc is proc:
+                    self.occupancy = None
                     if self.state['running']:
                         self.state.update(running=False, reason='Waypoint runtime exited', motion='stopped', velocity=[0, 0])
                         self.event()

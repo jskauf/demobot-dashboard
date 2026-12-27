@@ -176,3 +176,35 @@ class DriftReview:
                           shift=math.dist(q[:2], frame.pose[:2]),
                           yaw=math.degrees(math.remainder(q[2] - frame.pose[2], math.tau)))
             self.cancel_search()
+
+
+def at_scan_time(packet, history, stamp):
+    """Interpolate only within a continuous, same-session TF sample pair.
+
+    Keep the newest status flags and receipt time. No extrapolation, and
+    never substitute historical data for a missing or delayed current pose.
+    """
+    target = stamp * 1000
+    latest = packet.get('pose_stamp_ms')
+    if (not latest or not 0 <= latest-target <= 200 or
+            latest != packet.get('odom_stamp_ms') or not packet.get('wheels_online') or
+            not valid_pose(packet.get('pose')) or not valid_pose(packet.get('odom_pose'))):
+        return packet
+    for a,b in zip(reversed(history[:-1]),reversed(history[1:])):
+        ta,tb = a.get('pose_stamp_ms'),b.get('pose_stamp_ms')
+        if not ta or not tb or not ta <= target <= tb:
+            continue
+        if (not 0 < tb-ta <= 110 or any(
+                s['pose_stamp_ms'] != s.get('odom_stamp_ms') or not s.get('wheels_online') or
+                not valid_pose(s.get('pose')) or not valid_pose(s.get('odom_pose')) for s in (a,b))
+                or not nearby(a['odom_pose'],b['odom_pose'],.10,.30)
+                or not nearby(project(a['pose'],a['odom_pose'],b['odom_pose']),b['pose'],.06,.06)):
+            return packet
+        f = (target-ta)/(tb-ta)
+        def blend(u,v):
+            return [u[0]+f*(v[0]-u[0]),u[1]+f*(v[1]-u[1]),
+                    math.remainder(u[2]+f*math.remainder(v[2]-u[2],math.tau),math.tau)]
+        return dict(packet,pose=blend(a['pose'],b['pose']),
+                    odom_pose=blend(a['odom_pose'],b['odom_pose']),
+                    pose_stamp_ms=round(target),odom_stamp_ms=round(target))
+    return packet

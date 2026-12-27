@@ -118,6 +118,34 @@ function createWaypointPlanner() {
     }
     return true;
   }
+  // Bound a circular approach by its chord plus the maximum bow away
+  // from that chord. Use the entire chassis disk at every point so the
+  // outside rear corner, braking distance and both pose frames fit too.
+  function arcClear(from, to, radius, live, memory) {
+    const {width,height,step,free,origin}=map;
+    if (!free || free.length!==width*height || !(step>=.0099 && step<=.2) ||
+        !origin?.every(Number.isFinite) || !(radius>0 && radius<=1)) return false;
+    const [ax,ay]=gridPoint(from), [bx,by]=gridPoint(to);
+    const dx=bx-ax, dy=by-ay, square=dx*dx+dy*dy;
+    if (!(square>0 && square<=256*256)) return false;
+    function touches(x,y,r) {
+      x-=ax; y-=ay;
+      const t=Math.max(0,Math.min(1,(x*dx+y*dy)/square));
+      return (x-t*dx)**2+(y-t*dy)**2<=r*r;
+    }
+    // Include the entire cell, even if just a corner touches the sweep.
+    const r=radius/step+Math.SQRT1_2;
+    const x0=Math.floor(Math.min(ax,bx)-r), x1=Math.floor(Math.max(ax,bx)+r);
+    const y0=Math.floor(Math.min(ay,by)-r), y1=Math.floor(Math.max(ay,by)+r);
+    if (x0<0 || y0<0 || x1>=width || y1>=height) return false;
+    for (let y=y0;y<=y1;y++) for (let x=x0;x<=x1;x++)
+      if (free[y*width+x]!==1 && touches(x+.5,y+.5,r)) return false;
+    for (const hits of [live,memory]) for (const hit of hits) {
+      const [x,y]=gridPoint(hit), extra=hit[2]??0;
+      if (![x,y,extra].every(Number.isFinite) || extra<0 || touches(x,y,(radius+extra)/step)) return false;
+    }
+    return true;
+  }
   function plan(request, checkStraightOnly = false) {
     const { width: w, height: h, step } = map;
     const radius = request.radius / step;
@@ -630,7 +658,7 @@ function createWaypointPlanner() {
     }
     return { legs, straight, pivotOrigin, usedDetail, ...(correction ? {correction} : {}), adjusted };
   }
-  return {prepare, plan: request => plan(request), checkStraight: request => plan(request, true),
+  return {prepare, arcClear, plan: request => plan(request), checkStraight: request => plan(request, true),
     checkPivot: request => plan(request,'pivot'),
     checkCorrection: request => plan(request, 'correction'),
     checkExit: request => plan(request, 'exit')};
@@ -649,6 +677,34 @@ function robotPoint(x, y, robot) {
     rx + Math.cos(heading) * x - Math.sin(heading) * y,
     ry + Math.sin(heading) * x + Math.cos(heading) * y,
   ];
+}
+
+// Combine the current guards with the Pi's confirmed returns, in the same
+// map frame as the SLAM grid. Never promote a historical cell to a new ray.
+function floorObstacles(data, pose, obstacles) {
+  const m = data.mapping, floor = m?.floor, odom = m?.odom_pose;
+  if (!floor || !pose || !odom || !m.wheels_online || m.reset?.pending ||
+      floor.ticket !== m.reset?.ticket || !Array.isArray(floor.points) ||
+      !(floor.scanId>0 && floor.scanId<=data.lidar?.id) ||
+      !(data.clock_ms-floor.stampMs>=-20 && data.clock_ms-floor.stampMs<=300)) return;
+  const h=pose[2]-odom[2], c=Math.cos(h), s=Math.sin(h);
+  for (const [x,y] of floor.points) {
+    const dx=x-odom[0],dy=y-odom[1];
+    if (Number.isFinite(dx) && Number.isFinite(dy))
+      obstacles.push([pose[0]+c*dx-s*dy,pose[1]+s*dx+c*dy,0,'Observed']);
+  }
+}
+
+// Browser previews and the black marks use one set of points. While driving
+// the worker's actual decision frame wins, including its blind-sector memory.
+function navigationView(data, current) {
+  const m=data.mapping, frame=data.navigation;
+  if (!m?.pose || m.reset?.pending || !m.wheels_online) return {obstacles:[],remembered:[]};
+  if (frame && frame.ticket===m.reset?.ticket && frame.scanId>0 && frame.scanId<=data.lidar?.id &&
+      frame.mapId>0 && frame.mapId<=m.id && data.clock_ms-frame.stampMs>=-20 &&
+      data.clock_ms-frame.stampMs<=400 && Array.isArray(frame.obstacles) && Array.isArray(frame.remembered))
+    return frame;
+  return {obstacles:current,remembered:[]};
 }
 
 function projectScan(data, layout, pose) {
@@ -673,6 +729,7 @@ function projectScan(data, layout, pose) {
     if (range <= 6) bodyHits.push([x, y]);
     if (pose && range < 2.5) obstacles.push([...robotPoint(x, y, pose), 0, 'LiDAR']);
   }
+  floorObstacles(data,pose,obstacles);
   return {scan, polar, bodyHits, obstacles};
 }
 
@@ -777,6 +834,30 @@ const followResponse = Object.freeze({
 
 const followTurnMax = followResponse.turnRPM / (followResponse.mediumRPM * followResponse.turnGain);
 
+// Fade the forward component before the first approach boundary. The side
+// offset can be the binding constraint even at a small camera angle.
+function approachEnvelope(observedAngle, floorAngle, observedError, error, range) {
+  const bearing = Math.max(Math.abs(observedAngle), Math.abs(floorAngle));
+  const camera = Math.max(Math.abs(observedError), Math.abs(error));
+  const lateral = Math.max(Math.abs(range*Math.sin(observedAngle)), Math.abs(range*Math.sin(floorAngle)));
+  const load = Math.max(bearing/.35, camera/.36, lateral/.72);
+  return {allowed: bearing < .35 && camera < .36 && lateral < .72, load};
+}
+
+function smoothFraction(x) {
+  const t = Math.max(0, Math.min(1, x));
+  return t*t*(3-2*t);
+}
+
+function blendSpeed(load, budget, aim) {
+  // Use the existing start/continue hysteresis band to ease into a hold.
+  // Keep the last straight crawl measurable by integer-RPM wheel feedback.
+  const crawl = 2 / followResponse.mediumRPM;
+  const nearCap = crawl + (.52-crawl)*smoothFraction((budget-.17)/(.32-.17));
+  const angleCap = .52*smoothFraction((1-load)/.80);
+  return Math.min(Math.max(aim ? 0 : crawl,angleCap),nearCap);
+}
+
 function createRouteController({requestPlan, directOnly = false, now = () => performance.now(), wallClock = () => Date.now()}) {
   let running = false, goals = [], legs = [], nextGoal = 0, loopToStart = false, startPose = null, routeLevel = 0;
   let sensorData = null, layout = null, pose = null, bodyHits = [], obstacles = [], resetTicket = null;
@@ -796,7 +877,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let voiceMotion = null;
   const detourHits = new Map();
   const memoryCell = .08;
-  let lastFollowScan = null;
+  let lastMemoryScan = null;
   const routeTargets = () => loopToStart && startPose ? [...goals, startPose] : goals;
   function stopRoute(reason) {
     if (!running) return;
@@ -819,7 +900,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     lastProgress = pausedProgress = null;
     lastMotionWall = brakeWall = null;
     detourHits.clear();
-    lastFollowScan = null;
+    lastMemoryScan = null;
     mapId = null;
     invalidateRoute();
   }
@@ -866,7 +947,12 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     lastHealthyAt = now();
     lastProgress = pausedProgress = recoveryScan = recoveryPose = null;
     needsPoseRecovery = false;
-    if (!directOnly) detourHits.clear();
+    if (!directOnly) {
+      detourHits.clear();
+      lastMemoryScan = null;
+      // The runner installs its initial telemetry before starting the route.
+      if (!voiceMove && pose) rememberObstacles(updatedAt);
+    }
     // Only the onboard runner supplies previous, measured returns. Keep them
     // through the first approach, even when they are in a wheel blind spot.
     for (const point of params.priorHits || []) {
@@ -884,12 +970,12 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     planRoute();
   }
   const verifier = createWaypointPlanner();
-  function freshCorrectionData() {
+  function freshCorrectionData(requireGrid = true) {
     const m = sensorData?.mapping, rpm = sensorData?.drive?.rpm, t = wallClock();
     return !directOnly && routeLevel === 0 && !aligningStart && !exitRequired &&
       Array.isArray(rpm) && rpm.length === 2 && rpm.every(v => Number.isFinite(v) && Math.abs(v)<=14) &&
       Math.abs(rpm[0]-rpm[1]) <= 8 &&
-      m?.id === mapId && m?.odom_pose?.length === 3 && m.odom_pose.every(Number.isFinite) &&
+      (!requireGrid || m?.id === mapId) && m?.odom_pose?.length === 3 && m.odom_pose.every(Number.isFinite) &&
       [m.pose_stamp_ms, m.odom_stamp_ms, sensorData.lidar?.stamp*1000].every(stamp =>
         Number.isFinite(stamp) && t-stamp >= -30 && t-stamp <= 300) &&
       Number.isFinite(m.wheel_stamp_ms) && t-m.wheel_stamp_ms >= -30 && t-m.wheel_stamp_ms < 800;
@@ -902,6 +988,85 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const remembered = Array.from(detourHits.values(),hit => hit.point);
     verifier.prepare(grid,true);
     return verifier.checkCorrection({pose,goals:[target],footprint:layout.footprint,radius,obstacles,remembered});
+  }
+  // Compare map poses at the same wheel position, including heading wrap.
+  function frameShift(ref, odom) {
+    const rot=ref.pose[2]-ref.odom[2], c=Math.cos(rot), s=Math.sin(rot);
+    const dx=odom[0]-ref.odom[0], dy=odom[1]-ref.odom[1];
+    return {meters:Math.hypot(pose[0]-ref.pose[0]-c*dx+s*dy, pose[1]-ref.pose[1]-s*dx-c*dy),
+      radians:Math.abs(angleDiff(pose[2],odom[2]+rot))};
+  }
+  function rollingCorrection(target,angle,homeHeading=null) {
+    const prev=lastProgress, arc=prev?.arc, tick=now(), m=sensorData.mapping;
+    const home=homeHeading!==null;
+    // Only continue a moving, direct Slow leg to the very same waypoint.
+    // Never start from rest, turn a constrained exit, or cut a planned corner.
+    if (prev?.waypoint!==nextGoal || !prev.odom || !straightLeg || !pivotOrigin ||
+        legs[0]?.length!==1 || (home ? distance(target,startPose)>.030001 : distance(target,goals[nextGoal])>1e-6) ||
+        usedDetail || !grid || (grid.id!==undefined && grid.id!==mapId) ||
+        !Number.isSafeInteger(m.id) || tick-plannedAt>350 || tick-prev.at>150 ||
+        !freshCorrectionData(false) || !pose.every(Number.isFinite) ||
+        prev.odom.length!==3 || !prev.odom.every(Number.isFinite) || Math.abs(m.pose_stamp_ms-m.odom_stamp_ms)>50 ||
+        !(Math.abs(prev.poseStamp-prev.odomStamp)<=50) || m.pose_stamp_ms<prev.poseStamp ||
+        m.odom_stamp_ms<prev.odomStamp || distance(m.odom_pose,prev.odom)>.03 ||
+        Math.abs(angleDiff(m.odom_pose[2],prev.odom[2]))>.06 ||
+        !(Math.abs(wallClock()-sensorData.drive.rpm_stamp_ms)<=250) ||
+        !sensorData.drive.rpm.every(r=>r>0) || sensorData.ultrasonic_stop) return null;
+    const d=distance(pose,target), e=Math.abs(angle);
+    if (!home && !(d>=.30 && d<=2.5 && e<=.16)) return null;
+    const matched=m.id===mapId && !awaitingReplan;
+    const change=frameShift(prev,m.odom_pose);
+    if (!arc && (!matched || m.pose_stamp_ms===prev.poseStamp)) return null;
+    if (arc || home) {
+      if (change.meters>.03 || change.radians>.03) return null;
+    } else if (change.meters<.01 && change.radians<.01) return null;
+    // An already checked arc can span a short background grid load only
+    // on a stable transform. Never initiate or accelerate on an old grid.
+    if (!matched) {
+      // Limit the whole handoff (not each tick) to 3 cm of the already
+      // checked braking reserve. A second frame change requires a new plan.
+      if (!arc || tick-arc.verified.at>250 || m.id<mapId || m.id<arc.latest ||
+          (m.id!==mapId && mapId!==arc.grid) || distance(m.odom_pose,arc.verified.odom)>.03) return null;
+      const drift=frameShift(arc.verified,m.odom_pose);
+      if (drift.meters>.01 || drift.radians>.01) return null;
+    }
+    const anchor=arc?.anchor ?? {pose:prev.pose,odom:prev.odom};
+    const shift=frameShift(anchor,m.odom_pose);
+    if (!(shift.meters<=.20 && shift.radians<=.06)) return null;
+    const gain=layout.turn_gain ?? followResponse.turnGain, track=layout.wheel_track_m;
+    if (!(gain>0 && track>0)) return null;
+    const cap=matched ? .58 : Math.min(.58,arc.v);
+    let v,w,bow;
+    if (home) {
+      // Aim through the inner 3 cm of the arrival disk. Close to Home,
+      // the bearing to its exact center is very sensitive to map noise.
+      // Only steer toward the parking heading if that reduces the miss.
+      const along=forwardDelta(pose,startPose);
+      const side=(startPose[1]-pose[1])*Math.cos(pose[2])-(startPose[0]-pose[0])*Math.sin(pose[2]);
+      if (!(along>.02 && Math.abs(side)<=.03)) return null;
+      v=Math.min(cap,Math.max(.22,along*1.9));
+      w=homeHeading*side>0 ? -Math.sign(homeHeading)*Math.min(.075,1.7*Math.abs(homeHeading),v*.12/gain) : 0;
+      target=robotPoint(along,0,pose);
+      // Bound lateral departure from the current heading over the whole
+      // approach at the maximum commanded curvature (2 * .12 / track).
+      bow=.03+.12*along*along/track;
+    } else {
+      // Pure pursuit curvature is 2 sin(error) / distance.
+      const factor=track*Math.sin(angle)/d;
+      if (!(Math.abs(factor)<=.14)) return null;
+      v=Math.min(cap,d*1.9);
+      w=-v*factor/gain;
+      bow=d*.5*Math.tan(e*.5);
+    }
+    if (!(Math.abs(w)<=.15) || (!matched && (w*arc.w<0 || Math.abs(w)>Math.abs(arc.w)+.01))) return null;
+    const frameMargin=shift.meters+2*distance(pose,target)*Math.sin(shift.radians*.5);
+    const radius=Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055+.13+bow+frameMargin;
+    const memory=[];
+    for (const hit of detourHits.values()) if (hit.expires>tick) memory.push(hit.point);
+    verifier.prepare(grid,true);
+    if (!verifier.arcClear(pose,target,radius,bodyHits.map(([x,y])=>robotPoint(x,y,pose)),memory)) return null;
+    const verified=matched ? {at:tick,pose:pose.slice(),odom:m.odom_pose.slice()} : arc.verified;
+    return {v,w,anchor,verified,latest:m.id,grid:mapId};
   }
   function recheckExit(target) {
     if (!grid?.free || grid.free.length !== grid.width * grid.height ||
@@ -978,7 +1143,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     bodyHits = hits.bodyHits;
     obstacles = hits.obstacles;
     observation++;
-    if (directOnly && pose) rememberObstacles(updatedAt,hits.polar);
+    // Observe each revolution, even while the planner worker is busy.
+    if (pose && (directOnly || (running && !voiceMove))) rememberObstacles(updatedAt,hits.polar);
     planRoute();
   }
   function invalidateRoute() {
@@ -997,13 +1163,15 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   // return still blocks immediately, including while moving or braking.
   function freeSpaceEvidence(polar) {
     const {lidar,drive,mapping:m} = sensorData;
-    const stamp=lidar.stamp*1000, prev=lastFollowScan, clock=wallClock();
-    lastFollowScan={id:lidar.id,stamp,pose:pose.slice(),time:m.pose_stamp_ms,ticket:resetTicket};
+    const stamp=lidar.stamp*1000, prev=lastMemoryScan, clock=wallClock();
+    const stationary = drive?.rpm?.length===2 && drive.rpm.every(r=>r===0) &&
+      clock-drive.rpm_stamp_ms>=0 && clock-drive.rpm_stamp_ms<=220;
+    lastMemoryScan={id:lidar.id,stamp,pose:pose.slice(),time:m.pose_stamp_ms,ticket:resetTicket,stationary};
     if (!prev || !detourHits.size || !polar || sensingIssue() || m.reset?.pending ||
         prev.ticket!==resetTicket || stamp-prev.stamp<55 || stamp-prev.stamp>180 ||
         clock-stamp<0 || clock-stamp>220 || !(m.pose_stamp_ms>prev.time) ||
-        !(drive.rpm?.length===2 && drive.rpm.every(r=>r===0)) ||
-        !(clock-drive.rpm_stamp_ms>=0 && clock-drive.rpm_stamp_ms<=220) ||
+        !stationary || (!directOnly && (!prev.stationary || exitRequired || holdReason ||
+          !pose.every(Number.isFinite) || !prev.pose.every(Number.isFinite))) ||
         distance(prev.pose,pose)>.015 || Math.abs(angleDiff(prev.pose[2],pose[2]))>.025) return null;
 
     // Scan timestamps refer to revolution midpoint. Interpolate the nearby
@@ -1023,7 +1191,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       if (!Number.isFinite(angle)) continue;
       const a=wrap(angle);
       const good=valid.get(angle)===r && Number.isFinite(r) && r>=.12 && r<=12 &&
-        (q===undefined || (Number.isFinite(q) && q>0)) &&
+        ((directOnly && q===undefined) || (Number.isFinite(q) && q>0)) &&
         !laser.wheel_masks_deg.some(([lo,hi])=>(a+360)%360>=lo && (a+360)%360<=hi);
       rays.push([a,good?r:0]);
     }
@@ -1050,24 +1218,35 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return false;
     };
   }
+  function transientHit(point, at) {
+    // Keep local waypoint hits through a blind sector, even on a long hold.
+    // Outside the rolling window the original six-second reserve still applies.
+    const until = at + 6000;
+    return directOnly || voiceMove ? {point, expires:until} :
+      {point, expires:Infinity, forgetOutsideAfter:until, stamp:sensorData.lidar.stamp};
+  }
   function rememberObstacles(at,polar) {
-    for (const [cell, hit] of detourHits) if (hit.expires < at && !exitRequired) detourHits.delete(cell);
-    if (directOnly) {
+    for (const [cell, hit] of detourHits) {
+      if (!exitRequired && (hit.expires < at ||
+          (hit.forgetOutsideAfter < at && distance(hit.point,pose)>1.2 && !sensingIssue())))
+        detourHits.delete(cell);
+    }
+    if (directOnly || !voiceMove) {
       const scan=sensorData.lidar;
-      if (!scan?.id || !Number.isFinite(scan.stamp) || (lastFollowScan &&
-          (scan.id<=lastFollowScan.id || scan.stamp*1000<=lastFollowScan.stamp))) return;
+      if (!Number.isSafeInteger(scan?.id) || scan.id<=0 || !Number.isFinite(scan.stamp) || (lastMemoryScan &&
+          (scan.id<=lastMemoryScan.id || scan.stamp*1000<=lastMemoryScan.stamp))) return;
       const clears=freeSpaceEvidence(polar);
       for (const [cell,hit] of detourHits) {
-        if (hit.point[3]!=='LiDAR' || hit.point[2] || cell.startsWith('prior:')) continue;
+        if (hit.point[3]!=='LiDAR' || (directOnly && hit.point[2]) || cell.startsWith('prior:')) continue;
         hit.clearScans=clears?.(hit.point) ? (hit.clearScans||0)+1 : 0;
         if (hit.clearScans>=3) detourHits.delete(cell);
       }
     }
     for (const point of obstacles) {
-      if (distance(point, pose) > 1.2) continue;
+      if (point[3] !== 'LiDAR' || distance(point, pose) > 1.2) continue;
       const cell = point.slice(0, 2).map(value => Math.round(value / memoryCell)).join(',');
       if (detourHits.get(cell)?.point[2]) continue;
-      detourHits.set(cell, {point, expires: at + 6000});
+      detourHits.set(cell, transientHit(point,at));
     }
   }
   function planRoute() {
@@ -1090,7 +1269,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     pending = true;
     planningAt = now();
     requestedObservation = observation;
-    if (!directOnly) rememberObstacles(planningAt);
+    if (!directOnly && voiceMove) rememberObstacles(planningAt);
     const radius = Math.max(...layout.footprint.map(([x, y]) => Math.hypot(x, y))) + 0.055;
     requestPlan({
       directOnly, generation, exitRequired, allowCorrection:freshCorrectionData(),
@@ -1205,7 +1384,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         (!state.requiresWheels || state.wheelMotion)) resetProgress(state);
     lastProgress = null;
   }
-  function checkedMotion(v, w) {
+  function checkedMotion(v, w, arc = null) {
     const tick = now();
     const m = sensorData.mapping;
     // A delayed pose can arrive during braking. Count real forward progress
@@ -1251,6 +1430,11 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       state.elapsed += tick - lastProgress.at;
       if (previousMode === 'turning') {
         state.amount += angleDiff(measured[2], previous[2]) * lastProgress.direction;
+      } else if (arc || lastProgress.arc) {
+        // A frame correction is neither wheel travel nor a loss of progress.
+        // Do not let repeated pose changes reset the stall watchdog.
+        if (lastProgress.odom && m.odom_pose && m.odom_stamp_ms>lastProgress.odomStamp)
+          state.amount += forwardDelta(lastProgress.odom,m.odom_pose);
       } else {
         state.amount += lastProgress.linearSign * forwardDelta(previous, measured);
       }
@@ -1261,7 +1445,9 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         return null;
       }
     }
-    lastProgress = {at: tick, pose: pose.slice(), ...motionMeasure(v,w),
+    const waypoint = v>0 && !directOnly && !voiceMove && routeLevel===0 && !recapturingStart &&
+      straightLeg && pivotOrigin && !correction && !exitRequired && legs[0]?.length===1 ? nextGoal : null;
+    lastProgress = {at: tick, pose: pose.slice(), ...motionMeasure(v,w),waypoint,arc,
       rpmSample:sensorData.drive.rpm_sample_id, rpmStamp:sensorData.drive.rpm_stamp_ms,
       odom: m.odom_pose?.slice(), odomStamp: m.odom_stamp_ms, poseStamp: m.pose_stamp_ms,
       wheelSample: m.wheel_sample_id};
@@ -1344,17 +1530,35 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // available acceleration sooner when the person moves off center.
     const liveTurn = intent.tag && intent.tracking && kind==='track';
     const absError = Math.abs(intent.error);
-    const effort = liveTurn ? Math.max(.075,followResponse.fineGain*absError+followResponse.extraGain*Math.max(0,absError-followResponse.fineAngle))
+    const minTurn = liveTurn && !limited && intent.blend ? 1/(followResponse.mediumRPM*followResponse.turnGain) : .075;
+    const effort = liveTurn ? Math.max(minTurn,followResponse.fineGain*absError+followResponse.extraGain*Math.max(0,absError-followResponse.fineAngle))
       : kind==='center' && intent.tag && intent.tracking ? Math.max(.075,absError*1.45)
       : Math.max(.16,absError*(intent.tracking ? 1.45 : 1.1));
-    const steer = intent.aim ? -intent.aim*Math.min(shortCurve ? .20 : liveTurn && !limited ? followTurnMax : intent.tracking ? .38 : .24,effort) : 0;
+    let steer = intent.aim ? -intent.aim*Math.min(shortCurve ? .20 : liveTurn && !limited ? followTurnMax : intent.tracking ? .38 : .24,effort) : 0;
     if (kind === 'track' && intent.tracking) {
       if (distance(pose,origin) > .055 || now()-plannedAt > 280) return hold(wait);
       const radius = Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055+.13;
       const obstacle=bodyHits.find(p=>Math.hypot(...p)<radius);
       if (obstacle) { hit(obstacle); return hold('Turn blocked · LiDAR'); }
+      // Reserve wheel speed for the turn we can actually send this tick.
+      // Only a fully checked moving arc can blend the two components.
+      const blend = liveTurn && !limited && intent.blend;
+      let cap = intent.turnCap ?? .52;
+      if (blend && intent.allowApproach && intent.advance >= .17) {
+        const previous = Math.sign(blend.prior) === Math.sign(steer) ? Math.abs(blend.prior) : 0;
+        const rate = Math.abs(steer) < followResponse.fastSteer ? followResponse.fineRise :
+          followResponse.forwardRise / followResponse.turnGain;
+        if (steer) steer = Math.sign(steer)*Math.min(Math.abs(steer),previous+rate*blend.dt);
+        // Unwinding a curve already accelerates the inner wheel. Spend only
+        // the remaining acceleration on forward speed, never defer braking.
+        const change = Math.abs(steer-blend.prior)*followResponse.turnGain;
+        const rise = Math.max(0, 2*followResponse.forwardRise*blend.dt - change);
+        if (blend.speed > 0) cap = Math.min(cap,blend.speed+rise);
+        cap = Math.min(cap,blend.cap);
+      }
       const v = intent.allowApproach && intent.advance >= .17 ?
-        Math.min(shortCurve ? .22 : limited ? .32 : .52, intent.advance, .52-(liveTurn ? followResponse.turnGain : .8)*Math.abs(steer), intent.turnCap ?? .52) : 0;
+        Math.min(shortCurve ? .22 : limited ? .32 : .52, intent.advance, .52-(liveTurn ? followResponse.turnGain : .8)*Math.abs(steer),
+          cap) : 0;
       if (!v && !steer) return hold(wait);
       guardMessage = '';
       return checkedMotion(v,steer);
@@ -1714,6 +1918,28 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       guardMessage = '';
       return turn ? checkedMotion(0,-Math.sign(angle)*.19) : checkedMotion(.30,0);
     }
+    const homeApproach=returning && !aligningStart && !recapturingStart && !atStart &&
+      homeDistance<=.42 && headingReady;
+    const continueArc=lastProgress?.arc && (returning || (Math.abs(angle)>=.025 && distance(pose,corner)>=.30));
+    if (!voiceMove && !exit && (turn || continueArc) && lastProgress?.waypoint===nextGoal &&
+        (!returning || homeApproach || (continueArc && !atStart))) {
+      const arc=returning && !homeApproach ? null : rollingCorrection(corner,angle,homeApproach ? headingError : null);
+      if (arc) {
+        check=homeApproach ? 'verified home approach' : 'verified waypoint arc';
+        correctionAngle=angle*180/Math.PI;
+        guardMessage='';
+        return checkedMotion(arc.v,arc.w,arc);
+      }
+      if (lastProgress.arc) {
+        // Do not swap a revoked curve for an immediate pivot or a previously
+        // authorized straight command. Brake and obtain a new route first.
+        guardMessage='Holding · checking corrected waypoint path';
+        lastProgress=null;
+        invalidateRoute();
+        planRoute();
+        return [0,0];
+      }
+    }
     if (turn && [...detourHits.values()].some(hit => hit.expires > now() &&
         distance(pose,hit.point) <= Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055)) {
       guardMessage = 'Holding · obstacle in turning space';
@@ -1736,10 +1962,23 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // Reserve more forward clearance at higher drive speeds.
     const forwardLimit = [0.42, 0.55, 0.70][routeLevel] ?? 0.42;
     const turnClearance = aligningStart ? Math.max(...layout.footprint.map(p => Math.hypot(...p))) + 0.055 : 0.45;
-    const near = bodyHits.filter(([x, y]) =>
-      exit ? x > 0 && x < forwardLimit && Math.abs(y) < .28 :
-      turn ? Math.hypot(x, y) < turnClearance : x > 0.1 && x < forwardLimit && Math.abs(y) < (straightLeg ? 0.25 : 0.28),
-    );
+    const inLane = (x,y) => x > (exit ? 0 : .1) && x < forwardLimit &&
+      Math.abs(y) < (!exit && straightLeg ? .25 : .28);
+    const near = bodyHits.filter(([x,y]) => turn ? Math.hypot(x,y)<turnClearance : inLane(x,y));
+    // A clear-looking frame can arrive before a planner reply that predates
+    // the hazard. Recheck earlier local hits without refreshing them.
+    if (!voiceMove && !turn && !near.length) {
+      const c = Math.cos(pose[2]), s = Math.sin(pose[2]);
+      for (const {point,stamp} of detourHits.values()) {
+        if (stamp === undefined || stamp === sensorData.lidar.stamp) continue;
+        const dx = point[0]-pose[0], dy = point[1]-pose[1];
+        if (inLane(dx*c+dy*s,dy*c-dx*s)) {
+          guardMessage = 'Holding · checking obstacle ahead';
+          lastProgress = null;
+          return [0,0];
+        }
+      }
+    }
     if (near.length) {
       // Give the planner the same extra forward clearance as the motion guard.
       // Retain close returns briefly as the robot turns through the LiDAR's blind sectors.
@@ -1747,7 +1986,9 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         for (const hit of near) {
           const point = robotPoint(...hit, pose);
           const key = point.map(value => Math.round(value / 0.08)).join(',');
-          detourHits.set(key, {point: [...point, Math.max(forwardLimit, Math.hypot(...hit) + 0.03)], expires: now() + 6000});
+          const inflated = [...point, Math.max(forwardLimit, Math.hypot(...hit) + 0.03)];
+          if (!voiceMove) inflated.push('LiDAR');
+          detourHits.set(key, transientHit(inflated,now()));
         }
         planRoute();
       }
@@ -1774,7 +2015,15 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     return hits.slice(-256);
   }
-  return {start, beginFollowSession, retarget, update, followOutput, confirmFollowOutput, pauseFollowMotion, stoppedAfterMotion, setGridId, acceptPlan, command, stop: stopRoute, nearbyReturns, sensingIssue, status: () => ({
+  function occupancy() {
+    if (!pose || !mapId || !sensorData?.lidar?.stamp || sensorData.mapping?.reset?.pending) return null;
+    const mm = x => Math.round(x*1000)/1000;
+    const pack = ([x,y,r]) => [mm(x),mm(y),mm(r||0)];
+    return {ticket:resetTicket, scanId:sensorData.lidar.id, mapId,
+      stampMs:Math.round(sensorData.lidar.stamp*1000), obstacles:obstacles.map(pack),
+      remembered:Array.from(detourHits.values(),hit=>pack(hit.point))};
+  }
+  return {occupancy, start, beginFollowSession, retarget, update, followOutput, confirmFollowOutput, pauseFollowMotion, stoppedAfterMotion, setGridId, acceptPlan, command, stop: stopRoute, nearbyReturns, sensingIssue, status: () => ({
     running, check, correctionAngle, maneuver:followStep?.kind, reason: guardMessage || planMessage, nextGoal, legs, goals, loopToStart, startPose,
     blocker:guardBlocker??plannedBlocker, stepMeters:followStep?.d, shortCurve:!!followStep?.shortCurve,
     rpmStampMs: sensorData?.drive?.rpm_stamp_ms ?? null,
@@ -1793,13 +2042,309 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   })};
 }
 
+// Presentation only. The persistent grid and its highlights come from SLAM.
+// Compare successive full-resolution SLAM grids in the same world frame.
+// The image starts at the top left, while its origin is at the bottom left.
+// Keep the native cells separate from the planner's conservative reduction.
+function createFloorHistory() {
+  let prev;
+  return (pixels, g, epoch) => {
+    const {width, height, resolution, origin} = g;
+    if (pixels.length !== width*height*4 || !origin || !(resolution > 0)) return null;
+    const old = prev && epoch === prev.epoch && g.id > prev.id &&
+      resolution === prev.resolution && Math.abs(origin[2] - prev.origin[2]) < 1e-6 ? prev : null;
+    let dx = 0, dy = 0;
+    if (old) {
+      const x = (origin[0]-old.origin[0])/resolution, y = (origin[1]-old.origin[1])/resolution;
+      const c = Math.cos(origin[2]), s = Math.sin(origin[2]);
+      dx = Math.round(x*c+y*s);
+      dy = old.height-height-Math.round(y*c-x*s);
+    }
+    const grid = new Uint8Array(width * height);
+    let known = 0, changed = 0;
+    // Bound the cost of painting highlights during large graph optimizations.
+    const marks = [];
+    let stride = 1;
+    for (let y=0; y<height; y++) {
+      const row = y * width, py = y+dy;
+      const compare = old && py>=0 && py<old.height;
+      for (let x=0; x<width; x++) {
+        const i = row+x, red = pixels[i*4];
+        if (red === 18) continue;
+        known++;
+        const state = grid[i] = red>=155 ? 1 : 2;
+        if (!old) continue;
+        const px = x+dx;
+        const before = compare && px>=0 && px<old.width ? old.grid[py*old.width+px] : 0;
+        if (before === state) continue;
+        changed++;
+        // Positive for explored floor, negative for a wall. Unknown cells
+        // simply return to their original dark background in the new image.
+        if ((changed-1)%stride === 0) {
+          if (marks.length === 4096) {
+            // Thin the full extent evenly rather than cutting off the bottom.
+            for (let n=0; n<2048; n++) marks[n] = marks[2*n];
+            marks.length = 2048;
+            stride *= 2;
+          }
+          marks.push(state===1 ? i+1 : -i-1);
+        }
+      }
+    }
+    prev = {grid, epoch, id:g.id, width, height, resolution, origin};
+    return {area:known*resolution*resolution, changed, marks:Int32Array.from(marks)};
+  };
+}
+
+// For the live floor tint, combine neighboring valid returns from two
+// distinct sweeps in odometry space. Do not fill across a masked sector,
+// past a foreground return or through a missing sweep.
+function observedFloor(previous, rays, x, y, stamp) {
+  if (!previous || stamp-previous.stamp>250) return [];
+  const shift = Math.hypot(x-previous.x, y-previous.y);
+  if (shift>.12) return [];
+  const sectors = [];
+  let start = -1;
+  for (let i=0; i<720; i++) if (Number.isFinite(rays[i])) { start=i; break; }
+  if (start<0) return sectors;
+  let a = start;
+  for (let b=a+1; b<=start+720; b++) {
+    if (!Number.isFinite(rays[b%720])) continue;
+    if (b-a<=3) {
+      let prior = Infinity;
+      for (let n=a; n<=b; n++) prior=Math.min(prior,previous.rays[n%720]);
+      const range = Math.min(rays[a%720], rays[b%720], prior-shift, 6)-.1;
+      if (Number.isFinite(prior) && range>.12) {
+        const left=a*Math.PI/360, right=b*Math.PI/360;
+        sectors.push([x+range*Math.cos(left),y+range*Math.sin(left),
+                      x+range*Math.cos(right),y+range*Math.sin(right)]);
+      }
+    }
+    a=b;
+  }
+  return sectors;
+}
+
+// The Pi is the only producer of confirmed cells. A browser retains just the
+// short scan trail and coverage tint, never a private set of black marks.
+function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
+  const history = [], rays = new Float32Array(720);
+  // Bridge the slower optimized graph with actual intervening axle positions.
+  // Keep the head in odometry so a map correction moves it with the robot.
+  const recent = [];
+  let joinedEnd;
+  const keepMs = 450;
+  // Temporary obstacles live in odometry coordinates, never in a SLAM tile.
+  // Each cell gets at most one vote per sweep, even for dense near surfaces.
+  const cells = new Map(), cellSize = .04, confirmMs = 1000, maxGapMs = 350, unseenMs = 1500;
+  let last, scans = [], lastScan = -Infinity, lastId;
+  function reset() {
+    last = null;
+    history.length = 0;
+    recent.length = 0;
+    joinedEnd = undefined;
+    cells.clear();
+    scans = [];
+    lastScan = -Infinity;
+    lastId = undefined;
+  }
+  function scanPose(stamp) {
+    const i = history.findIndex(r => r.t >= stamp);
+    if (i < 0) return null;
+    const b = history[i];
+    if (b.t === stamp) return b.odom;
+    if (!i) return null;
+    const a = history[i - 1], f = (stamp - a.t) / (b.t - a.t);
+    return [a.odom[0] + f * (b.odom[0] - a.odom[0]),
+            a.odom[1] + f * (b.odom[1] - a.odom[1]),
+            a.odom[2] + f * angleDiff(b.odom[2], a.odom[2])];
+  }
+  const bin = (x, y) => (Math.round(Math.atan2(y, x) * 360 / Math.PI) + 720) % 720;
+  function updateCells(hits, x, y, stamp) {
+    for (const [key, cell] of cells) {
+      if (stamp - cell.seen > (cell.confirmed ? unseenMs : maxGapMs)) cells.delete(key);
+    }
+    for (const [px, py] of hits) {
+      const key = Math.round(px / cellSize) + ',' + Math.round(py / cellSize);
+      let cell = cells.get(key);
+      if (!cell) {
+        cell = {first:stamp, seen:-Infinity, votes:0, x:px, y:py, clear:0, confirmed:false};
+        cells.set(key, cell);
+      }
+      if (cell.seen === stamp) continue;
+      cell.seen = stamp;
+      cell.clear = 0;
+      cell.votes++;
+      cell.x += (px - cell.x) / Math.min(cell.votes, 4);
+      cell.y += (py - cell.y) / Math.min(cell.votes, 4);
+      if (cell.votes >= 5 && stamp - cell.first >= confirmMs) cell.confirmed = true;
+    }
+    // Use the nearest beam in a narrow fan so a nearer occluder cannot
+    // clear the cell. Unobserved marks age out without asserting free space.
+    for (const [key, cell] of cells) {
+      if (cell.seen === stamp) continue;
+      const dx = cell.x - x, dy = cell.y - y, i = bin(dx, dy);
+      const range = Math.min(rays[(i + 719) % 720], rays[i], rays[(i + 1) % 720]);
+      const through = Number.isFinite(range) && range > Math.hypot(dx, dy) + .08;
+      cell.clear = through ? cell.clear + 1 : 0;
+      if (cell.clear >= 2) cells.delete(key);
+    }
+  }
+  function addScan(points, mount, at, stamp) {
+    const [x, y] = robotPoint(mount.x, mount.y, at);
+    const hits = [];
+    rays.fill(Infinity);
+    for (const [bx, by] of points) {
+      const point = robotPoint(bx, by, at);
+      const dx = point[0] - x, dy = point[1] - y, r = Math.hypot(dx, dy);
+      if (!Number.isFinite(r) || r < .12 || r > 12) continue;
+      const i = bin(dx, dy);
+      rays[i] = Math.min(rays[i], r);
+      hits.push(point);
+    }
+    // A farther return through the same angular cell clears an old dot.
+    // Missing rays, wheel masks and nearer occluders never count as free.
+    for (const sweep of scans) {
+      sweep.hits = sweep.hits.filter(([px, py]) => {
+        const dx = px - x, dy = py - y, r = rays[bin(dx, dy)];
+        return !Number.isFinite(r) || r <= Math.hypot(dx, dy) + .08;
+      });
+    }
+    if (trackCells) updateCells(hits, x, y, stamp);
+    const sectors = observedFloor(scans.at(-1), rays, x, y, stamp);
+    scans.push({stamp, hits, x, y, sectors, rays:rays.slice()});
+    lastScan = stamp;
+  }
+  function update(data, points, mount, received, networkAge = 0) {
+    const m = data.mapping, t = m?.pose_stamp_ms, odom = m?.odom_pose, raw = m?.pose;
+    const ticket = m?.reset?.ticket, clock = data.clock_ms + networkAge;
+    const valid = p => p?.length === 3 && p.every(Number.isFinite);
+    if (!valid(raw) || !valid(odom) || m.reset?.pending || !m.wheels_online ||
+        !Number.isFinite(t) || !Number.isFinite(clock) || t !== m.odom_stamp_ms ||
+        clock - t > 250 || t > clock + 20) return reset();
+    // A skipped revolution at 10 Hz can be just over 200 ms. Preserve the
+    // worker's vote history within its ordinary gap limit. Never extend
+    // publication freshness, pose continuity or the browser's timeout.
+    if (last && (last.ticket !== ticket || t < last.t || t - last.t > (scanWorker ? maxGapMs : 200) ||
+        received - last.received > (scanWorker ? maxGapMs : 250) || distance(last.odom, odom) > .25 ||
+        Math.abs(angleDiff(odom[2], last.odom[2])) > .45)) reset();
+    let shown = raw;
+    if (last) {
+      // Apply all wheel/gyro motion immediately. Ease only the small residual
+      // between the odometry prediction and the scan-matched position.
+      const h = last.shown[2] - last.odom[2], c = Math.cos(h), s = Math.sin(h);
+      const dx = odom[0] - last.odom[0], dy = odom[1] - last.odom[1];
+      const ex = last.shown[0] + c*dx - s*dy - raw[0];
+      const ey = last.shown[1] + s*dx + c*dy - raw[1];
+      const eh = angleDiff(odom[2] + h, raw[2]);
+      if (Math.hypot(ex, ey) > .06 || Math.abs(eh) > .07) reset();
+      else {
+        const decay = Math.exp(-(t - last.t) / 125);
+        shown = [raw[0] + ex*decay, raw[1] + ey*decay, raw[2] + eh*decay];
+      }
+    }
+    last = {ticket, t, odom, shown, clock, received};
+    if (history.at(-1)?.t !== t) {
+      history.push({t, odom});
+      if (!recent.length || distance(recent.at(-1), odom) >= .001) {
+        recent.push(odom);
+        if (recent.length > 240) recent.shift();
+      }
+    }
+    while (history.length > 10 || history[0].t < t - 400) history.shift();
+    scans = scans.filter(s => clock - s.stamp < keepMs);
+    const stamp = data.lidar?.stamp * 1000;
+    const id = data.lidar?.id;
+    if (points.length && stamp > lastScan && clock - stamp <= 250 &&
+        (id == null || lastId == null || id > lastId)) {
+      const at = scanPose(stamp);
+      if (at) {
+        addScan(points, mount, at, stamp);
+        lastId = id;
+      }
+    }
+  }
+  function poseAt(now) {
+    return last && last.clock - last.t + now - last.received <= 250 ? last.shown : null;
+  }
+  function drawRecent(now, end, point) {
+    const shown = poseAt(now);
+    if (!shown || !recent.length) return;
+    const {odom} = last;
+    const h = shown[2] - odom[2], c = Math.cos(h), s = Math.sin(h);
+    const joinRadius = .08;
+    if (end && end !== joinedEnd) {
+      // Only retire samples when a new graph actually reaches them. A
+      // delayed graph must not draw a chord across a turn or a tracking gap.
+      const dx = end[0] - shown[0], dy = end[1] - shown[1];
+      const anchor = [odom[0]+c*dx+s*dy, odom[1]-s*dx+c*dy];
+      let best = joinRadius, index = 0;
+      for (let i=0; i<recent.length; i++) {
+        const d = distance(recent[i], anchor);
+        if (d <= best) { best = d; index = i; }
+      }
+      if (index) recent.splice(0,index);
+    }
+    joinedEnd = end;
+    let started = false;
+    for (const [x,y] of recent) {
+      const dx = x - odom[0], dy = y - odom[1];
+      const wx = shown[0]+c*dx-s*dy, wy = shown[1]+s*dx+c*dy;
+      point(wx,wy,started || (!!end && Math.hypot(wx-end[0],wy-end[1]) <= joinRadius));
+      started = true;
+    }
+  }
+  function draw(now, point, obstacle) {
+    const shown = poseAt(now);
+    if (!shown) return;
+    const {odom, clock, received} = last;
+    const h = shown[2] - odom[2], c = Math.cos(h), s = Math.sin(h);
+    for (const sweep of scans) {
+      const age = clock - sweep.stamp + now - received;
+      if (age >= keepMs) continue;
+      const alpha = sweep.stamp === lastScan && age < 200 ? .86 : .45 * (1 - age / keepMs);
+      for (const [x, y] of sweep.hits) {
+        const dx = x - odom[0], dy = y - odom[1];
+        point(shown[0] + c*dx - s*dy, shown[1] + s*dx + c*dy, alpha);
+      }
+    }
+    if (!obstacle) return;
+    for (const cell of cells.values()) {
+      if (!cell.confirmed || clock - cell.seen + now - received >= unseenMs) continue;
+      const dx = cell.x - odom[0], dy = cell.y - odom[1];
+      obstacle(shown[0] + c*dx - s*dy, shown[1] + s*dx + c*dy, cellSize);
+    }
+  }
+  function drawFloor(now, sector) {
+    const shown = poseAt(now), scan = scans.at(-1);
+    if (!shown || !scan || last.clock - scan.stamp + now - last.received > 250) return;
+    const {odom} = last;
+    const h = shown[2] - odom[2], c = Math.cos(h), s = Math.sin(h);
+    const tx = shown[0]-c*odom[0]+s*odom[1], ty = shown[1]-s*odom[0]-c*odom[1];
+    const x = tx+c*scan.x-s*scan.y, y = ty+s*scan.x+c*scan.y;
+    for (const [a,b,d,e] of scan.sectors)
+      sector(x,y,tx+c*a-s*b,ty+s*a+c*b,tx+c*d-s*e,ty+s*d+c*e);
+  }
+  return {update, poseAt, draw, drawRecent, drawFloor, reset};
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = {tagPersonPoint, createPersonFollower, personProjection, ankleClusters, locatePeople, cameraPeople, smoothPeople, getPeopleMap, createWaypointPlanner, createRouteController, gridFromPixels};
+  module.exports = {navigationView, projectScan, createFloorHistory, createMapDisplay, tagPersonPoint, createPersonFollower, personProjection, ankleClusters, locatePeople, cameraPeople, smoothPeople, getPeopleMap, createWaypointPlanner, createRouteController, gridFromPixels};
 } else if (!globalThis.BOTBOX_ROUTE_LIBRARY && typeof document === 'undefined') {
   const planner = createWaypointPlanner();
+  const floorHistory = createFloorHistory();
   let currentId;
   self.onmessage = ({data}) => {
-    if (data.map) { planner.prepare(data.map); currentId = data.map.id; }
+    if (data.pixels) {
+      const g = data.geometry;
+      planner.prepare(gridFromPixels(data.pixels, g.width, g.height, g));
+      currentId = g.id;
+      if (data.floorEpoch !== undefined) {
+        const floor = floorHistory(data.pixels, g, data.floorEpoch);
+        if (floor) self.postMessage({floor, mapId:g.id, epoch:data.floorEpoch}, [floor.marks.buffer]);
+      }
+    }
+    else if (data.map) { planner.prepare(data.map); currentId = data.map.id; }
     else if (data.mapId === currentId) self.postMessage({...planner.plan(data), generation: data.generation, mapId: currentId, homeCheck: data.homeCheck, personPlan:data.personPlan});
   };
 } else if (!globalThis.BOTBOX_ROUTE_LIBRARY)
@@ -1817,11 +2362,14 @@ if (typeof module !== 'undefined' && module.exports) {
     let wheelsOnline = false;
     let layout = null;
     let readings = {};
-    let scan = [];
+    const overlay = createMapDisplay({trackCells:false});
+    let overlayExpiry;
+    const displayedPose = () => overlay.poseAt(performance.now()) || pose;
     let tile = null;
     let wantedMap = 0;
+    let floorEpoch = 0, pendingSince = null;
     let loadingMap = false;
-    let lastMapAttempt = 0;
+    let lastMapAttempt = -Infinity;
     let trail = [];
     let trailId = 0;
     let wantedTrail = 0;
@@ -1855,7 +2403,7 @@ if (typeof module !== 'undefined' && module.exports) {
     let generation = 0,
       pending = false,
       planningAt = -Infinity;
-    let sensorData = null, obstacles = [];
+    let sensorData = null, obstacles = [], remembered = [];
     let guardMessage = '', planMessage = '';
     let mapBounds = null,
       zoomBias = 1;
@@ -2057,7 +2605,7 @@ if (typeof module !== 'undefined' && module.exports) {
     }
     function requestPlan(options) {
       const radius = Math.max(...layout.footprint.map(([x, y]) => Math.hypot(x, y))) + 0.055;
-      planner.postMessage({mapId: tile.id, pose, obstacles, remembered: [], radius, footprint: layout.footprint, ...options});
+      planner.postMessage({mapId: tile.id, pose, obstacles, remembered, radius, footprint: layout.footprint, ...options});
     }
     function planRoute() {
       const targets = routeTargets();
@@ -2079,6 +2627,12 @@ if (typeof module !== 'undefined' && module.exports) {
       requestPlan({generation, goals: targets.slice(first), first, returnIndex: loopToStart ? goals.length : -1});
     }
     planner.onmessage = ({ data }) => {
+      if (data.floor) {
+        if (data.epoch !== floorEpoch || data.mapId !== tile?.id) return;
+        tile.floor = data.floor;
+        redraw();
+        return;
+      }
       if (data.homeCheck) {
         if (homeCheck?.id === data.homeCheck) homeCheck.resolve(data);
         return;
@@ -2106,8 +2660,9 @@ if (typeof module !== 'undefined' && module.exports) {
       const context = surface.getContext('2d', { willReadFrequently: true });
       context.drawImage(image, 0, 0);
       const pixels = context.getImageData(0, 0, image.width, image.height).data;
-      const map = gridFromPixels(pixels, image.width, image.height, geometry);
-      planner.postMessage({map});
+      // Full floor rasters can be several million pixels. Let the planning
+      // worker reduce them, in FIFO order before any plan for this revision.
+      planner.postMessage({pixels, geometry, floorEpoch}, [pixels.buffer]);
       if (!running) {
         invalidateRoute();
         planRoute();
@@ -2117,8 +2672,12 @@ if (typeof module !== 'undefined' && module.exports) {
       sensorData = data;
       if (!layout) return;
       const hits = projectScan(data, layout, tracked ? pose : null);
-      scan = hits.scan;
-      obstacles = hits.obstacles;
+      const age = typeof routePacketAge === 'function' ? routePacketAge(data.clock_ms) : 0;
+      overlay.update(data, hits.scan, layout.lidar, telemetryAt, Number.isFinite(age) ? Math.max(0, age) : 0);
+      ({obstacles, remembered} = navigationView(data,hits.obstacles));
+      clearTimeout(overlayExpiry);
+      if (overlay.poseAt(telemetryAt) || obstacles.length || remembered.length)
+        overlayExpiry = setTimeout(redraw, 260);
       window.dispatchEvent(new CustomEvent('demobot-lidar-view', {detail: hits.polar}));
     }
     async function cancelRoute(reason) {
@@ -2407,9 +2966,9 @@ if (typeof module !== 'undefined' && module.exports) {
       const { width, height } = canvas.getBoundingClientRect();
       if (!width || !height) return;
       const [x0, y0, x1, y1] = mapBounds;
-      const following = follow.getAttribute('aria-pressed') === 'true' && pose;
-      center.x = following ? pose[0] : (x0 + x1) / 2;
-      center.y = following ? pose[1] : (y0 + y1) / 2;
+      const target = follow.getAttribute('aria-pressed') === 'true' && displayedPose();
+      center.x = target ? target[0] : (x0 + x1) / 2;
+      center.y = target ? target[1] : (y0 + y1) / 2;
       const rangeX = 2 * Math.max(x1 - center.x, center.x - x0, 0.5),
         rangeY = 2 * Math.max(y1 - center.y, center.y - y0, 0.5);
       fitScale = Math.max(0.1, Math.min((width - 48) / rangeY, (height - 48) / rangeX));
@@ -2469,13 +3028,44 @@ if (typeof module !== 'undefined' && module.exports) {
       ctx.save();
       ctx.translate(x, y);
       ctx.rotate(-origin[2] - Math.PI / 2);
-      ctx.imageSmoothingEnabled = false;
+      const pitch = resolution * scale;
+      ctx.imageSmoothingEnabled = pitch * (window.devicePixelRatio || 1) < 1;
       ctx.drawImage(image, 0, -h, w, h);
+      const marks = tile.floor?.marks;
+      const fade = 1 - (now()-tile.received)/3000;
+      if (marks?.length && fade>0) {
+        const size = Math.max(1.35,pitch);
+        ctx.globalAlpha = .82*fade;
+        for (const wall of [false,true]) {
+          ctx.fillStyle = wall ? '#102325' : '#39dab0';
+          ctx.beginPath();
+          for (const mark of marks) {
+            if ((mark<0)!==wall) continue;
+            const i = Math.abs(mark)-1;
+            ctx.rect((i%image.width+.5)*pitch-size/2, -h+(Math.floor(i/image.width)+.5)*pitch-size/2, size, size);
+          }
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    function drawObservedFloor(width, height) {
+      if (!tracked || !layout) return;
+      ctx.save();
+      ctx.fillStyle = 'rgba(44, 202, 176, .24)';
+      ctx.beginPath();
+      overlay.drawFloor(now(), (x,y,ax,ay,bx,by) => {
+        ctx.moveTo(...screen(x,y,width,height));
+        ctx.lineTo(...screen(ax,ay,width,height));
+        ctx.lineTo(...screen(bx,by,width,height));
+        ctx.closePath();
+      });
+      ctx.fill();
       ctx.restore();
     }
 
     function drawTrail(width, height) {
-      if (trail.length < 2) return;
       ctx.strokeStyle = '#3b9eaa';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -2484,20 +3074,40 @@ if (typeof module !== 'undefined' && module.exports) {
         if (i) ctx.lineTo(sx, sy);
         else ctx.moveTo(sx, sy);
       });
-      if (tracked && pose && distance(trail[trail.length - 1], pose) < 0.35) {
-        ctx.lineTo(...screen(pose[0], pose[1], width, height));
-      }
+      if (tracked) overlay.drawRecent(now(), trail.at(-1), (x,y,connect) => {
+        const [sx,sy] = screen(x,y,width,height);
+        if (connect) ctx.lineTo(sx,sy);
+        else ctx.moveTo(sx,sy);
+      });
       ctx.stroke();
     }
 
-    function drawScan(robot, width, height) {
+    function drawScan(width, height) {
       if (!layout) return;
-      ctx.fillStyle = '#43a794';
-      ctx.globalAlpha = 0.68;
-      for (const [baseX, baseY] of scan) {
-        const world = robotPoint(baseX, baseY, robot);
-        const [x, y] = screen(...world, width, height);
-        if (x >= 0 && y >= 0 && x <= width && y <= height) ctx.fillRect(x - 1, y - 1, 2, 2);
+      // Both layers use the same screen-space dot, independent of map zoom.
+      function dot(wx, wy, alpha) {
+        const [x, y] = screen(wx, wy, width, height);
+        if (x < 0 || y < 0 || x > width || y > height) return;
+        ctx.globalAlpha = alpha;
+        ctx.fillRect(x - 1, y - 1, 2, 2);
+      }
+      ctx.fillStyle = '#45bda8';
+      overlay.draw(now(), dot);
+      if (now()-telemetryAt<250 && wheelsOnline) {
+        ctx.fillStyle = '#0b1012';
+        for (const [x,y] of obstacles) dot(x,y,1);
+        for (const [x,y,r] of remembered) {
+          dot(x,y,1);
+          // A detour can require more room than the sensed contact alone.
+          if (r>0) {
+            const [sx,sy] = screen(x,y,width,height);
+            ctx.beginPath();
+            ctx.arc(sx,sy,r*scale,0,Math.PI*2);
+            ctx.lineWidth = 1;
+            ctx.strokeStyle = 'rgba(13, 27, 32, .6)';
+            ctx.stroke();
+          }
+        }
       }
       ctx.globalAlpha = 1;
     }
@@ -2765,14 +3375,16 @@ if (typeof module !== 'undefined' && module.exports) {
       }
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.clearRect(0, 0, width, height);
+      const robot = displayedPose() || [0, 0, 0];
+      if (tracked && follow.getAttribute('aria-pressed') === 'true') [center.x, center.y] = robot;
       drawGrid(width, height);
       drawTile(width, height);
+      drawObservedFloor(width, height);
       drawTrail(width, height);
       drawRoute(width, height);
       drawHome(width, height);
       if (layout) {
-        const robot = pose || [0, 0, 0];
-        if (tracked) drawScan(robot, width, height);
+        if (tracked) drawScan(width, height);
         drawRobot(robot, width, height);
         const labels = drawSonar(robot, width, height);
         drawLabels(labels, width, height);
@@ -2906,6 +3518,13 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     function clearMap() {
+      floorEpoch++;
+      obstacles = [];
+      remembered = [];
+      pendingSince = null;
+      overlay.reset();
+      clearTimeout(overlayExpiry);
+      lastMapAttempt = -Infinity;
       if (people) showPeople('People · Waiting for position');
       manualView = false;
       pointers.clear();
@@ -2971,18 +3590,20 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     async function loadMap() {
-      if (!wantedMap || wantedMap === tile?.id || loadingMap || performance.now() - lastMapAttempt < (following() ? 90 : 500))
+      if (!wantedMap || wantedMap === tile?.id || loadingMap || now() - lastMapAttempt < 90)
         return;
       loadingMap = true;
-      const ticket = resetTicket;
-      lastMapAttempt = performance.now();
+      const ticket = resetTicket, requested = wantedMap;
+      lastMapAttempt = now();
       try {
         const response = await fetch('/api/map', { cache: 'no-store', priority:following()?'high':'auto', signal: AbortSignal.timeout(8000) });
         if (!response.ok) return;
         const { png, ...geometry } = await response.json();
+        if (ticket !== resetTicket || !wantedMap || resetRequest || geometry.id < requested) return;
         const raw = Uint8Array.fromBase64 ? Uint8Array.fromBase64(png) : Uint8Array.from(atob(png), (c) => c.charCodeAt(0));
         const image = await createImageBitmap(new Blob([raw], { type: 'image/png' }));
-        if (ticket !== resetTicket || !wantedMap || resetRequest) {
+        if (ticket !== resetTicket || !wantedMap || resetRequest ||
+            image.width !== geometry.width || image.height !== geometry.height) {
           image.close();
           return;
         }
@@ -2992,7 +3613,8 @@ if (typeof module !== 'undefined' && module.exports) {
           manualView = false;
         }
         tile?.image.close();
-        tile = { ...geometry, image };
+        tile = { ...geometry, image, received:now() };
+        pendingSince = null;
         expandMap(tile);
         sendGrid(image, geometry);
       } catch {
@@ -3024,7 +3646,6 @@ if (typeof module !== 'undefined' && module.exports) {
       wheelsOnline = data.mapping?.wheels_online === true;
       if (tracked) {
         pose = data.mapping.pose;
-        if (follow.getAttribute('aria-pressed') === 'true') [center.x, center.y] = pose;
       }
       const origin = data.mapping?.home;
       if (data.mapping?.home_ticket === resetTicket && !reset?.pending)
@@ -3055,17 +3676,23 @@ if (typeof module !== 'undefined' && module.exports) {
       planRoute();
       routeControls();
       wantedMap = nextMap;
+      if (!wantedMap || wantedMap === tile?.id) pendingSince = null;
+      else pendingSince ??= telemetryAt;
       loadMap();
+      const delayed = pendingSince !== null && telemetryAt - pendingSince > 2000;
+      const coverage = tile?.floor?.area;
+      const mapState = delayed ? 'Map delayed' : !tile ? 'Loading map' :
+        Number.isFinite(coverage) ? 'Mapping · ' + coverage.toFixed(2) + ' m²' : 'Mapping';
       status.textContent = reset?.pending
         ? 'Resetting'
         : tracked && wheelsOnline
-          ? 'Mapping'
+          ? mapState
           : tracked
             ? 'Wheel feedback delayed'
             : lastPose
               ? 'Pose delayed'
               : 'Waiting for SLAM';
-      status.dataset.state = tracked && wheelsOnline ? 'live' : 'waiting';
+      status.dataset.state = tracked && wheelsOnline && tile && !delayed ? 'live' : 'waiting';
       detail.textContent =
         reset?.error ||
         (tracked
@@ -4102,9 +4729,8 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     const room = readRange ? Math.min(projected,liveRange.latest*Math.cos(floorAngle)+.10) : projected;
     const budget = Math.min(.85,Math.max(0,room-spacing));
     const observedAngle=angleDiff(Math.atan2(dy,dx),lastPose[2]);
-    const allowApproach = Math.max(Math.abs(observedAngle),Math.abs(floorAngle))<.35 &&
-      Math.max(Math.abs(observedError),Math.abs(error))<.36 &&
-      Math.max(Math.abs(r*Math.sin(observedAngle)),Math.abs(r*Math.sin(floorAngle))) < .72;
+    const approach = approachEnvelope(observedAngle,floorAngle,observedError,error,r);
+    const allowApproach = approach.allowed;
     if (dropout) {
       // Never start, turn, extend the endpoint or bypass a clearance check
       // based on a missing detection. Reuse the last good command timestamp.
@@ -4172,7 +4798,18 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     const desired=Math.min(Math.max(.12,.52-1.55*Math.max(0,angleLoad-.11)),
       Math.max(.09,(budget-.10)*.90));
     const dt=stepSeconds(t);
+    // Shape normal motion ahead of the cutoff. The final approach check
+    // remains instantaneous, including a sudden change of bearing.
     const turnCap=readRange ? Math.min(budget,speedRequest(desired,dt,liveRange?.approachScale)) : .52;
+    let blend = null;
+    if (readRange && hasImage && level===1) {
+      const preferred = blendSpeed(approach.load,budget,aim);
+      // Bound the ramp by the remaining angular/lateral headroom as well.
+      // This also covers a walk-by that crosses the band in a few frames.
+      const limit = aim ? .52*Math.max(0,1.5*(1-approach.load)) : .52;
+      blend = {cap:Math.min(limit,speedRequest(preferred,dt,liveRange.approachScale)),
+        prior:lastSteer, speed:lastSpeed, dt};
+    }
     // Ease only a small, same-direction correction on a fresh confirmed
     // turn. Deadband, reversal and camera loss never inherit a yaw demand.
     let steerError=error;
@@ -4181,7 +4818,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
       const reduction=Math.abs(intent.error)-Math.abs(error);
       if (reduction>0) steerError+=aim*Math.min(.035,Math.max(0,reduction-1.1*dt));
     }
-    intent = {aim, error:steerError, observedError, preferStraight, continueCurve,
+    intent = {aim, error:steerError, observedError, preferStraight, continueCurve, blend,
       advance, allowApproach, tracking:level===1, tag:!!readRange, turnCap};
     if (!segment) {
       route.start({goals:[goal],level});
@@ -4240,6 +4877,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     return [Math.min(cap,Math.max(0,motion[0])),Math.max(-turnLimit,Math.min(turnLimit,motion[1]))];
   }
   return {start, stop, update, setGrid, observe, miss, coast, dispatch, command:filteredCommand, acceptPlan,
+    occupancy:route.occupancy,
     status: () => ({active, target:predictedTarget(), reason, waitingGrid:waitingGrid!==null,
       maneuver:route.status().maneuver, bearingError:intent?.observedError, steerError:intent?.error,
       blocker:route.status().blocker,stepMeters:route.status().stepMeters,shortCurve:route.status().shortCurve,

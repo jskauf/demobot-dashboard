@@ -11,6 +11,7 @@ import time
 
 from drift_review import DriftReview, GlobalVotes, fresh_frame
 from map_matching import prepare_map
+from adaptive_floor import FloorExtension
 
 
 log = logging.getLogger(__name__)
@@ -23,9 +24,12 @@ class LivePosition:
     an immutable preview dict. report(key, decision) must be nonblocking and
     recheck the current context before acting on any proposal.
     """
-    PERIOD = .20
+    PERIOD = .10
 
-    def __init__(self, context, snapshot, reference_loader, report):
+    def __init__(self, context, snapshot, reference_loader, report, *, scan_event=None, extension_loader=None):
+        self.scan_event = scan_event
+        self.extension_loader = extension_loader
+        self.extension = None
         self.context = context
         self.snapshot = snapshot
         self.reference_loader = reference_loader
@@ -47,7 +51,17 @@ class LivePosition:
         for thread in self.threads:
             thread.start()
 
+    def freeze_extension(self, identity, instance):
+        # A save snapshots the immutable prior raster and a copy of the
+        # independently witnessed cells before the context switches.
+        with self.condition:
+            if (self.key and self.key[:2] == (instance,identity) and self.extension
+                    and not self.review.drift):
+                return self.extension.saved, frozenset(self.extension.confirmed)
+        return None
+
     def _reset(self, key):
+        self.extension = None
         self.key = key
         self.grid = None
         self.review = DriftReview()
@@ -57,6 +71,11 @@ class LivePosition:
 
     def _watch(self):
         while not self.stop.is_set():
+            if self.scan_event is not None:
+                self.scan_event.wait(.20)
+                self.scan_event.clear()
+                if self.stop.is_set():
+                    return
             start = time.monotonic()
             try:
                 self._sample()
@@ -65,7 +84,8 @@ class LivePosition:
                 self.review.interrupt()
                 log.exception('Position sample unavailable')
                 self.stop.wait(1.)
-            self.stop.wait(max(0., start + self.PERIOD - time.monotonic()))
+            if self.scan_event is None:
+                self.stop.wait(max(0., start + self.PERIOD - time.monotonic()))
 
     def _sample(self):
         key = self.context()
@@ -88,6 +108,18 @@ class LivePosition:
             for name in ('free', 'distance'):
                 grid[name].setflags(write=False)
             self.grid = grid
+            if self.extension_loader is not None:
+                try:
+                    preview = self.extension_loader(key[1])
+                    if preview is not None:
+                        saved = prepare_map(preview)
+                        for name in ('free','distance'):
+                            saved[name].setflags(write=False)
+                        if self.stop.is_set() or key != self.context():
+                            return
+                        self.extension = FloorExtension(saved)
+                except Exception:
+                    log.exception('Extension unavailable, using base reference')
 
         tile, packet, scan, geometry = self.snapshot()
         frame = fresh_frame(packet, scan, geometry, time.time()) if tile else None
@@ -95,9 +127,20 @@ class LivePosition:
             answer, self.answer = self.answer, None
         if answer and answer[0] is self.review.epoch:
             self.review.candidate = answer[1]
+        prior = self.review.last
         decision = self.review.observe(self.grid, frame)
         if decision is None or self.stop.is_set() or key != self.context():
             return
+        if self.extension is not None:
+            try:
+                with self.condition:
+                    if prior and frame and len(self.review.recent)==1:
+                        self.extension.interrupt()
+                    self.extension.observe(self.grid,frame,decision)
+            except Exception:
+                self.extension = None
+                log.exception('Discarding extension evidence')
+                decision = self.review.interrupt()
         # Discard a check that aged out while computing or being scheduled.
         if frame and not -.02 <= time.time() - frame.stamp <= .35:
             decision = self.review.interrupt()

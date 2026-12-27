@@ -48,6 +48,7 @@
       </form>
       <div class="saved-map-banner">
         <span id="savedMapBanner" role="status"></span>
+        <time id="mapLastSaved" hidden title="Changes save every five minutes when parked and verified"></time>
         <button id="savedMapStop" type="button" hidden>Stop scan</button>
         <button type="button" id="savedMapRetry" hidden>Retry 360° scan</button>
         <button type="button" id="savedMapSearch" aria-describedby="searchNote" hidden disabled>Search &amp; return</button>
@@ -72,7 +73,14 @@
         <span id="routeStatus" aria-live="polite">No waypoints</span>
       </div>
       <div class="card-foot map-foot">
-        <div class="map-legend"><span><i class="legend-free"></i>Explored</span><span><i class="legend-wall"></i>Obstacle</span><span><i class="legend-scan"></i>LiDAR</span><span><i class="legend-sonar"></i>Ultrasonic · sensors 1–5</span></div>
+        <div class="map-legend">
+          <span><i class="legend-free"></i>Explored</span>
+          <span title="Floor observed in the last two LiDAR scans"><i class="legend-visible"></i>In view</span>
+          <span title="Recent changes to the working floor map"><i class="legend-updated"></i>Updated</span>
+          <span title="Map walls, live obstacles and points retained by navigation. Outlines show extra detour clearance."><i class="legend-wall"></i>Occupied</span>
+          <span><i class="legend-scan"></i>LiDAR</span>
+          <span><i class="legend-sonar"></i>Ultrasonic · sensors 1–5</span>
+        </div>
         <span id="mapDetail">Waiting for map data</span>
       </div>
     </section>

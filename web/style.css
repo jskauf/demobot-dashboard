@@ -132,7 +132,10 @@ h2 { font-size: 1.03rem; font-weight: 650; letter-spacing: -.012em; }
 .map-legend span { display: inline-flex; align-items: center; gap: 4px; }
 .map-legend i { width: 8px; height: 8px; border-radius: 2px; border: 1px solid #79938e; }
 .legend-free { background: #b1c4c2; }
-.legend-wall { background: #283f41; }
+.legend-visible { background: #91c5be; }
+.legend-updated { background: #39dab0; }
+#mapStatus { font-variant-numeric: tabular-nums; }
+.legend-wall { background: #0b1012; }
 .legend-scan { background: #56e1bd; }
 .map-legend .legend-sonar { background: #f2cb82; border-color: #f2cb82; }
 @media (max-width: 520px) {

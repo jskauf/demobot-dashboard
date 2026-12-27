@@ -21,6 +21,11 @@ def wall_check(grid, scan, geometry, pose):
     if not len(points):
         return result
 
+    return summarize(points, *ray_evidence(grid, points, pose))
+
+
+def ray_evidence(grid, points, pose):
+    """Return known, agreeing, and distance arrays in input ray order."""
     # Work per ray, never over the full map. A wall may fall just across a
     # free/unknown boundary, so count positive wall matches on either side.
     # Misses in unexplored space supply no evidence of disagreement.
@@ -36,6 +41,12 @@ def wall_check(grid, scan, geometry, pose):
     known = hit.copy()
     known[inside] |= (grid['free'][y[inside], x[inside]]
                       | (grid['distance'][y[inside], x[inside]] == 0))
+    return known, hit, distance
+
+
+def summarize(points, known, hit, distance):
+    result = dict(state='unknown', rays=len(points), known=0, hits=0, sectors=0,
+                  support=None, median=None)
     count = int(known.sum())
     if not count:
         return result

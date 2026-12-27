@@ -177,6 +177,16 @@ function mountSavedMaps() {
     }
     else if (active) text = active.name + (op.state !== 'done' ? '' :
       op.action === 'save' ? ' · Saved' : op.action === 'load' ? ' · Position verified' : '');
+    const savedAt = el('mapLastSaved');
+    if (savedAt) {
+      savedAt.hidden = !available || busy || state?.navigationBlocked || !active || !Number.isFinite(active.savedMs);
+      if (!savedAt.hidden && savedAt.dataset.saved !== String(active.savedMs)) {
+        const time = new Date(active.savedMs);
+        savedAt.dateTime = time.toISOString();
+        savedAt.dataset.saved = String(active.savedMs);
+        savedAt.textContent = ' · Saved ' + time.toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
+      }
+    }
     if (banner.textContent !== text) banner.textContent = text;
     banner.dataset.state = feedback || op.state === 'error' ? 'fault' : state?.navigationBlocked || busy ? 'waiting' : '';
   }

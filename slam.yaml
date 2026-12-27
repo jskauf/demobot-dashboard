@@ -12,7 +12,8 @@ slam_toolbox:
     throttle_scans: 1
     transform_publish_period: 0.05
     restamp_tf: true
-    map_update_interval: 0.7
+    # Full floor publication target. Local obstacle updates follow live scans.
+    map_update_interval: 0.5
     minimum_time_interval: 0.075
     minimum_travel_distance: 0.05
     minimum_travel_heading: 0.04363323129985824  # 2.5 degrees
