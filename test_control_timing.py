@@ -135,7 +135,7 @@ class Bridge(unittest.TestCase):
             try:
                 workers.submit(sensors,node).result(timeout=.25)
                 self.assertFalse(job.done())
-                node.publish_scan.assert_called_once_with({'id':5},False)
+                node.publish_scan.assert_called_once_with({'id':5},False,None)
                 self.assertEqual(node.revision,4)
             finally:block.set()
 

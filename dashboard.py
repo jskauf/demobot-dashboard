@@ -299,7 +299,7 @@ voice_turn_speed_ok = scan_speed_ok = False
 
 def hardware_process(key, args):
     proc = subprocess.Popen(args, stdout=subprocess.PIPE,
-                            stdin=subprocess.PIPE if key=='lidar' and '--adaptive' in args else None)
+                            stdin=subprocess.PIPE if key=='lidar' and args[-1] in ('--adaptive','--c1-rpm') else None)
     with lock:
         commands[proc] = (key, time.monotonic())
     return proc
@@ -408,12 +408,18 @@ def parked_display(frame):
 def lidar():
     policy = ScanRate.load(ROOT)
     adaptive = bool(policy.allowed)
-    proc = hardware_process('lidar', [str(LIDAR_CAPTURE), LIDAR_PORT] + (['--adaptive'] if adaptive else []))
+    flag = '--c1-rpm' if policy.c1 else '--adaptive'
+    proc = hardware_process('lidar', [str(LIDAR_CAPTURE), LIDAR_PORT] + ([flag] if adaptive else []))
     # The C1 cap faces down. Convert SDK angles once to clockwise bearings viewed from above.
     direction = -1 if robot_geometry['lidar']['inverted'] else 1
     previous_start = None
     node = struct.Struct('<HIBB')
     try:
+        if adaptive and policy.c1:
+            if proc.stdout.readline() != b'C1-RPM 1\n':
+                print('C1 RPM unavailable, continuing at native rate', flush=True)
+                policy.allowed.clear()
+                adaptive = False
         for header in proc.stdout:
             first_us, count = map(int, header.split())
             if not 0 < count <= 8192:
@@ -422,15 +428,9 @@ def lidar():
             if len(frame) != count * node.size:
                 return
             start = first_us / 1_000_000
-            period = .1 if previous_start is None else start - previous_start
+            period = math.nan if previous_start is None else start - previous_start
             previous_start = start
-            if adaptive:
-                _,drive = sample('drive_status', .35)
-                change = policy.update(time.monotonic(), time.time()*1000, drive, period)
-                if change:
-                    proc.stdin.write(change)
-                    proc.stdin.flush()
-                    print('LiDAR target RPM', policy.rpm, flush=True)
+            measured_period = period
             if not .06 <= period <= .14:
                 # A gap is not one long sweep. Use a nominal midpoint.
                 period = .1
@@ -442,9 +442,21 @@ def lidar():
                 if .05 <= distance <= 12 and quality >> 2:
                     bearing = (direction * angle_q14 * 90 / 16384) % 360
                     points.append([round(bearing, 2) % 360, distance, quality >> 2])
+            if adaptive:
+                _,drive = sample('drive_status', .35)
+                was_failed = policy.failed
+                change = policy.update(time.monotonic(), time.time()*1000, drive,
+                                       measured_period if points else math.nan)
+                if change:
+                    proc.stdin.write(change)
+                    proc.stdin.flush()
+                    print('LiDAR target RPM', policy.rpm, 'retry', policy.retries, flush=True)
+                if policy.failed and not was_failed:
+                    print('LiDAR nominal rate unconfirmed, disabled switching', flush=True)
             record('lidar', {'points': points, 'stamp': wall_midpoint, 'period': period,
                              'targetRpm':policy.rpm if adaptive else None,
-                             'adaptive':sorted(policy.allowed)})
+                             'measuredRpm':policy.measured, 'rateVerified':policy.verified,
+                             'rateRetries':policy.retries, 'adaptive':sorted(policy.allowed)})
     finally:
         close_process(proc)
 
@@ -940,6 +952,9 @@ def telemetry(compact=False, *, viewer=False):
         'stamp': sweep['stamp'] if sweep else None,
         'period': sweep['period'] if sweep else None,
         'targetRpm': sweep.get('targetRpm') if sweep else None,
+        'measuredRpm': sweep.get('measuredRpm') if sweep else None,
+        'rateVerified': bool(sweep and sweep.get('rateVerified')),
+        'rateRetries': sweep.get('rateRetries',0) if sweep else 0,
         'adaptive': sweep.get('adaptive',[]) if sweep else [],
         'count': len(points),
         'nearest': min((distance for _, distance, _ in points), default=None),

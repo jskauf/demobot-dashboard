@@ -1,38 +1,65 @@
 """RPM selection for a locally tested scanner. No wheel commands."""
+from collections import deque
 import json
 import math
 from pathlib import Path
+from statistics import median
 
 
 class ScanRate:
-    def __init__(self, allowed=()):
-        self.allowed = set(allowed) & {'D','F'}
+    SETTLE = 2.
+    HOLD = {'D': 3., 'N': 1.5, 'F': .35}
+
+    def __init__(self, allowed=(), *, c1=False):
+        self.allowed = set(allowed) & {'D', 'F'}
+        self.c1 = c1
         self.mode = 'N'
         self.since = self.candidate = self.candidate_since = None
-        self.misses = 0
+        self.periods = deque(maxlen=5)
+        self.retries = 0
+        self.failed = False
 
     @classmethod
     def load(cls, root):
         try:
             config = json.loads((Path(root)/'lidar_rates.json').read_text())
-            if isinstance(config, dict) and isinstance(config.get('tested'),list):
-                return cls(config['tested'])
+            if isinstance(config, dict) and isinstance(config.get('tested'), list):
+                driver = config.get('controller', 'sdk')
+                if driver in ('sdk', 'c1-serial'):
+                    return cls(config['tested'], c1=driver == 'c1-serial')
         except (ValueError, OSError, TypeError):
             pass
         return cls()
 
     @property
     def rpm(self):
-        return {'D':480, 'N':600, 'F':720}[self.mode]
+        return {'D': 540 if self.c1 else 480, 'N': 600, 'F': 720}[self.mode]
+
+    @property
+    def measured(self):
+        return 60 / median(self.periods) if len(self.periods) == 5 else None
+
+    @property
+    def verified(self):
+        # Permit one noisy revolution, but distinguish 9 Hz from 10 Hz.
+        return len(self.periods) == 5 and sum(
+            abs(p*self.rpm/60 - 1) <= .045 for p in self.periods) >= 4
+
+    def request(self, now, mode):
+        self.retries = self.retries+1 if mode == self.mode else 0
+        self.since, self.mode = now, mode
+        self.periods.clear()
+        return mode.encode('ascii')
 
     def update(self, now, wall_ms, drive, period):
-        # Verify settled frequency from revolution timestamps. Never deduce
-        # a valid scan interval from the commanded motor speed alone.
-        if self.mode!='N' and now-self.since > 2.0:
-            healthy = math.isfinite(period) and abs(period*self.rpm/60-1) < .10
-            self.misses = 0 if healthy else self.misses+1
-            if self.misses>=3:
-                self.allowed.discard(self.mode)
+        if self.since is None:
+            self.since = now
+        # Only actual scan intervals count. Never infer success from the
+        # serial write, or from a default period substituted after a gap.
+        if math.isfinite(period) and .06 <= period <= .14:
+            self.periods.append(period)
+        else:
+            self.periods.clear()
         fresh = (drive and drive.get('online') and not drive.get('fault') and
                  isinstance(drive.get('rpm_stamp_ms'),(float,int)) and
                  -20 <= wall_ms-drive['rpm_stamp_ms'] <= (300 if drive.get('armed') else 850) and
@@ -43,25 +70,41 @@ class ScanRate:
             left,right = drive['rpm']
             if drive.get('armed') is False and left==right==0 and 'D' in self.allowed:
                 goal = 'D'
-            elif drive.get('armed') and 'F' in self.allowed:
+            elif drive.get('armed') is True and 'F' in self.allowed:
                 fast = max(abs(left),abs(right))
                 turn = abs(left-right)
                 if fast >= 35 or turn >= 16 or (self.mode=='F' and (fast>=26 or turn>=10)):
                     goal = 'F'
         if goal != self.candidate:
             self.candidate,self.candidate_since = goal,now
-        if self.mode==goal:
+
+        # Never keep a parked rate on arming or a fast rate on stale feedback.
+        if self.mode != 'N' and (not fresh or (self.mode == 'D' and goal != 'D')
+                                 or (self.mode == 'F' and not drive.get('armed'))):
+            return self.request(now, 'N')
+        if self.failed:
             return
-        # Restore normal immediately on arming from dense mode, a stale
-        # sensor, or failed RPM tracking. Delay all optional changes.
-        immediate = not fresh or (self.mode!='N' and self.mode not in self.allowed)
-        if self.mode=='D' and goal!='D':
-            immediate=True
-            goal='N'
-        if not immediate and now-self.candidate_since < {'D':3.,'N':1.5,'F':.35}[goal]:
-            return
-        self.since,self.mode,self.misses = now,goal,0
-        return goal.encode('ascii')
+        if self.verified:
+            self.since, self.retries = now, 0
+        if goal != self.mode and now-self.candidate_since >= self.HOLD[goal]:
+            if goal == 'N' or self.verified:
+                return self.request(now, goal)
+        if not self.verified and now-self.since >= self.SETTLE:
+            if self.measured is None:
+                if self.mode != 'N':
+                    return self.request(now, 'N')
+                return
+            if self.mode != 'N' and goal != self.mode:
+                return self.request(now, 'N')
+            if self.retries < (2 if self.mode == 'N' else 1):
+                return self.request(now, self.mode)
+            if self.mode != 'N':
+                self.allowed.discard(self.mode)
+                return self.request(now, 'N')
+            # No acknowledgement at nominal after two resends. Continue
+            # publishing real scans but do not oscillate or flood the UART.
+            self.allowed.clear()
+            self.failed = True
 
 
 class MappingSweeps:

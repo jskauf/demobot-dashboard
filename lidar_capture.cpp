@@ -8,6 +8,7 @@
 #include "sl_lidar.h"
 #include "sl_lidar_driver.h"
 #include "lidar_boundary.h"
+#include "lidar_motor.h"
 
 static volatile std::sig_atomic_t running = 1;
 static void stop(int) { running = 0; }
@@ -25,7 +26,8 @@ static void keep_front_scan(sl_lidar_response_measurement_node_hq_t* nodes, size
 }
 
 int main(int argc, char **argv) {
-    const bool adaptive = argc == 3 && !std::strcmp(argv[2], "--adaptive");
+    const bool c1 = argc == 3 && !std::strcmp(argv[2], "--c1-rpm");
+    const bool adaptive = c1 || (argc == 3 && !std::strcmp(argv[2], "--adaptive"));
     if (argc != 2 && !adaptive) return 2;
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
@@ -44,10 +46,13 @@ int main(int argc, char **argv) {
     if (adaptive) {
         sl_lidar_response_device_info_t dev{};
         const auto result = driver->getDeviceInfo(dev, 500);
-        const auto supported = driver->checkMotorCtrlSupport(info.motorCtrlSupport, 500);
+        const auto supported = c1 ? SL_RESULT_OK :
+            driver->checkMotorCtrlSupport(info.motorCtrlSupport, 500);
         const auto limits = driver->getMotorInfo(info, 500);
         rpm = SL_IS_OK(result) && SL_IS_OK(supported) && SL_IS_OK(limits)
-            && info.motorCtrlSupport == sl::MotorCtrlSupportRpm
+            && (c1 ? lidar_motor::tested_c1(dev.model, dev.firmware_version, info.min_speed,
+                                             info.desired_speed, info.max_speed)
+                   : info.motorCtrlSupport == sl::MotorCtrlSupportRpm)
             && info.desired_speed == 600 && info.min_speed > 0
             && info.min_speed <= info.desired_speed && info.max_speed >= info.desired_speed;
         std::fprintf(stderr, "Scanner model=%u firmware=%u support=%u min=%u normal=%u max=%u rpm=%d\n",
@@ -57,8 +62,13 @@ int main(int argc, char **argv) {
         if (flags < 0 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) rpm = false;
     }
     driver->setMotorSpeed();
-    int current = info.desired_speed;
     if (SL_IS_FAIL(driver->startScan(false, true))) return 1;
+    // Confirm the opt-in command channel without interrupting scan delivery
+    // if a replacement sensor has different capabilities.
+    if (c1) {
+        std::printf("C1-RPM %d\n", int(rpm));
+        std::fflush(stdout);
+    }
     sl_lidar_response_measurement_node_hq_t nodes[8192];
     static_assert(sizeof(nodes[0]) == 8, "Unexpected HQ node format");
     LidarBoundary<sl_lidar_response_measurement_node_hq_t> boundary;
@@ -72,15 +82,15 @@ int main(int argc, char **argv) {
         if (rpm) {
             char commands[32];
             const ssize_t n = read(STDIN_FILENO, commands, sizeof(commands));
+            if (n == 0) break;
             if (n > 0) {
-                const char mode = commands[n-1];
-                const int target = (mode == 'D' ? 480 : mode == 'F' ? 720 : info.desired_speed);
-                if (target != current && target >= info.min_speed && target <= info.max_speed) {
-                    if (SL_IS_FAIL(driver->setMotorSpeed(target))) {
-                        std::fprintf(stderr, "Scanner RPM command failed, restarting acquisition\n");
-                        break;
-                    }
-                    current = target;
+                const auto target = lidar_motor::target(commands[n-1], c1);
+                // Repeated requests are intentional. A successful UART write
+                // does not guarantee the measured scan rate changed.
+                if (target && target >= info.min_speed && target <= info.max_speed) {
+                    const bool sent = c1 ? lidar_motor::set_c1_rate(*channel, target)
+                                         : SL_IS_OK(driver->setMotorSpeed(target));
+                    if (!sent) std::fprintf(stderr, "LiDAR RPM write failed for %u\n", target);
                 }
             }
         }
@@ -96,6 +106,7 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "LiDAR joined zero-crossing fragment #%u to %zu-node sweep\n",
                          boundary.repairs(), count);
     }
+    if (c1 && rpm) lidar_motor::set_c1_rate(*channel, 600);
     driver->stop();
     driver->setMotorSpeed(0);
     return 0;

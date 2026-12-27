@@ -36,6 +36,7 @@ let parkedCameraBackoffUntil = 0;
 let telemetryStream = null;
 let telemetryConnecting = 0;
 let lastScanCount = 0;
+let lidarRate = '';
 let telemetryReceived = 0;
 let telemetryStamp = 0;
 let snapshotClocks = [];
@@ -977,7 +978,7 @@ window.addEventListener('demobot-lidar-view', ({ detail: points }) => {
   lidarPoints = points;
   lastScanCount = points.length;
   drawLidar();
-  display('lidarState', points.length + ' external returns');
+  display('lidarState', points.length + ' returns' + lidarRate);
   const nearest = points.reduce((best, point) => Math.min(best, point[1]), Infinity);
   display('lidarNearest', Number.isFinite(nearest) ? nearest.toFixed(2) + ' m nearest' : '— nearest');
 });
@@ -997,6 +998,8 @@ function showTelemetry(data) {
   telemetryStamp = data.clock_ms;
   telemetryReceived = received;
   observeClock(data.clock_ms);
+  const rpm = data.lidar?.measuredRpm;
+  lidarRate = Number.isFinite(rpm) ? ' · ' + (rpm / 60).toFixed(1) + ' Hz' : '';
   ultrasonicStop = data.ultrasonic_stop || '';
   if (data.drive) {
     driveReceived = performance.now();

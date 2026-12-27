@@ -8,9 +8,17 @@ The onboard supervisor requests one decision every 25 ms. The drive service in b
 | Arducam | 30 FPS | Native 1280 × 720 MJPEG with a 20 FPS fallback. The detector takes the latest available frame. |
 | Person tracking | 40 Hz | Recheck range, sensor freshness, map clearance and command expiry on each decision. Only distinct camera frames count as identity evidence. |
 | Pose | 20 Hz | Keep up to 700 ms of recent poses to match camera exposures. |
-| LiDAR | 10 Hz | Use timestamped scans. Repeated decisions do not refresh a scan. |
+| LiDAR | 9 / 10 / 12 Hz on the tested C1 | Use the measured scan interval. Repeated decisions do not refresh a scan. |
 
 The rates describe scheduling or capture. Inference can finish less often than the camera delivers frames. The controller may hold motion when readings expire or a map update invalidates its plan.
+
+## C1 speed control
+
+After testing the actual scanner, enable the tested modes in the device-local `lidar_rates.json` with `{"controller":"c1-serial","tested":["D","F"]}`. The reader checks the C1M1 model, firmware 1.02 and motor limits before sending serial RPM commands. An absent configuration or a mismatched sensor leaves the scanner at its native rate.
+
+A disarmed robot at zero wheel speed for three seconds requests 9 Hz. Arming requests 10 Hz. Sustained wheel speed of 35 RPM or a 16 RPM difference between wheels requests 12 Hz after 350 ms. The fast mode stays active above 26 RPM or a 10 RPM difference, then returns to normal after 1.5 seconds below both thresholds. Stale wheel feedback requests 10 Hz immediately.
+
+The dashboard reports the median measured RPM from five scan periods separately from the target. Four of five intervals must agree within 4.5%. After two seconds without confirmation the controller retries an optional rate once, then disables that mode and requests 10 Hz. If two retries at 10 Hz fail, switching stops for that reader session. Check `rateVerified` and `measuredRpm` in `/api/telemetry` before assuming the scanner reached its target.
 
 ## Checking a release
 
