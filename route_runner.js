@@ -155,6 +155,10 @@ function previousReturns(latest) {
     throw new Error('Invalid previous obstacle readings');
   return saved.hits;
 }
+// Waypoints and Home share the motor service's nominal cadence. Short
+// spoken distance moves retain their separately tested ramp timing.
+const WAYPOINT_HZ = 40, VOICE_MOVE_HZ = 20;
+
 // One observation and command at a time. Charge all work (including the
 // acknowledgement and publication) to this interval. A late cycle gets one
 // fresh read after yielding to I/O, never a queue of missed timer ticks.
@@ -162,7 +166,7 @@ function createDriveScheduler(tick, {
   now = () => performance.now(), delay = setTimeout, cancelDelay = clearTimeout,
   defer = setImmediate, cancelDefer = clearImmediate,
 } = {}) {
-  let started = false, stopped = false, cancel = null;
+  let periodMs = null, stopped = false, cancel = null;
   function schedule(due) {
     if (stopped) return;
     const left = due - now();
@@ -181,12 +185,12 @@ function createDriveScheduler(tick, {
     // Node may wake a fractional millisecond early.
     if (at < due) return schedule(due);
     await tick(at);
-    schedule(at + 50);
+    schedule(at + periodMs);
   }
   return {
-    start() {
-      if (started || stopped) return;
-      started = true;
+    start({voiceMove = false} = {}) {
+      if (periodMs !== null || stopped) return;
+      periodMs = 1000 / (voiceMove ? VOICE_MOVE_HZ : WAYPOINT_HZ);
       return runOnce(-Infinity);
     },
     stop() {
@@ -443,9 +447,8 @@ function run() {
       controller.start({...route,priorHits:previousReturns(latest)});
       lastHealthy = performance.now();
       requestGrid();
-      // 20 Hz maximum, with at most one observation and command in flight.
       // Repeated hardware samples keep their original freshness timestamps.
-      void scheduler.start();
+      void scheduler.start({voiceMove: route.voiceMove});
     } catch (error) {
       void finish('Route could not start · ' + error.message);
     }

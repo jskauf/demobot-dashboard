@@ -31,7 +31,7 @@ function clock() {
   };
 }
 
-async function replay(work) {
+async function replay(work, options) {
   const timer = clock(), starts = [];
   const scheduler = createDriveScheduler(async at => {
     starts.push(at);
@@ -39,7 +39,7 @@ async function replay(work) {
     timer.advance(work[starts.length - 1] ?? 0);
     assert.equal(timer.pending(), null, 'no timer during a read or command');
   }, timer);
-  await scheduler.start();
+  await scheduler.start(options);
   for (let i = 0; i < work.length; i++) await timer.fire();
   scheduler.stop();
   assert.equal(timer.pending(), null);
@@ -48,10 +48,15 @@ async function replay(work) {
 }
 
 test('an overrun yields once, then reads fresh input without missed cycles or catch-up bursts', async () => {
-  assert.deepEqual(await replay([11,49,50,51,73,202,5]), [50,50,50,51,73,202,50]);
+  assert.deepEqual(await replay([11,24,25,26,49,50,51,73,202,5]), [25,25,25,26,49,50,51,73,202,25]);
   // Recorded work in BotBox-waypoint-intervals.csv, cycles 1663–1678, including a 170 ms command reply.
   assert.deepEqual(await replay([22,32,29,42,76,154,51,16,52,66,46,202,24,11,10,14]),
-                               [50,50,50,50,76,154,51,50,52,66,50,202,50,50,50,50]);
+                               [25,32,29,42,76,154,51,25,52,66,46,202,25,25,25,25]);
+});
+
+test('waypoints run at 40 Hz while spoken distance moves keep their 20 Hz ramp', async () => {
+  assert.deepEqual(await replay([5,10,26], {voiceMove:false}), [25,25,26]);
+  assert.deepEqual(await replay([5,10,26], {voiceMove:true}), [50,50,50]);
 });
 
 test('early timers recheck the clock, late timers rebase on the actual start', async () => {
@@ -62,7 +67,7 @@ test('early timers recheck the clock, late timers rebase on the actual start', a
   assert.deepEqual(starts, [0]);
   await timer.fire(120);
   await timer.fire();
-  assert.deepEqual(starts, [0,170.5,220.5]);
+  assert.deepEqual(starts, [0,145.5,170.5]);
   scheduler.stop();
 });
 
@@ -109,7 +114,9 @@ if (process.env.BOTBOX_WAYPOINT_INTERVALS) {
     const column = name => rows.map(row => row[head.split(',').indexOf(name)]);
     const simulated = await replay(column('work_ms'));
     assert.equal(simulated.length, 2065);
-    assert.deepEqual(simulated, column('model_interval_ms'));
+    assert.deepEqual(simulated, column('work_ms').map(ms => Math.max(25,ms)));
+    // The archived prediction was computed with the former 50 ms period.
+    assert.deepEqual(await replay(column('work_ms'), {voiceMove:true}), column('model_interval_ms'));
     for (const [key, ms] of [['recorded', column('next_start_interval_ms')], ['idealized', simulated]]) {
       const hz = (1000 * ms.length / ms.reduce((a,b) => a + b)).toFixed(2);
       const p95 = ms.slice().sort((a,b) => a - b)[Math.ceil(ms.length * .95) - 1];
