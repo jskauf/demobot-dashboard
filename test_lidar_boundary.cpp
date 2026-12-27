@@ -36,6 +36,45 @@ int main() {
     const Frame prefix{{65409,10536,188},{0,10392,188}};
     const Frame full=sweep();
     constexpr auto t=1000000u;
+    // Reproduce the lone 6.908 m point observed at 0 degrees, including
+    // cases in which an empty SDK slot was filtered out of telemetry.
+    const Sample far{0,6908*4,188}, empty{65409,0,0};
+    for (const auto& fragment : {Frame{empty,far},Frame{far,empty},Frame{far}}) {
+        Fixture f;
+        f.scan(t,full);
+        f.scan(t+100336,fragment);
+        assert(f.output.size()==1 && f.boundary.waiting());
+        f.scan(t+101175,full);
+        assert(!f.boundary.waiting() && f.boundary.repairs()==1);
+        assert(f.output.size()==2 && f.output.back().first==t+100336);
+        const auto& data=f.output.back().second;
+        assert(data.size()==full.size()+1);
+        assert(data[0].angle_z_q14==far.angle_z_q14 && data[0].dist_mm_q2==far.dist_mm_q2);
+        assert(data[0].quality==far.quality);
+        for (unsigned i=0; i<full.size(); ++i) {
+            assert(data[i+1].angle_z_q14==full[i].angle_z_q14);
+            assert(data[i+1].dist_mm_q2==full[i].dist_mm_q2);
+        }
+    }
+    // Never wait on an all-empty packet, an off-seam slot or a nearby hit.
+    for (const auto& bad : {Frame{empty,empty},Frame{far,{800,0,0}},
+                            Frame{far,empty,{0,2500*4,188}},Frame{empty,far,{0,0,188}},
+                            Frame{far,empty,{0,2501*4,0}}}) {
+        Fixture f;
+        f.scan(t,full);
+        f.scan(t+100000,bad);
+        assert(!f.boundary.waiting() && f.output.size()==2);
+        assert(f.output.back().second.size()==bad.size());
+    }
+    {
+        Fixture f;
+        f.scan(t,full);
+        f.scan(t+100000,{empty,far});
+        assert(f.boundary.flush(f.writer()) && !f.boundary.waiting());
+        assert(f.output.back().first==t+100000 && f.output.back().second.size()==1);
+        f.scan(t+200000,{empty,far});
+        assert(!f.boundary.waiting() && !f.boundary.repairs());
+    }
     for (int diff : {1021,-140,0,3999}) {
         Fixture f;
         f.scan(t,full);

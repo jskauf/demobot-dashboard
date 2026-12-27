@@ -89,6 +89,58 @@ class Changes(unittest.TestCase):
             self.e.observe(self.g, s, (0, 0, 0), geometry)
         self.assertEqual(self.cell(), 100)
 
+    def sparse(self, *, half=.7, distance=1.8, layout=geometry, count=14, extra=()):
+        # The stored point falls between beams, outside the native 7 mm test.
+        for _ in range(count):
+            self.t += .1
+            points = [[(side * (half + .7 * j)) % 360, distance, 20]
+                      for j in range(4) for side in (-1, 1)]
+            self.e.observe(self.g, dict(stamp=self.t, points=points + list(extra)),
+                           (0, 0, 0), layout)
+
+    def test_reloaded_temporary_hit_clears_with_repeated_bracketing_beams(self):
+        self.e = Evidence(Edits.load(Edits(hit=[[1, 0]]).dump()))
+        self.sparse(count=5)
+        self.assertEqual(self.cell(), 100)
+        self.sparse()
+        self.assertEqual(self.cell(), 0)
+        self.assertEqual(self.e.freeze().dump()['clear'], [])
+        self.assertEqual(at(self.g, Edits.load(self.e.freeze().dump()).apply(self.g)), 0)
+
+    def test_sparse_crossings_never_clear_source_or_unknown_cells(self):
+        for value in (100, 255, 33):
+            with self.subTest(value=value):
+                raw = bytearray(400**2)
+                raw[200 * 400 + 300] = value
+                self.g = dict(grid(), raw_cells=bytes(raw))
+                self.e = Evidence(Edits(hit=[[1, 0]]))
+                self.sparse()
+                self.assertEqual(self.cell(), 100)
+                self.assertIn((1., 0.), self.e.hit)
+                self.assertFalse(self.e.clear)
+
+    def test_gaps_and_blocked_flanks_cannot_clear_transient_hits(self):
+        masked = dict(geometry, lidar=dict(geometry['lidar'], wheel_masks_deg=[[0, .2]]))
+        for opts in (dict(half=2.),dict(distance=.65),dict(distance=1.04),
+                     dict(extra=[[.5, .7, 20]]),dict(extra=[[1.5, 1., 20]]),
+                     dict(layout=masked)):
+            with self.subTest(opts=opts):
+                self.e = Evidence(Edits(hit=[[1, 0]]))
+                self.sparse(**opts)
+                self.assertEqual(self.cell(), 100)
+
+    def test_occlusion_and_scan_outage_reset_temporary_votes(self):
+        self.e = Evidence(Edits(hit=[[1, 0]]))
+        self.sparse(count=8)
+        self.sparse(distance=.4, count=1)
+        self.sparse(count=7)
+        self.assertEqual(self.cell(), 100)
+        self.t += .5
+        self.sparse(count=7)
+        self.assertEqual(self.cell(), 100)
+        self.sparse()
+        self.assertEqual(self.cell(), 0)
+
     def test_duplicate_and_isolated_hits(self):
         for i in range(40):
             self.e.observe(self.g, sweep(10 + i // 10, 1.0), (0, 0, 0), geometry)

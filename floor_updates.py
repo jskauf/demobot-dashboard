@@ -5,6 +5,7 @@ occupied pixels traversed by multiple clear rays can change here. A blind
 sector, an expired live dot or a missing frame makes no occupancy assertion.
 """
 
+from collections import deque
 from dataclasses import dataclass
 import math
 
@@ -91,6 +92,7 @@ class Evidence:
     def reset_votes(self):
         self.positive = {}
         self.negative = {}
+        self.crossings = {}
 
     def freeze(self):
         return Edits(list(self.hit), list(self.clear))
@@ -148,11 +150,12 @@ class Evidence:
                 del history[k]
         return ready
 
-    def through(self, origin, rays):
+    def through(self, origin, rays, heading, mount):
         # Only a real crossing with another beam on the other side counts.
         # Do not bridge a missing angular sector, range edge or nearer object.
         if len(rays) < 3 or not len(self.occupied):
-            return []
+            self.crossings.clear()
+            return [], []
         ranges = np.linalg.norm(rays, axis=1)
         order = np.argsort(np.arctan2(rays[:, 1], rays[:, 0]))
         ordered = rays[order]
@@ -160,7 +163,8 @@ class Evidence:
         r = ranges[order]
         step = np.median(np.diff(a))
         if not 0 < step <= math.radians(self.policy.max_spacing_deg):
-            return []
+            self.crossings.clear()
+            return [], []
         a = np.r_[a[-1] - math.tau, a, a[0] + math.tau]
         r = np.r_[r[-1], r, r[0]]
         dx, dy = (self.xy - origin).T
@@ -175,13 +179,62 @@ class Evidence:
         near = np.minimum(azimuth - a[lo], a[hi] - azimuth)
         res = self.grid["resolution"]
         margin = max(self.policy.end_margin_m, 2 * res)
-        ok = (
-            (gap <= 1.6 * step)
-            & (distance * near <= res * 0.7)
-            & (distance > 0.12)
-            & (np.minimum(r[lo], r[hi]) > distance + margin)
+        passed = (distance > 0.12) & (np.minimum(r[lo], r[hi]) > distance + margin)
+        ok = passed & (gap <= 1.6 * step) & (distance * near <= res * 0.7)
+        # Only an observation added over fully free floor may be withdrawn
+        # at the resolution at which it was confirmed. Keep static wall
+        # clearing at the native pixel scale, even under a duplicate edit.
+        dynamic = np.flatnonzero(self.raw[self.occupied[ix]] == 0)
+        if not len(dynamic):
+            self.crossings.clear()
+            return ix[ok].tolist(), []
+        # Never straddle a hardware mask, even if it is narrower than a gap.
+        flank = (np.degrees(heading - a[hi[dynamic]]) + mount["yaw_deg"]) % 360
+        span = np.degrees(gap[dynamic])
+        visible = passed[dynamic].copy()
+        for start, end in mount["wheel_masks_deg"]:
+            visible &= ~(((start - flank) % 360 <= span) | ((flank >= start) & (flank <= end)))
+        # A nearer return contradicts prior clearing votes immediately.
+        if self.crossings:
+            for point in self.xy[ix[dynamic[~visible]]].tolist():
+                self.crossings.pop(tuple(point), None)
+        ok[dynamic] &= visible
+        # Allow one skipped angular sample, with strict angular and metric
+        # caps. At least one beam must intersect the live cell's half-diagonal.
+        size = self.policy.surface_m
+        eligible = visible & (
+            (span <= self.policy.max_spacing_deg)
+            & (gap[dynamic] <= 2.25 * step)
+            & (distance[dynamic] * gap[dynamic] <= 2 * size)
+            & (distance[dynamic] * near[dynamic] <= size / math.sqrt(2))
         )
-        return ix[ok].tolist()
+        return ix[ok].tolist(), ix[dynamic[eligible]].tolist()
+
+    def crossed_edits(self, indices, hits, stamp):
+        # Sample phase varies from sweep to sweep. Keep only recent direct
+        # crossings, and require a fresh crossing on the deciding revolution.
+        policy = self.policy
+        cutoff = stamp - 3 * policy.confirm_s
+        if not self.crossings and not len(indices):
+            return
+        # Small changes in registration can place a return in an adjacent
+        # confirmation bin. Treat those as contradictory observations too.
+        protected = {(x + i, y + j) for x, y in hits
+                     for i in (-1, 0, 1) for j in (-1, 0, 1)}
+        for point, times in list(self.crossings.items()):
+            while times and times[0] < cutoff:
+                times.popleft()
+            if not times or tuple(round(v / self.pitch) for v in point) in protected:
+                del self.crossings[point]
+        for j in indices:
+            point = tuple(self.xy[j].tolist())
+            if tuple(round(v / self.pitch) for v in point) in protected:
+                continue
+            times = self.crossings.setdefault(point, deque())
+            times.append(stamp)
+            if len(times) >= policy.min_sweeps and stamp - times[0] >= policy.confirm_s:
+                del self.crossings[point]
+                yield point, int(self.occupied[j])
 
     def observe(self, grid, scan, pose, geometry):
         stamp = scan["stamp"]
@@ -192,6 +245,7 @@ class Evidence:
         self.last = stamp
         pts = scan_points(scan, geometry, degrees_per_bin=0.5)
         if not len(pts):
+            self.crossings.clear()
             return
         if self.grid is not grid:
             self.index(grid)
@@ -212,7 +266,8 @@ class Evidence:
         valid[valid] = self.present[idx[valid]] == ids[valid]
         known = set(map(tuple, bins[valid].tolist()))
         free = {}
-        for j in self.through(origin, world - origin):
+        strict, sparse = self.through(origin, world - origin, pose[2], mount)
+        for j in strict:
             point = tuple(self.xy[j].tolist())
             if tuple(round(v / self.pitch) for v in point) not in hits:
                 free[point] = int(self.occupied[j])
@@ -221,11 +276,16 @@ class Evidence:
             if tuple(round(v / self.pitch) for v in p) in hits:
                 del self.negative[p]
         lost = self.votes(self.negative, free, stamp)
+        for point, i in self.crossed_edits(sparse, hits, stamp):
+            free[point] = i
+            lost.append(point)
         won = self.votes(self.positive, hits.keys() - known, stamp)
         if not lost and not won:
             return
         for point in lost:
             i = free[point]
+            self.crossings.pop(point, None)
+            self.negative.pop(point, None)
             self.hit.difference_update(self.added.get(i, ()))
             if 66 <= self.raw[i] <= 100:
                 self.clear.add(point)

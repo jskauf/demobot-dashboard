@@ -272,7 +272,14 @@ function run() {
       result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Drive command rejected');
     }
-    if (result.mine === false) throw new Error('Another controller has the drive');
+    if (result.mine === false) {
+      if (result.armed === false) {
+        // Shutdown still sends zero. A disarmed motor has no command owner.
+        if (!v && !w && finishing !== null) return result;
+        throw new Error('Drive disarmed');
+      }
+      throw new Error('Another controller has the drive');
+    }
     if ((v || w) && (!result.armed || !result.online || result.fault || result.estop)) throw new Error('Motor controls unavailable');
     return result;
   }
@@ -361,6 +368,7 @@ function run() {
         if (!latest.drive?.online || !latest.drive.armed || latest.drive.estop || latest.drive.fault ||
             latest.drive.level !== route.level) {
           const reason = latest.drive?.estop ? 'E-stop active' : latest.drive?.fault ? 'Motor fault'
+            : latest.drive?.message === 'auto-stopped after standing still' ? 'Drive disarmed after standing still'
             : latest.drive && latest.drive.level !== route.level ? 'Drive speed changed' : 'Drive controls unavailable';
           void finish(reason);
           return;

@@ -41,17 +41,25 @@ class LidarBoundary {
     bool prefix(std::uint64_t us, const Node* nodes, std::size_t count) const {
         if (!previous_complete || !count || count > max_prefix || us <= previous_us ||
             us - previous_us < 60000 || us - previous_us > 260000) return false;
-        // Never defer a nearby, missing or invalid return. The current
-        // local planner considers distances below 2.5 m for obstacles.
+        // Dense capsules include an angular slot with both fields zero for
+        // a missed echo. It cannot prove a clear path or supply a return.
+        // Allow it only alongside a real, distant return at the seam.
+        bool distant = false;
         for (std::size_t i = 0; i < count; ++i) {
             const auto& n = nodes[i];
-            if (!at_zero(n) || !(n.quality >> 2) ||
+            if (!at_zero(n)) return false;
+            if (!n.dist_mm_q2 && !n.quality) continue;
+            // A nearby or malformed measurement always bypasses buffering.
+            if (!(n.quality >> 2) ||
                 n.dist_mm_q2 <= 2500*4 || n.dist_mm_q2 > 12000*4) return false;
+            distant = true;
         }
-        return true;
+        return distant;
     }
 
 public:
+    static constexpr std::size_t prefix_limit() { return max_prefix; }
+    bool waiting() const { return pending != 0; }
     // One successor only. On failure publish the short packet as-is so
     // normal sparse-scan and freshness guards take over.
     unsigned timeout_ms() const { return pending ? 150 : 1000; }
@@ -79,8 +87,10 @@ public:
                 ++joined;
             } else if (!flush(emit)) return false;
         } else if (prefix(us,nodes,count)) {
-            std::copy_n(nodes,count,saved);
-            pending = count;
+            // Retain the original start time even when the first slot
+            // was empty. Only actual measured nodes can join the next scan.
+            for (std::size_t i = 0; i < count; ++i)
+                if (nodes[i].dist_mm_q2) saved[pending++] = nodes[i];
             saved_us = us;
             previous_complete = false;
             return true;

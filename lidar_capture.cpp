@@ -97,14 +97,31 @@ int main(int argc, char **argv) {
         size_t count = sizeof(nodes) / sizeof(nodes[0]);
         sl_u64 first_us = 0;
         if (SL_IS_FAIL(driver->grabScanDataHqWithTimeStamp(nodes, count, first_us, boundary.timeout_ms()))) {
+            if (boundary.waiting())
+                std::fprintf(stderr, "LiDAR seam missing successor, reporting sparse scan\n");
             if (!boundary.flush(publish)) break;
             continue;
         }
+        // An SDK packet can contain more slots than the dashboard sees.
+        // Count the empty slots before the front mask changes the raw data.
+        const bool short_packet = count <= boundary.prefix_limit();
+        unsigned empty = 0;
+        if (short_packet)
+            for (size_t i = 0; i < count; ++i)
+                if (!nodes[i].dist_mm_q2 && !nodes[i].quality) ++empty;
+        const bool awaiting = boundary.waiting();
         const auto before = boundary.repairs();
         if (!boundary.push(first_us, nodes, count, publish)) break;
+        if (short_packet)
+            std::fprintf(stderr, "LiDAR short packet start_us=%llu slots=%zu empty=%u %s\n",
+                         static_cast<unsigned long long>(first_us), count, empty,
+                         boundary.waiting() ? "awaiting successor" : "reported sparse scan");
         if (boundary.repairs() != before)
             std::fprintf(stderr, "LiDAR joined zero-crossing fragment #%u to %zu-node sweep\n",
                          boundary.repairs(), count);
+        else if (awaiting)
+            std::fprintf(stderr, "LiDAR seam rejected successor start_us=%llu slots=%zu\n",
+                         static_cast<unsigned long long>(first_us), count);
     }
     if (c1 && rpm) lidar_motor::set_c1_rate(*channel, 600);
     driver->stop();

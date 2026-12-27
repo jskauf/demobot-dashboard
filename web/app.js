@@ -40,7 +40,8 @@ let lidarRate = '';
 let telemetryReceived = 0;
 let telemetryStamp = 0;
 let snapshotClocks = [];
-let lastQuickSnapshot = -Infinity;
+let streamReceived = -Infinity;
+let lastClockProbe = -Infinity;
 let snapshotPending = false;
 let cameraPixels = '';
 let seenTopics = '';
@@ -1238,12 +1239,14 @@ new IntersectionObserver(([entry]) => {
 function connectTelemetry() {
   if (telemetryStream || document.hidden) return;
   telemetryConnecting = performance.now();
+  streamReceived = -Infinity;
   const stream = new EventSource('/api/live');
   telemetryStream = stream;
   stream.onmessage = event => {
     if (telemetryStream !== stream) return;
     try {
       const data = JSON.parse(event.data);
+      if (data.clock_ms > telemetryStamp) streamReceived = performance.now();
       showTelemetry(data);
     } catch {
       // Ignore an incomplete message and keep displaying the most recent data.
@@ -1262,28 +1265,28 @@ function routePacketAge(stamp) {
 
 async function refreshRouteTelemetry() {
   if (document.hidden) return;
+  connectTelemetry();
   if (!enabledHere || !window.waypointNavigation?.hasRoute()) {
-    lastQuickSnapshot = -Infinity;
-    connectTelemetry();
+    lastClockProbe = -Infinity;
     return;
   }
   const sent = performance.now();
-  if (sent - lastQuickSnapshot > 240) connectTelemetry();
-  if (snapshotPending) return;
+  // Keep the 20 Hz event stream during a route. Polling alone skips an
+  // entire 100 ms slot whenever the previous request is still in flight.
+  // Sample the clock periodically, or provide fallback data during a gap.
+  const timely = () => performance.now() - streamReceived < 240 &&
+    routePacketAge(telemetryStamp) < 240;
+  if (snapshotPending || (timely() && sent - lastClockProbe < 2000)) return;
+  const stream = telemetryStream;
+  lastClockProbe = sent;
   snapshotPending = true;
   try {
     const data = await getJSON('/api/telemetry', 600);
+    if (document.hidden || telemetryStream !== stream) return;
     const received = performance.now();
     snapshotClocks = snapshotClocks.filter(sample => received - sample.sent < 8000);
     snapshotClocks.push({sent, upper: data.clock_ms - sent + 2});
-    const previous = lastQuickSnapshot;
-    if (received - sent < 160) lastQuickSnapshot = received;
-    showTelemetry(data);
-    // Once direct reads are keeping up, use only one connection for sensor data.
-    if (lastQuickSnapshot === received && received - previous < 240 && telemetryStream) {
-      telemetryStream.close();
-      telemetryStream = null;
-    }
+    if (!timely()) showTelemetry(data);
   } catch {
     connectTelemetry();
   } finally {
@@ -1313,7 +1316,7 @@ function checkFreshness() {
     display('driveHint', 'Waiting for fresh motor status.');
   }
   if (!document.hidden && cameraStream && now - cameraStreamActivity > 5600) resetCameraStream();
-  if (!document.hidden && telemetryStream && now - Math.max(telemetryConnecting, telemetryReceived) > 5200) {
+  if (!document.hidden && telemetryStream && now - Math.max(telemetryConnecting, streamReceived) > 5200) {
     telemetryStream.close();
     telemetryStream = null;
     connectTelemetry();

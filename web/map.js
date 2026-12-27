@@ -535,6 +535,50 @@ function createWaypointPlanner() {
     const rememberedAt = center => memory.some(hit =>
       Math.hypot(center[0]-hit[0],center[1]-hit[1]) <= request.radius+.03+(hit[2] || 0));
     const pivotOrigin = blocker(request.pose, 0.03) || rememberedAt(request.pose) ? null : request.pose.slice(0, 2);
+    // Only a waypoint route can approach a blocked goal. Keep the real goal
+    // intact so each replan tries it first. Search the robot's component of
+    // the inflated grid, never an isolated pocket on the far side of a wall.
+    function closestApproach(point) {
+      if (!pivotOrigin || request.exitRequired || !request.footprint || index(cell(point)) < 0) return null;
+      const [gx,gy] = gridPoint(point);
+      let best = -1, limit = Infinity, tie = Infinity;
+      const [sx,sy] = gridPoint(request.pose);
+      function consider(i) {
+        const x = i%w+.5, y = Math.floor(i/w)+.5;
+        const offset = (x-gx)**2 + (y-gy)**2;
+        if (offset > limit + 1e-8) return;
+        const travel = (x-sx)**2 + (y-sy)**2;
+        if (Math.abs(offset-limit) <= 1e-8 && travel >= tie) return;
+        best = i;
+        limit = offset;
+        tie = travel;
+      }
+      if (reachable) {
+        // An unsuccessful A* has already visited every reachable cell.
+        for (let i=0; i<reachable.length; i++) if (reachable[i]) consider(i);
+      } else {
+        const queue = new Int32Array(open.length), seen = new Uint8Array(open.length);
+        queue[0] = start.index;
+        seen[start.index] = 1;
+        let tail = 1;
+        // The inflated map border is always closed. Use the same diagonal
+        // rule as A*, including both adjacent cardinal cells.
+        for (let head=0; head<tail; head++) {
+          const i=queue[head];
+          consider(i);
+          for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) {
+            const j=i+dx+dy*w;
+            if (!open[j] || seen[j] || (dx && dy && (!open[i+dx] || !open[i+dy*w]))) continue;
+            seen[j]=1;
+            queue[tail++]=j;
+          }
+        }
+      }
+      if (best < 0) return null;
+      const center=world(best), offset=Math.sqrt(limit)*step;
+      if (blocker(center) || rememberedAt(center)) return null;
+      return {index:best, center, offset};
+    }
     const legs = [];
     const adjusted = [];
     for (const [n, point] of request.goals.entries()) {
@@ -618,7 +662,30 @@ function createWaypointPlanner() {
       if (start.reason) return { error: 'At robot · ' + start.reason.replace('from the target', 'from the axle') };
       reachable = null;
       let path = goal.reason ? null : search(start.index, goal.index);
-      if (!path && !returning) {
+      if (!path && request.allowPartial) {
+        const why = goal.reason || 'no clear route';
+        // A future obstruction cannot cancel a valid earlier leg. Do not
+        // route through a substitute or count it as a completed waypoint.
+        if (legs.length) return {legs, straight, pivotOrigin, usedDetail, correction, adjusted,
+          pendingReturn: label + ' blocked · will recheck on approach'};
+        const near = closestApproach(point);
+        if (near) {
+          const remaining = Math.hypot(point[0]-request.pose[0],point[1]-request.pose[1]);
+          const hold = remaining-near.offset <= step || near.index === start.index;
+          const center = hold ? request.pose.slice(0,2) : near.center;
+          const offset = hold ? remaining : near.offset;
+          const partial = {label, offset, why};
+          const direct = !hold && straightCorridor(request.pose, center, true);
+          const via = hold || direct ? [] : search(start.index, near.index)?.slice(1,-1).map(world);
+          if (via) {
+            if (!hold && !direct && start.center) via.unshift(start.center);
+            via.push(center);
+            return {legs:[via], straight:[direct], pivotOrigin, usedDetail, partial,
+              adjusted:[label+' blocked · closest clear stop '+Math.round(offset*100)+' cm short']};
+          }
+        }
+      }
+      if (!path && !returning && !request.allowPartial) {
         const [cx, cy] = cell(point);
         const reach = Math.ceil(0.35 / step);
         const nearby = [];
@@ -870,6 +937,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let straightLeg = false, pivotOrigin = null, planMessage = '', planError = '', guardMessage = '';
   let lastHealthyAt = 0, updatedAt = -Infinity, lastProgress = null, pausedProgress = null;
   let aligningStart = false, recapturingStart = false, arrivalStamp = null, arrivalSince = 0;
+  let partial = null, partialStop = null;
   const progress = {driving: {amount: 0, elapsed: 0}, turning: {amount: 0, elapsed: 0}};
   let observation = 0, requestedObservation = -1, approvedObservation = -1;
   let holdReason = '', recoveryScan = null, recoveryPose = null, needsPoseRecovery = false;
@@ -929,6 +997,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     exitRequired = false;
     exitWaitSince = null;
     aligningStart = recapturingStart = false;
+    partialStop = null;
     arrivalStamp = null;
     if (!directOnly) for (const state of Object.values(progress)) resetProgress(state);
     if (!Number.isInteger(nextGoal) || nextGoal < 0 || nextGoal > goals.length || (nextGoal === goals.length && !loopToStart)) {
@@ -1154,6 +1223,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     followStep = null;
     plannedBlocker = guardBlocker = null;
     correction = false;
+    partial = null;
     legs = [];
     planError = '';
     plannedAt = -Infinity;
@@ -1273,6 +1343,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const radius = Math.max(...layout.footprint.map(([x, y]) => Math.hypot(x, y))) + 0.055;
     requestPlan({
       directOnly, generation, exitRequired, allowCorrection:freshCorrectionData(),
+      allowPartial: !directOnly && !voiceMove,
       mapId,
       pose,
       goals: targets.slice(nextGoal),
@@ -1296,6 +1367,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return;
     }
     legs = data.legs || [];
+    partial = data.partial || null;
+    if (!partial) partialStop = null;
     straightLeg = data.straight?.[0] === true;
     pivotOrigin = data.pivotOrigin;
     correction = data.correction === true;
@@ -1842,11 +1915,41 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     if (side) return sideCommand();
     const returning = loopToStart && nextGoal === goals.length;
+    if (partial) {
+      // Face the approach point, never the blocked target's final heading.
+      aligningStart = recapturingStart = false;
+      arrivalStamp = null;
+      const stop = legs[0]?.at(-1);
+      if (!stop || now()-plannedAt > 1200) {
+        guardMessage = 'Holding · rechecking closest clear stop';
+        return pauseForExitCheck();
+      }
+      if (distance(pose,stop) <= .065) {
+        lastProgress = pausedProgress = null;
+        const gap = Math.round(distance(pose,routeTargets()[nextGoal])*100);
+        const reason = partial.label + ' blocked · stopped ' + gap + ' cm short';
+        guardMessage = reason + ' · rechecking';
+        // Allow a transient obstacle to clear. Finish explicitly short after
+        // fresh, stationary replans instead of waiting for idle disarm.
+        const wheels=sensorData.drive;
+        if (wheels?.rpm?.length===2 && wheels.rpm.every(r=>r===0) &&
+            Math.abs(wallClock()-wheels.rpm_stamp_ms)<220 && sensorData.mapping.id===mapId) {
+          partialStop ??= {at:now(), scan:sensorData.lidar.id};
+          if (now()-partialStop.at>=3000 && plannedAt>partialStop.at+2500 &&
+              sensorData.lidar.id!==partialStop.scan) {
+            stopRoute(reason);
+            return null;
+          }
+        } else partialStop = null;
+        return [0,0];
+      }
+      partialStop = null;
+    }
     const homeDistance = returning ? distance(pose, startPose) : Infinity;
     const atStart = homeDistance <= 0.05;
     const headingError = returning ? angleDiff(startPose[2], pose[2]) : 0;
     const headingReady = Math.abs(headingError) <= Math.PI / 36;
-    if (homeDistance <= (recapturingStart ? 0.035 : 0.05)) {
+    if (!partial && homeDistance <= (recapturingStart ? 0.035 : 0.05)) {
       aligningStart = true;
       recapturingStart = false;
     }
@@ -1857,7 +1960,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       recapturingStart = true;
     }
     const destination = legs[0]?.at(-1);
-    if (returning && atStart && headingReady) {
+    if (!partial && returning && atStart && headingReady) {
       const stamp = sensorData.mapping.pose_stamp_ms;
       if (arrivalStamp === null) {
         arrivalStamp = stamp;
@@ -1871,7 +1974,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     } else {
       arrivalStamp = null;
     }
-    if (returning ? atStart && headingReady : destination && distance(pose, destination) < (voiceMove ? .045 : .15)) {
+    if (!partial && (returning ? atStart && headingReady : destination && distance(pose, destination) < (voiceMove ? .045 : .15))) {
       nextGoal++;
       lastProgress = pausedProgress = null;
       invalidateRoute();
@@ -1918,7 +2021,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       guardMessage = '';
       return turn ? checkedMotion(0,-Math.sign(angle)*.19) : checkedMotion(.30,0);
     }
-    const homeApproach=returning && !aligningStart && !recapturingStart && !atStart &&
+    const homeApproach=returning && !partial && !aligningStart && !recapturingStart && !atStart &&
       homeDistance<=.42 && headingReady;
     const continueArc=lastProgress?.arc && (returning || (Math.abs(angle)>=.025 && distance(pose,corner)>=.30));
     if (!voiceMove && !exit && (turn || continueArc) && lastProgress?.waypoint===nextGoal &&
@@ -2325,7 +2428,23 @@ function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
     for (const [a,b,d,e] of scan.sectors)
       sector(x,y,tx+c*a-s*b,ty+s*a+c*b,tx+c*d-s*e,ty+s*d+c*e);
   }
-  return {update, poseAt, draw, drawRecent, drawFloor, reset};
+  // If two recent sweeps cannot support a filled sector, show only the
+  // actual measured rays from the last sweep. Fade with measurement age.
+  // The origin stays at the interpolated capture pose as the robot moves.
+  function drawRays(now, ray) {
+    const shown = poseAt(now), scan = scans.at(-1);
+    if (!shown || !scan || scanWorker) return;
+    const age = last.clock - scan.stamp + now - last.received;
+    if (age < 0 || age >= keepMs || (scan.sectors.length && age <= 250)) return;
+    const alpha = Math.min(1, (keepMs - age) / 250);
+    const {odom} = last;
+    const h = shown[2] - odom[2], c = Math.cos(h), s = Math.sin(h);
+    const tx = shown[0]-c*odom[0]+s*odom[1], ty = shown[1]-s*odom[0]-c*odom[1];
+    const x = tx+c*scan.x-s*scan.y, y = ty+s*scan.x+c*scan.y;
+    for (const [px,py] of scan.hits)
+      ray(x,y,tx+c*px-s*py,ty+s*px+c*py,alpha);
+  }
+  return {update, poseAt, draw, drawRecent, drawFloor, drawRays, reset};
 }
 
 if (typeof module !== 'undefined' && module.exports) {
@@ -2624,7 +2743,7 @@ if (typeof module !== 'undefined' && module.exports) {
         return;
       pending = true;
       planningAt = now();
-      requestPlan({generation, goals: targets.slice(first), first, returnIndex: loopToStart ? goals.length : -1});
+      requestPlan({generation, goals: targets.slice(first), first, returnIndex: loopToStart ? goals.length : -1, allowPartial:true});
     }
     planner.onmessage = ({ data }) => {
       if (data.floor) {
@@ -2850,10 +2969,10 @@ if (typeof module !== 'undefined' && module.exports) {
         const result = await new Promise((resolve, reject) => {
           homeCheck = {id: ++homeSequence, resolve};
           timeout = setTimeout(() => reject(new Error('Home check timed out · try again')), 2500);
-          requestPlan({homeCheck: homeCheck.id, goals: [target], first: 0, returnIndex: -1});
+          requestPlan({homeCheck: homeCheck.id, goals: [target], first: 0, returnIndex: -1, allowPartial:true});
         });
         if (!result.legs?.length) throw new Error(result.error || 'No clear route home');
-        if (distance(result.legs[0].at(-1), target) > 0.1) throw new Error('Home is blocked · clear the starting spot');
+        if (!result.partial && distance(result.legs[0].at(-1), target) > 0.1) throw new Error('Home is blocked · clear the starting spot');
         if (result.mapId !== tile?.id) throw new Error('Map changed · try again');
         checkReady();
         if (window.robotVoice && !await window.robotVoice.revokeMotion()) throw new Error('Voice selection is still active');
@@ -3052,16 +3171,30 @@ if (typeof module !== 'undefined' && module.exports) {
 
     function drawObservedFloor(width, height) {
       if (!tracked || !layout) return;
+      const t = now();
       ctx.save();
       ctx.fillStyle = 'rgba(44, 202, 176, .24)';
       ctx.beginPath();
-      overlay.drawFloor(now(), (x,y,ax,ay,bx,by) => {
+      overlay.drawFloor(t, (x,y,ax,ay,bx,by) => {
         ctx.moveTo(...screen(x,y,width,height));
         ctx.lineTo(...screen(ax,ay,width,height));
         ctx.lineTo(...screen(bx,by,width,height));
         ctx.closePath();
       });
       ctx.fill();
+      let opacity = 0;
+      ctx.beginPath();
+      overlay.drawRays(t, (x,y,ax,ay,alpha) => {
+        opacity = alpha;
+        ctx.moveTo(...screen(x,y,width,height));
+        ctx.lineTo(...screen(ax,ay,width,height));
+      });
+      if (opacity) {
+        ctx.globalAlpha = .23 * opacity;
+        ctx.strokeStyle = '#2ccab0';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
       ctx.restore();
     }
 

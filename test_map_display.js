@@ -290,6 +290,104 @@ function observed(view,t) {
   return out;
 }
 
+function rays(view,t) {
+  const lines=[];
+  view.drawRays(t,(...line)=>lines.push(line));
+  return lines;
+}
+
+test('missed sweep fades individual rays at the original scan pose, never fills stale floor',()=>{
+  const view=createMapDisplay({trackCells:false});
+  const hits=[beam(0),beam(1)];
+  sample(view,1000,origin,origin,hits);
+  sample(view,1100,origin,origin,hits);
+  assert.equal(observed(view,1100).length,1);
+  assert.deepEqual(rays(view,1100),[]);
+  for(const t of [1200,1300,1400]) {
+    const p=[(t-1100)/3000,0,(t-1100)/1000];
+    sample(view,t,p,p,[],1100);
+  }
+  assert.deepEqual(observed(view,1400),[]);
+  const fading=rays(view,1400);
+  assert.equal(fading.length,2);
+  for(const [i,v] of [0,0,2,0].entries()) close(fading[0][i],v);
+  assert.ok(fading[0][4]>0 && fading[0][4]<1);
+  assert.ok(rays(view,1480)[0][4]<fading[0][4]);
+  assert.deepEqual(rays(view,1550),[]);
+  sample(view,1550,origin,origin,[[.55,0]]);
+  assert.deepEqual(rays(view,1550),[[0,0,.55,0,1]]);
+  assert.deepEqual(observed(view,1550),[]);
+  assert.deepEqual(rays(view,1801),[]);
+});
+
+test('ray fallback needs a valid capture pose and resets on invalid data and jumps',()=>{
+  const view=createMapDisplay({trackCells:false});
+  sample(view,1000,origin,origin,[[2,0]],900);
+  assert.deepEqual(rays(view,1000),[]);
+  const p=[.1,0,0];
+  sample(view,1100,p,p,[[2,0]],1050);
+  close(rays(view,1100)[0][0],.05);
+  close(rays(view,1100)[0][2],2.05);
+  sample(view,1150,p,p,[],1050,{wheels_online:false});
+  assert.deepEqual(rays(view,1150),[]);
+  sample(view,1200,p,p,[[2,0]]);
+  sample(view,1300,origin,p,[]);
+  assert.deepEqual(rays(view,1300),[]);
+  const worker=createMapDisplay({scanWorker:true});
+  sample(worker,1000,origin,origin,[[1,0]]);
+  assert.deepEqual(rays(worker,1000),[]);
+});
+
+test('active routes retain streaming, bound fallback reads and ignore late replies after a page change',async()=>{
+  const app=fs.readFileSync(require.resolve('./web/app.js'),'utf8');
+  let now=0, polls=0, resolve;
+  const opened=[], seen=[];
+  const browser={
+    window:{waypointNavigation:{hasRoute:()=>true}},document:{hidden:false},
+    performance:{now:()=>now},enabledHere:true,telemetryStamp:0,driveOffset:null,
+    telemetryStream:null,streamReceived:-Infinity,lastClockProbe:-Infinity,
+    snapshotClocks:[],snapshotPending:false,telemetryConnecting:0,
+    EventSource:class {
+      constructor(path) {assert.equal(path,'/api/live');opened.push(this);}
+      close(){assert.fail('stream closed by route polling');}
+    },
+    showTelemetry:data=>{browser.telemetryStamp=data.clock_ms;seen.push(data.clock_ms);},
+    getJSON:()=>{polls++;return new Promise(r=>{resolve=r;});},
+  };
+  vm.runInNewContext(app.slice(app.indexOf('function connectTelemetry()'),app.indexOf('function checkFreshness()')),browser);
+  const push=stamp=>opened[0].onmessage({data:JSON.stringify({clock_ms:stamp})});
+  browser.connectTelemetry();
+  now=1000;
+  push(1000);
+  const probe=browser.refreshRouteTelemetry();
+  now=1050;
+  push(1050);
+  resolve({clock_ms:1005});
+  await probe;
+  assert.deepEqual(seen,[1000,1050]);
+  for(now=1100;now<=1800;now+=50) {
+    push(now);
+    await browser.refreshRouteTelemetry();
+  }
+  assert.equal(polls,1);
+  now=2100;
+  const fallback=browser.refreshRouteTelemetry();
+  await browser.refreshRouteTelemetry();
+  assert.equal(polls,2);
+  resolve({clock_ms:2100});
+  await fallback;
+  assert.equal(seen.at(-1),2100);
+  assert.equal(opened.length,1);
+  now=2300;
+  const late=browser.refreshRouteTelemetry();
+  browser.document.hidden=true;
+  browser.telemetryStream=null;
+  resolve({clock_ms:2300});
+  await late;
+  assert.equal(seen.at(-1),2100);
+  assert.equal(browser.snapshotPending,false);
+});
+
 test('while parked a new sweep updates the floor even when the SLAM image is identical',()=>{
   const view=createMapDisplay(), hits=[beam(0),beam(1),beam(40),beam(41)];
   const stationary=(t,points,stamp=t)=>sample(view,t,origin,origin,points,stamp,{id:23});
