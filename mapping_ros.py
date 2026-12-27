@@ -13,6 +13,7 @@ import time
 import threading
 from urllib.request import Request
 from control_bus import open_bridge as urlopen
+from control_timing import MotionReader, POSE_PERIOD
 import zlib
 import uuid
 
@@ -36,6 +37,10 @@ DASHBOARD = 'http://127.0.0.1:8090'
 
 def stamp_ms(stamp):
     return stamp.sec * 1000 + stamp.nanosec // 1_000_000
+
+def fetch_motion():
+    with urlopen(DASHBOARD + '/api/odometry-input', timeout=.09) as response:
+        return json.load(response)
 
 def post_mapping(path, data, timeout):
     request = Request(DASHBOARD + path, data=json.dumps(data, separators=(',', ':')).encode(),
@@ -251,6 +256,7 @@ class DemoBotMapping(Node):
         self.server_ticket = None
         self.last_pose_warning = self.last_bulk_warning = -10.
         self.wheel_stamp_ms = self.wheel_sample_id = self.odom_stamp_ms = None
+        self.odom_wheels = (None, None)
         self.wheel_generation = None
         self.latest_map = self.pending_map = None
         self.map_signature = None
@@ -276,15 +282,15 @@ class DemoBotMapping(Node):
         self.x = self.y = self.heading = 0.0
         self.linear_speed = self.turn_speed = 0.0
         self.clock_time = time.monotonic()
-        self.last_speed = 0.0
+        self.last_speed = -math.inf
         self.gyro = None
         self.gyro_epoch = None
         self.gyro_offset = 0.0
         self.listener = MappingTransformReceiver(self.buffer, self.context)
         self.publish_sensor_frames()
-        self.create_timer(.05, self.read_motion)
-        self.create_timer(.035, self.update_odometry)
-        self.create_timer(.05, self.update_dashboard)
+        self.create_timer(POSE_PERIOD, self.update_pose)
+        # Start the read a quarter period ahead. Never wait for it in ROS.
+        self.motion_reader = MotionReader(fetch_motion, time.monotonic() + .75 * POSE_PERIOD)
 
     def publish_sensor_frames(self):
         def static_frame(name, geometry):
@@ -303,16 +309,23 @@ class DemoBotMapping(Node):
             transforms.append(static_frame('ultrasonic_' + str(sensor['channel']) + '_frame', sensor))
         self.static_tf.sendTransform(transforms)
 
-    def read_motion(self):
+    def update_pose(self):
+        motion = self.motion_reader.take()
+        if motion is not None:
+            self.apply_motion(motion)
+        self.update_odometry()
+        self.update_dashboard()
+
+    def apply_motion(self, motion):
         try:
-            with urlopen(DASHBOARD + '/api/odometry-input', timeout=.09) as response:
-                motion = json.load(response)
-            self.gyro = motion['gyro']
+            gyro = motion['gyro']
+            if gyro is None or (isinstance(gyro, dict) and 'epoch' in gyro and
+                                all(type(gyro.get(k)) in (int, float) and math.isfinite(gyro[k])
+                                    for k in ('stamp', 'rate', 'yaw'))):
+                self.gyro = gyro
             wheels = motion['wheels']
             if not wheels or not wheels['online'] or len(wheels['rpm']) != 2:
-                self.last_speed = -math.inf
-                self.wheel_sample_id = self.wheel_stamp_ms = None
-                return
+                raise ValueError('Wheels unavailable')
             generation = wheels.get('drive_generation')
             sample = wheels['rpm_sample_id']
             stamp = wheels['rpm_stamp_ms']
@@ -323,17 +336,20 @@ class DemoBotMapping(Node):
             acquired = wheels.get('rpm_mono_ms')
             age = now - acquired/1000 if acquired is not None else time.time() - stamp/1000
             if not -.001 <= age <= .7:
-                self.last_speed = -math.inf
-                return
+                raise ValueError('Expired wheel sample')
             speed_per_rpm = math.tau * GEOMETRY['wheel_radius_m'] / 60
-            left, right = [rpm * speed_per_rpm for rpm in wheels['rpm']]
+            rpm = wheels.get('odom_rpm', wheels['rpm'])
+            if len(rpm) != 2 or not all(type(x) in (int, float) and math.isfinite(x) for x in rpm):
+                raise ValueError('Invalid wheel pair')
+            left, right = [x * speed_per_rpm for x in rpm]
             self.linear_speed = (left + right) / 2
             self.turn_speed = (right - left) / GEOMETRY['wheel_track_m']
             self.wheel_stamp_ms, self.wheel_sample_id = stamp, sample
             self.wheel_generation = generation
             self.last_speed = now - age
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+        except (ValueError, KeyError, TypeError):
+            self.last_speed = -math.inf
+            self.wheel_sample_id = self.wheel_stamp_ms = None
 
     def update_odometry(self):
         now = time.monotonic()
@@ -341,6 +357,9 @@ class DemoBotMapping(Node):
         self.clock_time = now
         if now - self.last_speed > .7:
             self.linear_speed = self.turn_speed = 0.0
+            self.odom_wheels = (None, None)
+        else:
+            self.odom_wheels = (self.wheel_stamp_ms, self.wheel_sample_id)
         turn_speed = self.turn_speed
         heading_change = turn_speed * dt
         gyro = self.gyro
@@ -615,8 +634,8 @@ class DemoBotMapping(Node):
             pose = pose_stamp = correction_stamp = None
         data = {'map_bridge_instance': self.bridge_instance, 'map_operation_result': self.graph_result, 'pose': pose, 'pose_stamp_ms': pose_stamp, 'map_odom_stamp_ms': correction_stamp,
                 'pose_emitted_ms': round(time.time() * 1000), 'odom_stamp_ms': self.odom_stamp_ms,
-                'odom_pose': [self.x, self.y, self.heading], 'wheel_stamp_ms': self.wheel_stamp_ms,
-                'wheel_sample_id': self.wheel_sample_id, 'wheels_online': time.monotonic() - self.last_speed <= .7,
+                'odom_pose': [self.x, self.y, self.heading], 'wheel_stamp_ms': self.odom_wheels[0],
+                'wheel_sample_id': self.odom_wheels[1], 'wheels_online': time.monotonic() - self.last_speed <= .7,
                 'reset_done': self.reset_done, 'ticket': self.server_ticket}
         self.pose_future = self.io.submit(post_mapping, '/internal/mapping', data, .35)
         self.deliver_bulk()
@@ -629,6 +648,7 @@ def main():
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
+        node.motion_reader.close()
         node.listener.close()
         node.trail_decoder.close()
         node.io.shutdown(wait=True, cancel_futures=True)

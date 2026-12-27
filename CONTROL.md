@@ -7,10 +7,13 @@ The onboard supervisor requests one decision every 25 ms. The drive service in b
 | UWB | 40 Hz per receiver | Both receivers share block numbers. The Pi keeps 330 seconds of chart data and up to 96 recent records for Follow. |
 | Arducam | 30 FPS | Native 1280 × 720 MJPEG with a 20 FPS fallback. The detector takes the latest available frame. |
 | Person tracking | 40 Hz | Recheck range, sensor freshness, map clearance and command expiry on each decision. Only distinct camera frames count as identity evidence. |
-| Pose | 20 Hz | Keep up to 700 ms of recent poses to match camera exposures. |
+| Pose | 40 Hz | Integrate odometry and publish position together. Keep the wheel ID and timestamp used for that integration. |
+| Wheels | 20 Hz armed, 2 Hz parked | Use fractional RPM for odometry and the existing whole RPM values for control checks. |
 | LiDAR | 9 / 10 / 12 Hz on the tested C1 | Use the measured scan interval. Repeated decisions do not refresh a scan. |
 
 The rates describe scheduling or capture. Inference can finish less often than the camera delivers frames. The controller may hold motion when readings expire or a map update invalidates its plan.
+
+The ROS motion reader polls the local supervisor on a separate thread with one request in flight. The position timer takes the latest completed reply without waiting. Repeated wheel samples retain their acquisition times. Gyro data expires after 180 ms and wheel speed expires after 700 ms. Position updates between scans use odometry. They do not count as new LiDAR measurements or map corrections.
 
 ## C1 speed control
 

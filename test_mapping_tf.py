@@ -60,6 +60,27 @@ class LocalTransformTest(unittest.TestCase):
         result = self.node.buffer.lookup_transform('map', 'base_link', b.Time())
         self.assertEqual(b.stamp_ms(result.header.stamp), 1200)
 
+    def test_wheel_metadata_belongs_to_integration_and_expires_on_source_time(self):
+        n = self.node
+        n.wheel_stamp_ms, n.wheel_sample_id = 910, 40
+        self.write_odom(1000)
+        n.wheel_stamp_ms, n.wheel_sample_id = 1020, 41
+        self.assertEqual(n.odom_wheels, (910, 40))
+        self.write_odom(1025)
+        self.assertEqual(n.odom_wheels, (1020, 41))
+        n.last_speed = time.monotonic() - .71
+        n.linear_speed, n.turn_speed = .3, .4
+        self.write_odom(1800)
+        self.assertEqual(n.odom_wheels, (None, None))
+        self.assertEqual((n.linear_speed,n.turn_speed), (0.,0.))
+
+    def test_expired_gyro_falls_back_to_wheel_rate(self):
+        n = self.node
+        n.gyro = dict(epoch=1, stamp=time.monotonic()-.2, rate=8., yaw=0.)
+        n.turn_speed = .2
+        self.write_odom(1000)
+        self.assertEqual(n.odom.publish.call_args.args[0].twist.twist.angular.z, .2)
+
 
     def test_trail_reset_skips_inflight_results_and_coalesces_updates(self):
         from concurrent.futures import Future

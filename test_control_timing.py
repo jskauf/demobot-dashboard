@@ -5,7 +5,7 @@ from pathlib import Path
 import ast, json, math, time, threading, unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from control_timing import DriveSnapshots, next_slot
+from control_timing import DriveSnapshots, MotionReader, next_slot
 
 
 def reply(seq=1, generation='g1', wheel=1, **kw):
@@ -14,6 +14,48 @@ def reply(seq=1, generation='g1', wheel=1, **kw):
 
 
 class Timing(unittest.TestCase):
+    def test_fractional_pair_follows_the_original_sample(self):
+        cache = DriveSnapshots()
+        first = cache.accept(reply(odom_rpm=[2.1,1.9]),1,1.05,1050)
+        self.assertEqual(first['rpm'], [2,2])
+        self.assertEqual(first['odom_rpm'], [2.1,1.9])
+        changed = cache.accept(reply(2,odom_rpm=[2.2,1.9]),1.1,1.2,1200)
+        self.assertIsNone(changed['rpm_stamp_ms'])
+        self.assertNotIn('odom_rpm', changed)
+        for i, bad in enumerate(([1,50], [2], [math.nan,2], None), 3):
+            s = cache.accept(reply(i,wheel=i,odom_rpm=bad),1.1,1.2,1200)
+            self.assertNotIn('odom_rpm', s)
+            self.assertEqual(s['rpm'], [2,2])
+
+    def test_worker_coalesces_late_reads_and_shuts_down(self):
+        started, release, third = threading.Event(), threading.Event(), threading.Event()
+        values = iter([OSError(), 2, 3])
+        def fetch():
+            if third.is_set():
+                raise OSError()
+            v = next(values)
+            if isinstance(v, OSError):
+                raise v
+            if v == 2:
+                started.set()
+                release.wait(2.)
+            else:
+                third.set()
+            return v
+        reader = MotionReader(fetch, time.monotonic(), period=.005)
+        try:
+            self.assertTrue(started.wait(1))
+            self.assertIsNone(reader.take())
+            self.assertFalse(third.is_set())
+            release.set()
+            self.assertTrue(third.wait(1))
+        finally:
+            release.set()
+            reader.close()
+        self.assertFalse(reader.worker.is_alive())
+        self.assertEqual(reader.take(), 3)
+        self.assertIsNone(reader.take())
+
     def test_skipped_slots(self):
         self.assertAlmostEqual(next_slot(10.,.05,10.012),10.05)
         self.assertAlmostEqual(next_slot(10.,.05,10.154),10.20)
@@ -80,18 +122,38 @@ class Bridge(unittest.TestCase):
         now.monotonic.return_value=1.06
         od=SimpleNamespace(wheel_sample_id=None,wheel_generation=None)
         data={'gyro':None,'wheels':reply(1,online=True)}
-        def read(*a,**kw):return BytesIO(json.dumps(data).encode())
-        poll=method('mapping_ros.py','read_motion',dict(json=json,time=now,math=math,urlopen=read,
-              GEOMETRY={'wheel_radius_m':.1,'wheel_track_m':.3},DASHBOARD='test'))
-        poll(od)
+        apply=method('mapping_ros.py','apply_motion',dict(time=now,math=math,
+              GEOMETRY={'wheel_radius_m':.1,'wheel_track_m':.3}))
+        data['wheels']['odom_rpm'] = [1.9, 2.3]
+        apply(od,data)
+        self.assertAlmostEqual(od.linear_speed, 2.1 * math.tau*.1/60)
+        self.assertAlmostEqual(od.turn_speed, .4 * math.tau*.1/60/.3)
         self.assertAlmostEqual(od.last_speed,1.)
         now.monotonic.return_value=1.25
-        poll(od)
+        apply(od,data)
         self.assertAlmostEqual(od.last_speed,1.)
         data['wheels']=reply(2,'g2',1,online=False)
-        poll(od)
+        apply(od,data)
         self.assertIsNone(od.wheel_stamp_ms)
         self.assertLess(od.last_speed,0)
+        data['wheels']=reply(3,'g2',1,online=True)
+        apply(od,data)
+        self.assertAlmostEqual(od.linear_speed, 2 * math.tau*.1/60)
+        self.assertEqual(od.wheel_generation,'g2')
+        now.monotonic.return_value=2.
+        data['wheels']=reply(4,'g2',2,online=True)
+        apply(od,data)
+        self.assertIsNone(od.wheel_stamp_ms)
+
+    def test_pose_tick_consumes_only_completed_data_before_integrating(self):
+        tick=method('mapping_ros.py','update_pose',{})
+        node=Mock()
+        node.motion_reader.take.side_effect=[None,{'wheels':None}]
+        tick(node)
+        tick(node)
+        self.assertEqual([c[0] for c in node.mock_calls],[
+            'motion_reader.take','update_odometry','update_dashboard',
+            'motion_reader.take','apply_motion','update_odometry','update_dashboard'])
 
     def test_display_decoder_keeps_latest_and_resets(self):
         worker=Mock()

@@ -45,7 +45,7 @@ from follow_service import FollowService, BearingFeed
 from follow_grid import crop_grid
 from floor_occupancy import LiveFloor
 from floor_updates import Edits, Evidence
-from control_timing import DriveSnapshots, next_slot
+from control_timing import DriveSnapshots, POSE_PERIOD, next_slot
 
 ROOT = Path(__file__).resolve().parent
 CAMERA = '/dev/v4l/by-id/usb-Arducam_Technology_Co.__Ltd._Arducam_1080P_Low_Light_UC684-video-index0'
@@ -71,7 +71,7 @@ live_floor = LiveFloor()
 floor_frames = queue.Queue(maxsize=1)
 empty_floor = Edits()
 floor_edits = empty_floor
-pose_history = deque(maxlen=12)
+pose_history = deque(maxlen=math.ceil(.6 / POSE_PERIOD))  # Preserve the LiDAR alignment window.
 routes = RouteService(ROOT, drive_lock)
 motor_link = MotorLink()
 trajectory_until = 0.
@@ -683,7 +683,7 @@ def botdrive(path, data=None):
             with urlopen(request, timeout=.3) as result:
                 status,code = json.load(result),result.status
         reply = {key: status[key] for key in (
-            'drive_generation', 'drive_seq', 'drive_skipped_slots', 'rpm_mono_ms',
+            'drive_generation', 'drive_seq', 'drive_skipped_slots', 'rpm_mono_ms', 'odom_rpm',
             'armed', 'online', 'estop', 'fault', 'volts', 'level', 'levels',
             'message', 'web_arm_session', 'driver', 'rpm', 'rpm_stamp_ms', 'rpm_sample_id', 'remote', 'pin', 'mine', 'follow_active', 'follow_capable',
         ) if key in status}

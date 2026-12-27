@@ -110,12 +110,15 @@ class DisplayTests(unittest.TestCase):
 
     def test_dashboard_missing_viewer_field_preserves_original_behavior(self):
         node = Mock(trail_decoder=self.q, reset_future=None, reset_done=None, server_ticket=1,
-                    graph_op=None, loaded_after_ms=0, last_speed=1.)
+                    graph_op=None, loaded_after_ms=0, last_speed=1.,
+                    odom_wheels=(900, 9), wheel_stamp_ms=950, wheel_sample_id=10)
         node.buffer.lookup_transform.side_effect = LookupError
         for fields, expected in (({'trajectory_viewer': False}, False), ({}, True)):
             node.pose_future = Future()
             node.pose_future.set_result(dict(reset=0, ticket=1, **fields))
             self.b.update_dashboard(node)
+            packet = node.io.submit.call_args.args[2]
+            self.assertEqual((packet['wheel_stamp_ms'], packet['wheel_sample_id']), (900, 9))
             self.assertIs(self.q.viewer, expected)
         self.assertEqual(node.io.submit.call_count, 2)
 

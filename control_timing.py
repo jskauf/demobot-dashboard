@@ -1,10 +1,47 @@
 """Scheduling and ordering primitives for the Pi's local status stream."""
 import math
+import threading
+import time
+
+POSE_PERIOD = 1 / 40
 
 
 def next_slot(scheduled, period, now):
     """Keep absolute phase. Never issue a burst to make up for missed ticks."""
     return scheduled + period * max(1, math.floor((now - scheduled) / period) + 1)
+
+
+class MotionReader:
+    """One local read in flight, one completed sample, no queue of old reads."""
+    def __init__(self, fetch, first_due, period=POSE_PERIOD):
+        self.fetch = fetch
+        self.period = period
+        self.stopping = threading.Event()
+        self.lock = threading.Lock()
+        self.latest = None
+        self.worker = threading.Thread(target=self._run, args=(first_due,), name='odom-input')
+        self.worker.start()
+
+    def _run(self, due):
+        while not self.stopping.wait(max(0., due - time.monotonic())):
+            try:
+                data = self.fetch()
+            except (OSError, ValueError):
+                # The last applied measurements expire on their original clocks.
+                pass
+            else:
+                with self.lock:
+                    self.latest = data
+            due = next_slot(due, self.period, time.monotonic())
+
+    def take(self):
+        with self.lock:
+            data, self.latest = self.latest, None
+        return data
+
+    def close(self):
+        self.stopping.set()
+        self.worker.join()
 
 
 class DriveSnapshots:
@@ -44,12 +81,19 @@ class DriveSnapshots:
         stamp = status.get('rpm_stamp_ms')
         mono = status.get('rpm_mono_ms')
         speeds = status.get('rpm')
+        fine = result.pop('odom_rpm', None)
         valid = (type(sample) is int and sample >= 0 and type(stamp) is int and
                  0 < stamp <= wall_ms+50 and isinstance(speeds,list) and len(speeds)==2
                  and all(type(v) in (int,float) and math.isfinite(v) for v in speeds)
                  and (gen is None or (type(mono) in (float,int) and 0 <= mono <= received*1000+1)))
         if valid:
-            candidate = (sample,stamp,mono,tuple(speeds))
+            # Keep fractional feedback only if it matches this complete pair.
+            # Older services still supply valid whole-RPM odometry.
+            if not (isinstance(fine, list) and len(fine) == 2 and
+                    all(type(x) in (int, float) and math.isfinite(x) and round(x) == r
+                        for x, r in zip(fine, speeds))):
+                fine = None
+            candidate = (sample,stamp,mono,tuple(speeds),tuple(fine) if fine else None)
             prev = self.wheel
             if prev is not None:
                 valid = candidate == prev or (sample > prev[0] and
@@ -57,6 +101,8 @@ class DriveSnapshots:
         if valid:
             self.wheel = candidate
             result['rpm'] = list(speeds)
+            if fine is not None:
+                result['odom_rpm'] = list(fine)
         else:
             result.update(rpm=[],rpm_stamp_ms=None,rpm_sample_id=None,rpm_mono_ms=None)
         return result
