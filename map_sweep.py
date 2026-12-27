@@ -126,6 +126,7 @@ class SweepMatch:
     final_scan: dict
     odometry: list
     finished: float
+    views: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -369,4 +370,4 @@ class MapSweep:
             error.end = end
             raise error
         return SweepMatch(list(map(float,result['pose'])), combined, virtual,
-                          end.scan, end.odom, end.finished)
+                          end.scan, end.odom, end.finished, tuple(views))

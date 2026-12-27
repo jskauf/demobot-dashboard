@@ -391,7 +391,7 @@ class MapLibrary:
             path.unlink(missing_ok=True)
         return None
 
-    def localize_grid(self, prepared, instance, completed=None, *, viewpoint=None):
+    def localize_grid(self, prepared, instance, completed=None, *, viewpoint=None, corroborate=False):
         from map_alignment import align_grids, confirm_alignment, confirm_walls, ScanDisagreement
         from map_matching import prepare_map
         self.operation_update(message='Aligning live walls with the saved map…')
@@ -466,24 +466,34 @@ class MapLibrary:
         # observed occupancy grid. It may disambiguate duplicated corridors
         # in an extended floor. Never match a graph against its own map.
         identity = self.operation.get('id')
-        if (not self.active_id and (not self.recovery.exists() or (handoff and handoff.get('parked_scans'))) and not viewpoint
-                and identity and self.selected_id==identity and
-                (not handoff or handoff.get('parked_scans'))):
+        turn = bool(completed and completed.views)
+        independent = not self.active_id and not self.recovery.exists()
+        parked = handoff and handoff.get('parked_scans')
+        if (not viewpoint and identity and self.selected_id == identity and
+                (turn or parked or (independent and not handoff))):
             base_id = self.reference_id(identity)
             if base_id != identity:
                 from floor_consensus import resolve
                 try:
-                    independent = prepare_map(tile) if completed and completed.views else live
                     reference = prepare_map(self.preview(base_id))
                     self.operation_update(message='Checking both floor revisions…')
-                    result = resolve(reference,prepared,independent,reference_pose,next_frame,
+                    # A working graph can contain the target's old walls.
+                    # In that case use only the measured turn, never the tile.
+                    source = prepare_map(tile) if turn and independent else live
+                    result = resolve(reference,prepared,source,reference_pose,next_frame,
                                      deadline,instance,odom)
                     check(self.snapshot()[1],time.time()*1000)
+                    if corroborate and not nearby(completed.pose,result[0],.10,.08):
+                        raise AlignmentInvalidated('Turn and surrounding walls disagree')
                     return result
                 except AlignmentInvalidated:
                     raise
                 except (NeedsSeed,ValueError) as exc:
                     print('Independent floor check inconclusive:',exc,flush=True)
+        if corroborate:
+            # Preserve the original panorama checks when there is no
+            # stronger independent match. No second movement is requested.
+            return None
         seed = align_grids(prepared, live, reference_pose, deadline)
         def surround():
             from map_alignment import confirm_surround
@@ -753,6 +763,23 @@ class MapLibrary:
                 raise
         self.operation_update(message='Confirming 360° position…')
         self.verify_sweep(saved, evidence, round(time.time()*1000))
+        # A coarse panorama can be unique but sensitive to a small correction
+        # on graph load. Freeze a full and distant solution before the load,
+        # so the actual restored transform can be checked on both revisions.
+        identity = self.operation.get('id')
+        if (instance and identity and identity == self.selected_id and
+                isinstance(getattr(evidence,'views',None),tuple) and evidence.views and
+                self.reference_id(identity) != identity):
+            time.sleep(max(0., evidence.finished + .8 - time.monotonic()))
+            try:
+                verified = self.localize_grid(saved, instance, evidence, corroborate=True)
+            except AlignmentInvalidated:
+                raise
+            except NeedsSeed as exc:
+                print('Turn cross-check unavailable:',exc,flush=True)
+            else:
+                if verified is not None:
+                    return verified
         return evidence.pose, evidence
 
     def verify_sweep(self, prepared, evidence, after, restored=False):

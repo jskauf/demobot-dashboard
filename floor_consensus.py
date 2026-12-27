@@ -91,7 +91,10 @@ def predict_local(grids, front, anchor):
 
 
 def resolve(reference, current, live, origin, fresh, deadline, instance, odom):
-    if any(np.array_equal(g['distance'], live['distance']) for g in (reference,current)):
+    # A turn cloud contains only the nine actual stopped views. A grid
+    # instead must come from the independent graph before any map load.
+    if 'turn_points' not in live and any(
+            np.array_equal(g['distance'], live['distance']) for g in (reference,current)):
         raise NeedsSeed('An independent live map is required')
     pts = wall_points(live,origin)
     far = pts[np.linalg.norm(pts,axis=1)>=2.]
