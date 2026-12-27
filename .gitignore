@@ -17,3 +17,5 @@ __pycache__/
 /backup-*/
 /models/osnet_x1_0.hef
 /lidar_rates.json
+
+/.onboard/

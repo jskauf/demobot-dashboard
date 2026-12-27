@@ -7,13 +7,24 @@ const readline = require('node:readline');
 const { createWaypointPlanner, createRouteController } = require('./web/map.js');
 const runtimeInitMs = Math.round(process.uptime()*1000);
 
-// The only drive endpoint used here is the dashboard's guarded local command path.
+// In production all transfers are local IPC. Separate sockets keep grid
+// delivery off the control channel. No HTTP retry if a local request fails.
+const {RouteLink} = require('./route_link.js');
+const controlPath = process.env.BOTBOX_CONTROL_SOCKET;
+const link = controlPath && new RouteLink(controlPath);
+const auxiliary = controlPath && new RouteLink(controlPath);
+// Standalone HTTP fixtures use a loopback-only test service.
 const dashboard = new URL(process.env.BOTBOX_DASHBOARD_URL || 'http://127.0.0.1:8090');
 if (dashboard.protocol !== 'http:' || dashboard.hostname !== '127.0.0.1') {
   throw new Error('Waypoint executor requires the loopback dashboard');
 }
 
 async function readJSON(path, timeout = 500) {
+  if (link) {
+    if (path === '/api/layout') return new RouteLink(controlPath).call('layout', {}, timeout);
+    if (path === '/api/telemetry') return link.call('snapshot', {}, timeout);
+    throw Error('Unknown control operation');
+  }
   // The local server writes HTTP/1.1 headers and body separately. Closing
   // each loopback connection avoids a delayed ACK on the next short reply.
   const response = await fetch(new URL(path, dashboard), {
@@ -24,7 +35,8 @@ async function readJSON(path, timeout = 500) {
   return response.json();
 }
 
-async function readGrid() {
+async function readGrid(warm=false) {
+  if (link) return (warm ? new RouteLink(controlPath) : auxiliary).call('grid', {}, 1500);
   const response = await fetch(new URL('/api/route/grid', dashboard), {
     headers: {Connection:'close', 'Accept-Encoding':'identity', 'X-BotBox-Grid':'1'},
     signal: AbortSignal.timeout(1500), redirect:'error',
@@ -83,7 +95,7 @@ async function plannerThread() {
   parentPort.on('message', async ({type, request}) => {
     try {
       if (type === 'warm') {
-        const packet = await readGrid();
+        const packet = await readGrid(true);
         if (activated) return;
         const grid = decodeGrid(gridHeader(packet));
         planner.prepare(grid);
@@ -143,6 +155,48 @@ function previousReturns(latest) {
     throw new Error('Invalid previous obstacle readings');
   return saved.hits;
 }
+// One observation and command at a time. Charge all work (including the
+// acknowledgement and publication) to this interval. A late cycle gets one
+// fresh read after yielding to I/O, never a queue of missed timer ticks.
+function createDriveScheduler(tick, {
+  now = () => performance.now(), delay = setTimeout, cancelDelay = clearTimeout,
+  defer = setImmediate, cancelDefer = clearImmediate,
+} = {}) {
+  let started = false, stopped = false, cancel = null;
+  function schedule(due) {
+    if (stopped) return;
+    const left = due - now();
+    if (left > 0) {
+      const timer = delay(() => runOnce(due), Math.ceil(left));
+      cancel = () => cancelDelay(timer);
+    } else {
+      const wake = defer(() => runOnce(due));
+      cancel = () => cancelDefer(wake);
+    }
+  }
+  async function runOnce(due) {
+    cancel = null;
+    if (stopped) return;
+    const at = now();
+    // Node may wake a fractional millisecond early.
+    if (at < due) return schedule(due);
+    await tick(at);
+    schedule(at + 50);
+  }
+  return {
+    start() {
+      if (started || stopped) return;
+      started = true;
+      return runOnce(-Infinity);
+    },
+    stop() {
+      stopped = true;
+      cancel?.();
+      cancel = null;
+    },
+  };
+}
+
 function run() {
   const input = readline.createInterface({input: process.stdin, terminal: false});
   const workerStarted = performance.now();
@@ -165,13 +219,13 @@ function run() {
   let lastHealthy = performance.now();
   let lastDrive = null;
   let lastVoiceMotion = null;
-  let cyclePending = false;
+  const scheduler = createDriveScheduler(driveTick);
   let finishing = null;
   let lastState = '';
   let lastReport = 0;
   let occupancyKey;
   let inFlight = Promise.resolve();
-  let timer, previousTick = null, gridLoadMs = null;
+  let previousTick = null, gridLoadMs = null;
   const trace = createRouteTrace();
 
   function publish(state) {
@@ -199,15 +253,21 @@ function run() {
   }
 
   async function send(v, w) {
-    const response = await fetch(new URL('/api/drive/cmd', dashboard), {
-      method: 'POST',
-      headers: {Connection: 'close', 'Content-Type': 'application/json', 'X-DemoBot-Drive': '1',
-        'X-DemoBot-Route': route.routeToken, Origin: dashboard.origin},
-      body: JSON.stringify({id: route.id, pin: route.pin || '', v, w, time_ms: Date.now()}),
-      signal: AbortSignal.timeout(650), redirect:'error',
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || 'Drive command rejected');
+    let result;
+    if (link) {
+      result = await link.call('command', {token:route.routeToken, id:route.id, v, w,
+        time_ms:Date.now(), ticket:resetTicket, level:route.level}, 650);
+    } else {
+      const response = await fetch(new URL('/api/drive/cmd', dashboard), {
+        method: 'POST',
+        headers: {Connection: 'close', 'Content-Type': 'application/json', 'X-DemoBot-Drive': '1',
+          'X-DemoBot-Route': route.routeToken, Origin: dashboard.origin},
+        body: JSON.stringify({id: route.id, pin: route.pin || '', v, w, time_ms: Date.now()}),
+        signal: AbortSignal.timeout(650), redirect:'error',
+      });
+      result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Drive command rejected');
+    }
     if (result.mine === false) throw new Error('Another controller has the drive');
     if ((v || w) && (!result.armed || !result.online || result.fault || result.estop)) throw new Error('Motor controls unavailable');
     return result;
@@ -216,7 +276,7 @@ function run() {
   async function finish(reason) {
     if (finishing !== null) return;
     finishing = reason || 'Route stopped';
-    clearInterval(timer);
+    scheduler.stop();
     controller?.stop(finishing);
     // Wait for any previous write before zero. The motor service also expires
     // commands independently if this process or the dashboard exits abruptly.
@@ -283,10 +343,8 @@ function run() {
     if (finishing === null) void finish('Planner exited');
   });
 
-  async function driveTick() {
-    if (cyclePending || finishing !== null) return;
-    cyclePending = true;
-    const started = performance.now();
+  async function driveTick(started) {
+    if (finishing !== null) return;
     const tickMs = previousTick === null ? null : Math.round(started-previousTick);
     previousTick = started;
     let readMs = null;
@@ -345,7 +403,8 @@ function run() {
         if (route.voiceMove && command.some(Boolean)) lastVoiceMotion = Date.now();
         lastDrive = command;
         inFlight = send(...command);
-        await inFlight;
+        const reply = await inFlight;
+        if (link && reply.timing) Object.assign(cycle, reply.timing);
         if (command.some(Boolean)) timing.startToMotionMs ??= Date.now()-route.startedMs;
       }
       if (finishing === null) {
@@ -357,8 +416,6 @@ function run() {
       }
     } catch (error) {
       void finish('Route stopped · ' + error.message);
-    } finally {
-      cyclePending = false;
     }
   }
 
@@ -388,8 +445,7 @@ function run() {
       requestGrid();
       // 20 Hz maximum, with at most one observation and command in flight.
       // Repeated hardware samples keep their original freshness timestamps.
-      timer = setInterval(driveTick, 50);
-      void driveTick();
+      void scheduler.start();
     } catch (error) {
       void finish('Route could not start · ' + error.message);
     }
@@ -410,4 +466,4 @@ function run() {
 
 if (!isMainThread) void plannerThread();
 else if (require.main === module) run();
-else module.exports = {voicePlanIssue, voiceMoveIssue};
+else module.exports = {voicePlanIssue, voiceMoveIssue, createDriveScheduler};

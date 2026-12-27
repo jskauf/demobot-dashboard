@@ -1,6 +1,9 @@
 """DemoBot sensor collection and same-origin web interface."""
 
 import argparse
+import sys
+from control_bus import ADDRESS, Service
+from motor_link import MotorLink
 import asyncio
 from base64 import b64decode, b64encode
 import binascii
@@ -70,6 +73,8 @@ empty_floor = Edits()
 floor_edits = empty_floor
 pose_history = deque(maxlen=12)
 routes = RouteService(ROOT, drive_lock)
+motor_link = MotorLink()
+trajectory_until = 0.
 voice = VoiceService(
     ROOT, drive_lock, routes, lambda *args: botdrive(*args),
     lambda: (telemetry(), sample('map', math.inf), robot_geometry),
@@ -661,24 +666,33 @@ def watch_hardware():
 
 def botdrive(path, data=None):
     issued = time.monotonic()
-    request = Request(f'http://127.0.0.1{path}')
-    if data is not None:
-        request.add_header('Content-Type', 'application/json')
-        request.data = json.dumps(data).encode()
     try:
-        with urlopen(request, timeout=.3) as result:
-            status = json.load(result)
-            reply = {key: status[key] for key in (
-                'drive_generation', 'drive_seq', 'drive_skipped_slots', 'rpm_mono_ms',
-                'armed', 'online', 'estop', 'fault', 'volts', 'level', 'levels',
-                'message', 'web_arm_session', 'driver', 'rpm', 'rpm_stamp_ms', 'rpm_sample_id', 'remote', 'pin', 'mine', 'follow_active', 'follow_capable',
-            ) if key in status}
-            if result.status == 200:
-                with lock:
-                    fresh = drive_snapshots.accept(reply, issued, time.monotonic(), time.time_ns()//1_000_000)
-                    if fresh is not None:
-                        record('drive_status', fresh)
-            return result.status, reply
+        if path in ('/cmd', '/status'):
+            if path == '/cmd' and (data.get('v') or data.get('w')):
+                current = sample('drive_status',.55)[1] or {}
+                if current.get('web_arm_session'):
+                    data = dict(data, arm_session=current['web_arm_session'])
+            code,status = motor_link.call(path,data)
+            if code != 200:
+                return code, {'error':'Incorrect drive PIN' if code==403 else 'Drive request rejected'}
+        else:
+            request = Request(f'http://127.0.0.1{path}')
+            if data is not None:
+                request.add_header('Content-Type', 'application/json')
+                request.data = json.dumps(data).encode()
+            with urlopen(request, timeout=.3) as result:
+                status,code = json.load(result),result.status
+        reply = {key: status[key] for key in (
+            'drive_generation', 'drive_seq', 'drive_skipped_slots', 'rpm_mono_ms',
+            'armed', 'online', 'estop', 'fault', 'volts', 'level', 'levels',
+            'message', 'web_arm_session', 'driver', 'rpm', 'rpm_stamp_ms', 'rpm_sample_id', 'remote', 'pin', 'mine', 'follow_active', 'follow_capable',
+        ) if key in status}
+        if code == 200:
+            with lock:
+                fresh = drive_snapshots.accept(reply, issued, time.monotonic(), time.time_ns()//1_000_000)
+                if fresh is not None:
+                    record('drive_status', fresh)
+        return code, reply
     except HTTPError as error:
         return error.code, {'error': 'Incorrect drive PIN' if error.code == 403 else 'Drive request rejected'}
     except (OSError, ValueError):
@@ -810,6 +824,7 @@ def watch_drive():
         stop_event.wait(max(0., due - time.monotonic()))
 
 def map_image(payload, *, include_raw=False):
+    from map_display import GridTile
     width = payload['width']
     height = payload['height']
     resolution = payload['resolution']
@@ -823,42 +838,22 @@ def map_image(payload, *, include_raw=False):
     raw = decoder.decompress(b64decode(payload['cells'], validate=True), width * height + 1)
     if len(raw) != width * height or not decoder.eof:
         raise ValueError('Invalid map cells')
-    tile = render_map(payload,raw)
-    return (tile,raw) if include_raw else tile
+    if include_raw:
+        return GridTile(payload, raw), raw
+    return render_map(payload, raw)
 
-def render_map(payload,raw):
-    width,height = payload['width'],payload['height']
-    resolution,origin = payload['resolution'],payload['origin']
-    image = Image.frombytes('P', (width, height), raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-    colors = []
-    for cell in range(256):
-        if cell > 100:
-            colors.extend((18, 28, 35))
-        else:
-            weight = cell / 100
-            colors.extend(tuple(round(a + (b - a) * weight) for a, b in zip((177, 196, 194), (40, 63, 65))))
-    image.putpalette(colors)
-    # Typical SLAM grids contain only free, occupied and unknown cells.
-    # Pack their palette indices losslessly so encoding fits the ROS bridge timeout.
-    used = image.getcolors(maxcolors=4)
-    bits = 8
-    if used is not None:
-        image = image.remap_palette(sorted(index for _, index in used))
-        bits = 2
-    output = BytesIO()
-    image.save(output, format='PNG', bits=bits, compress_level=3)
-    tile = {
-        'width': width, 'height': height, 'resolution': resolution, 'origin': origin,
-        'png': b64encode(output.getvalue()).decode(),
-    }
-    return tile
+def render_map(payload, raw):
+    from map_display import render_map as render
+    return render(payload, raw)
 
 def working_grid(base,edits):
+    from map_display import GridTile
     raw = edits.apply(base)
     if raw == base['raw_cells']:
         return base['tile'],base
-    packet = dict(base,raw_cells=raw,cells=b64encode(zlib.compress(raw,1)).decode())
-    return render_map(base,raw),packet
+    tile = GridTile(base, raw)
+    packet = dict(base, tile=tile, raw_cells=raw, cells=b64encode(zlib.compress(raw,1)).decode())
+    return tile,packet
 
 def decode_grid(payload):
     tile,raw = map_image(payload,include_raw=True)
@@ -920,6 +915,9 @@ def revise_floor():
             stop_event.wait(.5)
 
 def telemetry(compact=False, *, viewer=False):
+    global trajectory_until
+    if viewer or compact:
+        trajectory_until = time.monotonic()+4.
     camera_id, _ = sample('camera')
     lidar_id, sweep = sample('lidar')
     cpu_id, cpu = sample('cpu')
@@ -1043,18 +1041,26 @@ class Handler(BaseHTTPRequestHandler):
     def write_chunk(self, data):
         self.wfile.write(f'{len(data):X}\r\n'.encode() + data + b'\r\n')
 
+    def live_bytes(self):
+        return json.dumps(telemetry(compact=True), allow_nan=False, separators=(',', ':')).encode()
+
     def stream_telemetry(self):
         encoder = zlib.compressobj(1, zlib.DEFLATED, 31) if 'gzip' in self.headers.get('Accept-Encoding', '') else None
         self.stream('text/event-stream; charset=utf-8', encoded=encoder is not None)
         due = time.monotonic()
         while not stop_event.is_set():
-            data = json.dumps(telemetry(compact=True), allow_nan=False, separators=(',', ':')).encode()
+            data = self.live_bytes()
             event = b'data: ' + data + b'\n\n'
             if encoder is not None:
                 event = encoder.compress(event) + encoder.flush(zlib.Z_SYNC_FLUSH)
             self.write_chunk(event)
             due = next_slot(due, .050, time.monotonic())
             stop_event.wait(max(0., due - time.monotonic()))
+
+    def stream_frame(self, driving, with_people, previous):
+        key, frame = camera_preview() if driving else sample('camera')
+        boxes = frame_people(key, frame) if with_people and frame and key != previous else None
+        return key, frame, boxes
 
     def stream_camera(self, driving):
         with_people = self.headers.get('X-BotBox-People') == '1'
@@ -1066,15 +1072,8 @@ class Handler(BaseHTTPRequestHandler):
         while not stop_event.is_set():
             now = time.monotonic()
             if now >= next_frame:
-                if driving:
-                    frame_id, frame = camera_preview()
-                else:
-                    frame_id, frame = sample('camera')
+                frame_id, frame, boxes = self.stream_frame(driving, with_people, sent_id)
                 if frame and frame_id != sent_id:
-                    # Use the same capture and dimensions for overlay and video.
-                    # Only the network copy is recompressed.
-                    if with_people:
-                        boxes = frame_people(frame_id, frame)
                     if not driving:
                         frame = parked_display(frame)
                     if with_people:
@@ -1539,7 +1538,7 @@ class Handler(BaseHTTPRequestHandler):
                 info.update(home=home, home_ticket=current_ticket)
                 record('map_pose', info)
             reply = {'reset': pending, 'ticket': current_ticket, 'has_trajectory': 'trajectory' in samples,
-                     'has_map': 'map' in samples}
+                     'has_map': 'map' in samples, 'trajectory_viewer': time.monotonic() < trajectory_until}
         if reset_succeeded:
             map_library.reset_done()
         reply['map_operation'] = map_library.bridge(data.get('map_operation_result'), data.get('map_bridge_instance'))
@@ -1584,11 +1583,15 @@ def main():
         scan_speed_ok = config.get('speed_levels_rpm',[20])[0] == 20
         voice_turn_speed_ok = config.get('speed_levels_rpm', [])[:2] == [20, 40]
         drive_turn_gain = config.get('turn_gain', .6) * (-1 if config.get('swap_turn') else 1)
-    servers = [DashboardServer((address, args.port), Handler) for address in (args.listen or ['127.0.0.1'])]
-    for server in servers:
-        server.origins = frozenset(args.origin)
-        server.networks = tuple(args.network)
-    with ThreadPoolExecutor(max_workers=len(servers) + 11 + len(ANCHORS)) as pool:
+    from onboard import dispatcher
+    routes.control_path = ADDRESS
+    config = dict(port=args.port,listen=args.listen or ['127.0.0.1'],origins=args.origin,
+                  networks=[str(n) for n in args.network])
+    # Start the control socket before ROS and the presentation process.
+    # No route, motor, sensor or planner thread waits on a browser connection.
+    with Service(dispatcher(sys.modules[__name__],args)) as service, ThreadPoolExecutor(max_workers=12+len(ANCHORS)) as pool:
+        pool.submit(service.serve_forever)
+        gateway = subprocess.Popen([sys.executable,'-B','-u',str(ROOT/'web_gateway.py'),json.dumps(config)])
         pool.submit(revise_floor)
         pool.submit(live_floor.run, ROOT, floor_snapshot, stop_event)
         pool.submit(bearings.run, stop_event)
@@ -1600,19 +1603,30 @@ def main():
         pool.submit(watch_drive)
         start_localization()
         pool.submit(asyncio.run, run_drive_stream(tuple(args.network), frozenset(args.origin), args.port, stop_event, forward_motion))
-        for server in servers:
-            pool.submit(server.serve_forever)
         signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
         signal.signal(signal.SIGINT, lambda *_: stop_event.set())
-        stop_event.wait()
+        while not stop_event.wait(.2):
+            if gateway.poll() is not None:
+                # Loss of operator access must never leave an autonomous
+                # session alive through a gateway restart.
+                with drive_lock:
+                    if routes.proc or follow.session or sweep.key or voice.status()['enabled'] or any(last_web_motion[1:]):
+                        botdrive('/stop',{})
+                print('Operator gateway exited. Stopping controller.',flush=True)
+                stop_event.set()
         follow.stop('Dashboard shutting down')
         people.close()
         sweep.cancel()
         voice.cancel('Dashboard shutting down', forget_arm=True)
         routes.stop('Dashboard shutting down')
-        for server in servers:
-            server.shutdown()
-            server.server_close()
+        if gateway.poll() is None:
+            gateway.terminate()
+        try:
+            gateway.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            gateway.kill()
+            gateway.wait()
+        service.shutdown()
         with lock:
             running = list(commands)
         for proc in running:

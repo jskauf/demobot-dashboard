@@ -25,3 +25,21 @@ The dashboard reports the median measured RPM from five scan periods separately 
 Use `python3 -m unittest discover` and `node --test test*.js test*.cjs` with the dashboard dependencies installed. ROS transform tests require the mapping image. Private map captures are optional. The drive and Follow tests use simulated motors.
 
 Inspect `/api/follow/trace` during a supervised session for per-decision timing, held commands and camera age. Use `/api/uwb` to check receiver timestamps and block numbers. Check frame IDs in telemetry for camera cadence, since a browser preview can run more slowly.
+
+## Onboard control and operator display
+
+The existing demobot-dashboard unit launches the Pi supervisor in dashboard.py and a separate web_gateway.py process for HTTP, map rendering, camera previews and live streams. The supervisor owns sensor freshness, localization, authorization, drive arbitration, the operator WebSocket and command expiry. The dashboard UI still sends operator actions and the existing Follow and scan supervision heartbeats. If the gateway exits, the supervisor stops active sessions. Stopping the systemd unit still closes the supervisor and mapping.
+
+The production route runner uses the private control socket for layout, fresh sensor snapshots, grids and guarded commands. The planner worker has a separate connection so an occupancy transfer cannot queue behind a wheel request. The 20 Hz scheduler allows one decision at a time, waits for its reply and yields for I/O before a fresh decision on overrun. It never replays missed timer slots. The loopback HTTP fixture is available to standalone tests. A failed production exchange is never retried over HTTP.
+
+ROS uses the same local channel through the existing read-only /app directory mount. The public web server does not accept internal ROS uploads. Motor status polling and commands use the private motor channel. The dedicated botdrive thread continues to ramp and apply targets at 40 Hz independently. Low-rate configuration, arming and emergency Stop retain the existing drive API.
+
+Install the matching botbox-pi drive service and dashboard together while parked and disarmed. The two services and ROS user must share the same user ID. Each service owns its private .onboard directory with mode 0700 and socket with mode 0600. The ROS mount must include the directory. Keep these runtime files out of version control. After startup verify drive state, consecutive scan and wheel sample IDs, a valid pose, the loaded map and the live view before any supervised testing.
+
+### Timing measurements
+
+The route trace records monotonic lockWaitMs and motorRoundTripMs durations, cmdSeq and acceptedMonoMs, motorReceivedMs and motorLockMs, plus outputCmdSeq, outputTickMs and outputWriteMs. Motor receipt, lock, acceptance and output timestamps are absolute same-host monotonic milliseconds. Match outputCmdSeq to cmdSeq across replies, since a response can describe the previous target's output. An unchanged RPM can require no new CAN write. A missing match does not demonstrate a stop. The wall clock time_ms field is separate.
+
+For timing analysis pair an interval with the preceding cycle's decisionMs and sendMs. readMs is already included in decisionMs. The desired waypoint cadence is 50 ms nominal, at most 60 ms for 95% of intervals and fewer than 1% exceeding 90 ms. These metrics do not alter safety deadlines.
+
+Run python3 -B -m unittest test_onboard test_map_display test_trail_decoder test_route_startup and node --test test_route_schedule.js for focused regressions. The optional BOTBOX_WAYPOINT_INTERVALS input enables replay of the recorded interval CSV. All transport tests use simulated targets.

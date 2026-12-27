@@ -6,6 +6,7 @@ import threading
 import time
 
 from PIL import Image
+from map_display import RED
 
 
 def mapped_turn_clear(tile, pose, radius):
@@ -18,6 +19,17 @@ def mapped_turn_clear(tile, pose, radius):
     padding = radius / step + math.sqrt(.5)
     left, right = math.floor(cx - padding), math.ceil(cx + padding)
     bottom, top = math.floor(cy - padding), math.ceil(cy + padding)
+    raw = getattr(tile, 'raw_cells', None)
+    if raw is not None:
+        # ROS rows run up from the map origin. Read the same red component
+        # the preview would display without encoding and decoding a whole map.
+        width, height = tile['width'], tile['height']
+        if (len(raw) != width * height or left < 0 or bottom < 0 or
+                right >= width or top >= height):
+            return False
+        return all(RED[raw[y*width + x]] >= 155
+                   for y in range(bottom, top+1) for x in range(left, right+1)
+                   if math.hypot(x+.5-cx, y+.5-cy) <= padding)
     with Image.open(BytesIO(b64decode(tile['png']))) as image:
         if left < 0 or bottom < 0 or right >= image.width or top >= image.height:
             return False

@@ -1,0 +1,138 @@
+"""Bounded local requests for the Pi supervisor, independent of the web process.
+
+One socket per caller thread. An incomplete exchange poisons the connection.
+Never transparently retry an operation, especially a motor command.
+"""
+import json
+import os
+from pathlib import Path
+import socket
+import socketserver
+import stat
+import struct
+import threading
+import time
+from io import BytesIO
+from urllib.request import Request
+
+ADDRESS = Path(__file__).resolve().parent / '.onboard' / 'control.sock'
+HEADER = struct.Struct('!II')
+MAX_META = 128 * 1024
+MAX_DATA = 16 * 1024 * 1024
+
+def receive(sock, n, deadline):
+    buf = bytearray(n)
+    view = memoryview(buf)
+    while view:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('IPC deadline exceeded')
+        sock.settimeout(left)
+        size = sock.recv_into(view)
+        if size == 0:
+            raise EOFError
+        view = view[size:]
+    return buf
+
+def read_packet(sock, deadline, ceiling):
+    size, n = HEADER.unpack(receive(sock, HEADER.size, deadline))
+    if not 1 <= size <= MAX_META or n > ceiling:
+        raise ValueError('Invalid local message size')
+    header = json.loads(receive(sock, size, deadline))
+    if not isinstance(header, dict):
+        raise ValueError('Invalid local header')
+    return header, receive(sock, n, deadline)
+
+def send_packet(sock, header, body=b''):
+    meta = json.dumps(header, separators=(',', ':'), allow_nan=False).encode()
+    if len(meta) > MAX_META or len(body) > MAX_DATA:
+        raise ValueError('Local payload too large')
+    prefix = HEADER.pack(len(meta), len(body)) + meta
+    if len(body) <= 32768:
+        sock.sendall(prefix + body)
+    else:
+        sock.sendall(prefix)
+        sock.sendall(body)
+
+class Peer(threading.local):
+    def __init__(self, address=ADDRESS):
+        self.address = str(address)
+        self.conn = None
+
+    def close(self):
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+    def call(self, meta, body=b'', timeout=1.):
+        end = time.monotonic() + timeout
+        try:
+            if self.conn is None:
+                self.conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.conn.settimeout(timeout)
+                self.conn.connect(self.address)
+            self.conn.settimeout(timeout)
+            send_packet(self.conn, meta, body)
+            return read_packet(self.conn, end, MAX_DATA)
+        except (ValueError, OSError, EOFError, struct.error) as exc:
+            self.close()
+            raise OSError('Local controller exchange failed') from exc
+
+class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 48
+
+    def __init__(self, dispatch, address=ADDRESS):
+        self.dispatch = dispatch
+        path = Path(address)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        st = path.parent.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise PermissionError('Private control directory required')
+        if path.exists():
+            if not stat.S_ISSOCK(path.lstat().st_mode):
+                raise FileExistsError(path)
+            with socket.socket(socket.AF_UNIX) as check:
+                check.settimeout(.2)
+                try:
+                    check.connect(str(path))
+                except ConnectionRefusedError:
+                    path.unlink()
+                else:
+                    raise OSError('Another controller is running')
+        super().__init__(str(path), Channel)
+        self.path = path
+        os.chmod(path, 0o600)
+
+    def server_close(self):
+        super().server_close()
+        if getattr(self,'path',None):
+            self.path.unlink(missing_ok=True)
+            self.path = None
+
+class Channel(socketserver.BaseRequestHandler):
+    def handle(self):
+        sock = self.request
+        try:
+            while True:
+                meta, body = read_packet(sock, time.monotonic()+120, 2_000_000)
+                response, data = self.server.dispatch(meta, body)
+                sock.settimeout(1.5)
+                send_packet(sock, response, data)
+        except (OSError, EOFError, ValueError, TypeError, KeyError, struct.error):
+            return
+
+bridge = Peer()
+
+def open_bridge(request, timeout=1.):
+    """ROS uses a persistent local connection, with the original bearer checks."""
+    req = request if isinstance(request, Request) else Request(request)
+    data = req.data or b''
+    path = req.selector
+    meta, body = bridge.call(dict(op='ros', method=req.get_method(), path=path,
+                                  headers=req.header_items()), data, timeout)
+    if meta['status'] not in (200, 204):
+        raise OSError('Sensor request rejected')
+    response = BytesIO(body)
+    response.status, response.headers = meta['status'], meta['headers']
+    return response

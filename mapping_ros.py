@@ -5,11 +5,14 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import multiprocessing
 import json
 import math
+import os
 import re
+import struct
 from pathlib import Path
 import time
 import threading
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from control_bus import open_bridge as urlopen
 import zlib
 import uuid
 
@@ -50,8 +53,75 @@ def get_yaw(rotation):
         1 - 2 * (rotation.y * rotation.y + rotation.z * rotation.z),
     )
 
+def _trail_headers(raw, markers):
+    """Locate only the changing Header.stamp fields in a ROS-decoded graph.
+
+    The Jazzy publisher restamps its markers on every publication. Learn
+    their offsets from a successfully deserialized little-endian CDR array.
+    Never guess fields for an unknown encoding or an unrecognized layout.
+    """
+    if (not isinstance(raw, bytes) or raw[:2] != b'\x00\x01' or
+            raw[4:8] != struct.pack('<I', len(markers))):
+        return None
+
+    def field(value):
+        value = value.encode() + b'\0'
+        return struct.pack('<I', len(value)) + value
+
+    fields = {}
+    offsets = []
+    cursor = 8
+    for m in markers:
+        key = (m.header.frame_id, m.ns)
+        if key not in fields:
+            fields[key] = field(key[0]), field(key[1])
+        frame, ns = fields[key]
+        stamp = m.header.stamp
+        prefix = struct.pack('<iI', stamp.sec, stamp.nanosec) + frame
+        start = raw.find(prefix, cursor)
+        if start < 0 or start % 4 or (not offsets and start != 8):
+            return None
+        # CDR string padding is not required to be zero.
+        ns_at = (start + len(prefix) + 3) & ~3
+        id_at = (ns_at + len(ns) + 3) & ~3
+        if not raw.startswith(ns, ns_at) or not raw.startswith(struct.pack('<iii', m.id, m.type, m.action), id_at):
+            return None
+        offsets.append(start)
+        cursor = id_at + 12
+    return offsets
+
+
+def _same_trail(raw, previous, offsets):
+    # Compare every byte other than the known stamps. A correction to an
+    # interior vertex matters even when count, endpoints and tile match.
+    if raw == previous:
+        return True
+    if len(raw) != len(previous):
+        return False
+    cursor = 0
+    for start in offsets:
+        if raw[cursor:start] != previous[cursor:start]:
+            return False
+        cursor = start + 8
+    return raw[cursor:] == previous[cursor:]
+
+
+# Private to the single display subprocess. Keep one graph, never a history.
+_trail_cache = None
+
+
 def decode_trajectory(raw, loaded_after_ms):
     """Decode the trail for display only, keeping all ROS node state in the parent."""
+    global _trail_cache
+    if _trail_cache is not None:
+        previous, offsets, points = _trail_cache
+        if _same_trail(raw, previous, offsets):
+            # A graph reset may reload identical geometry. Always check the
+            # NEW marker timestamps against the current load boundary.
+            if loaded_after_ms and not any(sec * 1000 + ns // 1_000_000 > loaded_after_ms
+                                           for sec, ns in (struct.unpack_from('<iI', raw, i) for i in offsets)):
+                return None
+            return points
     message = deserialize_message(raw, MarkerArray)
     if loaded_after_ms and not any(stamp_ms(m.header.stamp) > loaded_after_ms for m in message.markers):
         return None
@@ -62,16 +132,30 @@ def decode_trajectory(raw, loaded_after_ms):
     visible = vertices[::max(1, math.ceil(len(vertices) / 4000))]
     if visible[-1].id != vertices[-1].id:
         visible.append(vertices[-1])
-    return [[round(m.pose.position.x, 3), round(m.pose.position.y, 3)] for m in visible]
+    points = [[round(m.pose.position.x, 3), round(m.pose.position.y, 3)] for m in visible]
+    offsets = _trail_headers(raw, message.markers)
+    _trail_cache = (raw, offsets, points) if offsets else None
+    return points
+
+
+def _trail_priority():
+    # The preview worker can fall behind without delaying pose or odometry.
+    try:
+        os.nice(5)
+    except (AttributeError, OSError):
+        pass
 
 
 class TrailDecoder:
     """One in-flight decode and the latest waiting graph. Never wait on the pose timer."""
     def __init__(self):
-        self.worker = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'))
+        self.worker = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'),
+                                          initializer=_trail_priority)
         self.future = self.pending = None
         self.next_preview = 0.
         self.discard = False
+        self.viewer = True
+        self.preview_ready = False
 
     def push(self, raw, loaded_after_ms):
         self.pending = (raw, loaded_after_ms)
@@ -84,6 +168,12 @@ class TrailDecoder:
             done, self.future = self.future, None
             if not self.discard:
                 result = done.result()
+                if result:
+                    self.preview_ready = True
+        # Seed the initial historical path once, including after graph load.
+        # With no viewer, retain just the newest raw update for reconnection.
+        if not getattr(self, 'viewer', True) and self.preview_ready:
+            return result
         if self.pending is not None and time.monotonic() >= self.next_preview:
             self.next_preview = time.monotonic() + 1.
             args, self.pending = self.pending, None
@@ -96,6 +186,7 @@ class TrailDecoder:
         self.discard = True
         self.next_preview = 0.
         self.pending = None
+        self.preview_ready = False
 
     def close(self):
         self.worker.shutdown(wait=True, cancel_futures=True)
@@ -486,6 +577,7 @@ class DemoBotMapping(Node):
             try:
                 reply = self.pose_future.result()
                 reset = reply['reset']
+                self.trail_decoder.viewer = reply.get('trajectory_viewer', True) is not False
                 if not reset and self.reset_future is None:
                     self.request_graph_operation(reply.get('map_operation'))
                 if self.server_ticket != reply['ticket']:

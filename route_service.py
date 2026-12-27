@@ -4,6 +4,7 @@ from base64 import b64decode
 from collections import deque
 import json
 import math
+import os
 from pathlib import Path
 import re
 import secrets
@@ -55,6 +56,8 @@ def validate_start(data):
 class RouteService:
     def __init__(self, root, lock):
         self.root = root
+        self.control_path = None
+        self.arm_session = None
         self.lock = lock
         self.proc = None
         self.occupancy = None  # Replace-only worker snapshot, never part of public status.
@@ -89,6 +92,8 @@ class RouteService:
     def _spawn(self, *args):
         node = shutil.which('node') or str(Path.home() / '.local/bin/node')
         return subprocess.Popen([node, str(self.root / 'route_runner.js'), *args], cwd=self.root,
+                                env=({**os.environ, 'BOTBOX_CONTROL_SOCKET': str(self.control_path)}
+                                     if self.control_path else None),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                 encoding='utf-8', bufsize=1)
 
@@ -185,6 +190,7 @@ class RouteService:
             self.proc = proc
             self.owner = data['id']
             self.pin = data['pin']
+            self.arm_session = drive.get('web_arm_session')
             self.token = secrets.token_hex(24)
             self.cancelled = False
             self.state = {k: data[k] for k in ('goals', 'level', 'loopToStart', 'startPose')}
@@ -279,3 +285,4 @@ class RouteService:
                         self.event()
                     self.proc = None
                     self.token = self.owner = self.pin = ''
+                    self.arm_session = None

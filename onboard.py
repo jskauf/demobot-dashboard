@@ -1,0 +1,125 @@
+"""Control-side entry points. No browser, web listener or renderer in a motion cycle."""
+from email.message import Message
+from io import BytesIO
+import json
+import math
+import time
+from types import SimpleNamespace
+
+def result(code, body, kind='application/json', headers=None):
+    if not isinstance(body, bytes):
+        body = json.dumps(body, allow_nan=False, separators=(',', ':')).encode()
+    return dict(status=code,kind=kind,headers=headers or {}), body
+
+def reject(reason, code=409):
+    return dict(status=code,error=reason,kind='application/json',headers={}), b''
+
+def command(d, request):
+    """Route requests are a subset of ordinary drive commands. The runner
+    cannot arm, select a speed, supply a PIN or mint an operator lease.
+    """
+    v,w = request.get('v'),request.get('w')
+    token,source = request.get('token'),request.get('id')
+    issued = request.get('time_ms')
+    if (not isinstance(token,str) or not isinstance(source,str) or
+            not all(type(x) in (float,int) and math.isfinite(x) and abs(x)<=1 for x in (v,w))
+            or abs(v)+abs(w)>1.000001):
+        return reject('Invalid route request',400)
+    moving = bool(v or w)
+    queued = time.monotonic_ns()
+    with d.drive_lock:
+        wait = round((time.monotonic_ns()-queued)/1e6,3)
+        if not d.routes.valid_command(token,source,moving):
+            return reject('The onboard route has ended')
+        if moving:
+            if type(issued) is not int or not -200 <= time.time()*1000-issued <= 475:
+                return reject('Drive command expired')
+            if (d.stop_event.is_set() or d.map_reset['pending'] or
+                    request.get('ticket') != d.map_reset['ticket']):
+                return reject('Map reset or controller unavailable')
+            drive = d.sample('drive_status',.55)[1]
+            if (not drive or not drive.get('online') or not drive.get('armed') or
+                    drive.get('estop') or drive.get('fault') or drive.get('level') != request.get('level')
+                    or request.get('level') != d.routes.state.get('level')
+                    or drive.get('web_arm_session') != d.routes.arm_session):
+                return reject('Drive authorization changed')
+        code,reply = d.forward_motion(dict(id=source,pin=d.routes.pin,v=v,w=w),token)
+        if code != 200:
+            return reject(reply.get('error','Drive command rejected'),code)
+        state = {k:reply.get(k) for k in ('armed','online','mine','fault','estop')}
+        state['timing'] = dict(d.motor_link.timing,lockWaitMs=wait)
+    return result(200,state)
+
+def dispatcher(d, options):
+    """Keep origin, peer address, reset and ownership checks in one place.
+    The gateway copies the actual socket endpoints, never forwarding headers.
+    """
+    server = SimpleNamespace(server_port=options.port,origins=frozenset(options.origin))
+    class Operation(d.Handler):
+        def __init__(self,meta,body):
+            self.server=server
+            self.command=meta['method']
+            self.path=meta['path']
+            self.rfile=BytesIO(body)
+            self.headers=Message()
+            for k,v in meta['headers']:
+                if k.lower() != 'content-length':
+                    self.headers[k]=v
+            self.headers['Content-Length']=str(len(body))
+            self.client_address=(meta.get('peer','127.0.0.1'),0)
+            self.request=SimpleNamespace(getsockname=lambda:(meta.get('local','127.0.0.1'),options.port))
+            self.reply=None
+
+        def send(self,code,payload,kind='application/json',headers=None):
+            # Defer serialization and all network I/O until after releasing
+            # any locks taken while validating the operation.
+            self.reply=(code,payload,kind,headers)
+
+    def dispatch(meta,body):
+        op=meta['op']
+        if op=='snapshot':
+            return result(200,d.telemetry())
+        if op=='layout':
+            return result(200,d.robot_geometry)
+        if op=='command':
+            return command(d,meta)
+        if op=='grid':
+            with d.lock:
+                revision,tile=d.sample('map',math.inf)
+                raw=d.sample('follow_grid',math.inf)[1]
+                ticket=None if d.map_reset['pending'] else d.map_reset['ticket']
+            try:
+                packet=d.routes.grid_packet(revision,tile,raw,ticket)
+            except (KeyError,TypeError,ValueError,OverflowError):
+                return reject('Waiting for matching occupancy data',503)
+            return result(200,packet,'application/octet-stream')
+        if op=='live':
+            return result(200,d.telemetry(compact=True))
+        if op=='display':
+            revision,tile=d.sample('map',math.inf)
+            if tile is None:
+                return result(503,{'error':'Waiting for SLAM map'})
+            if revision==meta.get('after'):
+                return dict(status=204,id=revision),b''
+            return dict(status=200,id=revision,geometry=tile.geometry()),tile.raw_cells
+        if op not in ('ros','web') or meta.get('method') not in ('GET','POST'):
+            return result(400,{'error':'Invalid operation'})
+        path=meta['path']
+        if op=='ros':
+            if path.split('?')[0] not in ('/internal/sensors','/internal/ros','/internal/mapping',
+                    '/internal/mapping/bulk','/api/odometry-input','/api/camera.jpg'):
+                return result(403,{'error':'Unsupported bridge operation'})
+        elif (not path.startswith('/api/') or path.startswith(('/api/live','/api/camera-stream'))
+              or path=='/api/map'):
+            return result(404,{'error':'Not found'})
+        handler=Operation(meta,body)
+        if handler.headers.get('X-DemoBot-Route') is not None:
+            return result(403,{'error':'Use the private route channel'})
+        if handler.command=='GET':
+            handler.do_GET()
+        else:
+            handler.do_POST()
+        if not handler.reply:
+            raise ValueError('No response')
+        return result(*handler.reply)
+    return dispatch

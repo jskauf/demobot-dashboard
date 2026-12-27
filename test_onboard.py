@@ -1,0 +1,167 @@
+"""Offline transport and integration tests, always using fake drive and sensors."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch,Mock
+from urllib.request import Request
+import control_bus
+import onboard
+import test_route_startup as fixture
+
+def load_modules():
+    with patch.dict('sys.modules', {'smbus2':Mock(),'drive_stream':Mock()}):
+        import dashboard as d
+        import web_gateway as web
+    return d,web
+
+def serve(case, dispatch):
+    folder=tempfile.TemporaryDirectory()
+    case.addCleanup(folder.cleanup)
+    address=Path(folder.name)/'s'
+    svc=control_bus.Service(dispatch,address)
+    thread=threading.Thread(target=svc.serve_forever,args=(.01,),daemon=True)
+    thread.start()
+    case.addCleanup(svc.server_close)
+    case.addCleanup(svc.shutdown)
+    return address
+
+class LocalRunner(fixture.Startup):
+    def setUp(self):
+        super().setUp()
+        # No HTTP fallback. Assert every route call uses the private channel.
+        ctx=patch.dict(os.environ, BOTBOX_DASHBOARD_URL='http://127.0.0.1:1')
+        ctx.start()
+        self.addCleanup(ctx.stop)
+        self.d=NS(Handler=object,drive_lock=self.service.lock,lock=threading.RLock(),
+                  routes=self.service,robot_geometry=self.geometry,stop_event=threading.Event(),
+                  map_reset=dict(ticket=self.ticket,pending=False),motor_link=NS(timing={}),
+                  telemetry=self.telemetry,forward_motion=self.forward)
+        def sample(k,*args):
+            if k=='map':return self.revision,self.tile
+            if k=='follow_grid':return self.revision,self.raw
+            if k=='drive_status':return 1,self.drive()
+            raise AssertionError(k)
+        self.d.sample=sample
+        handle=onboard.dispatcher(self.d,NS(port=8090,origin=[]))
+        def run(meta,body):
+            self.calls.append({'snapshot':'/api/telemetry','layout':'/api/layout','grid':'/api/route/grid',
+                               'command':'/api/drive/cmd'}[meta['op']])
+            self.d.map_reset['ticket']=self.ticket
+            out=handle(meta,body)
+            if meta['op']=='grid':
+                time.sleep(self.grid_delay)
+                self.ready.set()
+            return out
+        self.service.control_path=serve(self,run)
+        self.addCleanup(self.shutdown)
+
+    def forward(self,command,token):
+        self.assertEqual(token,self.service.token)
+        self.assertEqual(command['pin'],'sim-pin')
+        self.commands.append((command['v'],command['w']))
+        return 200,dict(self.drive(),mine=True)
+
+    def test_stop_during_delayed_reply(self):
+        entered=threading.Event()
+        release=threading.Event()
+        def delay(command,token):
+            out=self.forward(command,token)
+            if command['v'] or command['w']:
+                entered.set()
+                release.wait(.25)
+            return out
+        self.d.forward_motion=delay
+        self.start()
+        self.assertTrue(entered.wait(3))
+        def stop(data,cmd):
+            self.commands.append((cmd['v'],cmd['w']))
+            return 200,self.drive()
+        x=threading.Thread(target=self.service.operator_stop,args=(stop,))
+        x.start()
+        time.sleep(.01)
+        release.set()
+        x.join(2)
+        self.wait_for(lambda:self.service.proc is None)
+        self.assertEqual(self.commands[-1],(0,0))
+        self.assertEqual(sum(bool(v or w) for v,w in self.commands),1)
+
+    def test_no_motion_after_expiry_reset_or_session_change(self):
+        self.service.token='valid'
+        self.service.owner='abcdefgh'
+        self.service.arm_session='sim-arm'
+        self.service.state.update(running=True,level=0)
+        p=dict(token='valid',id='abcdefgh',v=.1,w=.1,ticket=5,level=0,time_ms=int(time.time()*1000))
+        with patch.object(self.service,'proc',object()):
+            for fields in [dict(token='bad'),dict(ticket=8),dict(level=2),dict(time_ms=0),
+                           dict(w=1), dict(v=float('nan')),dict(id='wrong')]:
+                self.assertGreaterEqual(onboard.command(self.d,dict(p,**fields))[0]['status'],400)
+            self.service.arm_session='old'
+            self.assertEqual(onboard.command(self.d,p)[0]['status'],409)
+        self.service.state.update(running=False)
+        self.assertFalse(self.commands)
+
+class Boundary(unittest.TestCase):
+    def setUp(self):
+        self.d,self.web=load_modules()
+        self.dispatch=onboard.dispatcher(self.d,NS(port=8090,origin=[]))
+        self.address=serve(self,self.dispatch)
+        self.client=control_bus.Peer(self.address)
+        self.addCleanup(self.client.close)
+
+    def test_internal_sensor_isolation(self):
+        self.assertEqual(self.address.stat().st_mode & 0o777,0o600)
+        with patch.object(control_bus,'bridge',self.client),patch.object(self.d,'ros_token','abc'):
+            base='http://127.0.0.1:8090'
+            with self.assertRaises(OSError):
+                control_bus.open_bridge(Request(base+'/internal/ros',data=b''))
+            with control_bus.open_bridge(Request(base+'/internal/ros',data=b'',headers={'Authorization':'Bearer abc'})) as r:
+                self.assertEqual(r.status,204)
+            with control_bus.open_bridge(base+'/api/odometry-input') as r:
+                self.assertIn('wheels',json.load(r))
+            with self.assertRaises(OSError):
+                control_bus.open_bridge(Request(base+'/api/drive/arm',data=b'{}'))
+        with self.assertRaises(OSError):
+            self.client.call({'op':'bad'},b'x'*2_000_001)
+
+    def test_web_isolation_and_origin(self):
+        origin='http://127.0.0.1:8090'
+        headers=[('Origin',origin),('Host','127.0.0.1:8090'),('X-DemoBot-Drive','1'),('Content-Type','application/json')]
+        req=dict(op='web',method='POST',path='/api/drive/cmd',peer='192.0.2.2',local='127.0.0.1')
+        data=b'{"id":"abcdefgh","v":0,"w":0}'
+        with patch.object(self.d,'forward_motion',return_value=(200,{'mine':True})) as send:
+            for wrong in [headers[1:],headers+[('X-DemoBot-Route','forged')]]:
+                self.assertEqual(self.client.call(dict(req,headers=wrong),data)[0]['status'],403)
+            self.assertFalse(send.called)
+            self.assertEqual(self.client.call(dict(req,headers=headers),data)[0]['status'],200)
+            self.assertEqual(send.call_count,1)
+
+    def test_slow_viewer_does_not_delay_control(self):
+        event=threading.Event()
+        ready=threading.Event()
+        def serving(m,b):
+            if m['op']=='live':
+                ready.set()
+                event.wait(2)
+            return self.dispatch(m,b)
+        c=control_bus.Peer(serve(self,serving))
+        self.addCleanup(c.close)
+        def view():
+            try:c.call(dict(op='live'),timeout=3)
+            finally:c.close()
+        worker=threading.Thread(target=view)
+        worker.start()
+        try:
+            self.assertTrue(ready.wait(1))
+            self.assertEqual(c.call(dict(op='snapshot'),timeout=.4)[0]['status'],200)
+            self.assertTrue(worker.is_alive())
+        finally:
+            event.set()
+            worker.join(2)
+
+if __name__=='__main__':
+    unittest.main()

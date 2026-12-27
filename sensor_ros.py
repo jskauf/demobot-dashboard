@@ -4,7 +4,8 @@ import json
 import math
 from pathlib import Path
 import time
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from control_bus import open_bridge as urlopen
 
 import rclpy
 from lidar_rates import MappingSweeps

@@ -28,7 +28,7 @@ function record(data, state, meta, seq, dropped) {
     seq, dropped, time_ms: Date.now(),
     ...numbers(state, 'running nextGoal level loopToStart scanId mapId scanAgeMs planAgeMs poseAgeMs poseStampMs poseReceiptAgeMs poseEmittedMs mapOdomStampMs odomStampMs odomWheelSampleId odomWheelStampMs rpmSampleId rpmStampMs rpmAgeMs'),
     ...numbers(state, 'correctionAngle'),
-    ...numbers(meta, 'tickMs readMs sendMs decisionMs gridWaitMs gridLoadMs correctionAngle'),
+    ...numbers(meta, 'tickMs readMs sendMs decisionMs gridWaitMs gridLoadMs correctionAngle lockWaitMs motorRoundTripMs cmdSeq acceptedMonoMs motorReceivedMs motorLockMs outputCmdSeq outputTickMs outputWriteMs'),
     ...numbers(meta, 'standby runtimeInitMs workerInitMs startToRunnerMs startToGridMs startToMotionMs gridCacheHit gridBuildMs'),
     plannedTarget: vector(meta.plannedTarget ?? state.plannedTarget ?? state.legs?.[0]?.[0]),
     gridId: Number.isFinite(gridId) ? gridId : null,
