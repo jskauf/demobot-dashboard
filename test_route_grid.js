@@ -112,3 +112,78 @@ test('local worker rejects old revisions, resets, wrong instance and incomplete 
   assert.match(rejected.reason,/grid unavailable/);
   assert.deepEqual(requests,Array(7).fill(['GET','/api/route/grid','identity','1']));
 });
+
+const {createWaypointPlanner, createRouteController} = require('./web/map.js');
+const layout = require('./geometry.json');
+const normal = {pose:[0,0,0],goals:[[2,0]],first:0,returnIndex:-1,obstacles:[],
+  allowPartial:true,mapId:83,footprint:layout.footprint,
+  radius:Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055};
+
+function fine(cells, yaw=0) {
+  const width=2600,height=300;
+  const raw=Buffer.alloc(width*height), image=Buffer.alloc(width*height,177);
+  for(const [x,y,value=100] of cells) {
+    raw[y*width+x]=value;
+    image[(height-1-y)*width+x]=value===255?18:value===100?40:176;
+  }
+  const c=Math.cos(yaw),s=Math.sin(yaw);
+  const g={width,height,resolution:.01,origin:[-13.02*c+1.48*s,-13.02*s-1.48*c,yaw],id:83};
+  const grid=decode(packet(raw,g));
+  assert.deepEqual(grid,gridFromPixels(image,width,height,g,1));
+  return grid;
+}
+
+test('same 5 cm block, real occupied square must intersect the padded waypoint corridor',()=>{
+  for (const theta of [0,.78]) {
+    const p=createWaypointPlanner(),q={...normal,pose:[0,0,theta],goals:[[2*Math.cos(theta),2*Math.sin(theta)]]};
+    // The path extends to y=.25. The native sample is at y=.26 to .27.
+    const g=fine([[1400,174]],theta);
+    assert.equal(g.free[34*g.width+280],0);
+    p.prepare(g);
+    assert.equal(p.plan(q).straight[0],true);
+    const hazard=[Math.cos(theta), Math.sin(theta),0,'LiDAR'];
+    assert.notEqual(p.plan({...q,obstacles:[hazard]}).straight?.[0],true);
+    assert.notEqual(p.plan({...q,remembered:[hazard]}).straight?.[0],true);
+    for(const cells of [[[1400,173]],[[1400,172]],[[1400,174],[1401,172]],
+                        [[1400,174],[1401,172,255]],[[1400,174],[1401,172,1]]]) {
+      p.prepare(fine(cells,theta));
+      const plan=p.plan(q);
+      assert.notEqual(plan.straight?.[0],true);
+      assert.equal(plan.blocker.source,'occupied');
+      assert.deepEqual(plan.blocker.cell,[280,34]);
+      assert.equal(plan.blocker.gridId,83);
+      assert(Math.abs(plan.blocker.cellSizeM-(cells.length===1 ? .01 : .05))<1e-9);
+    }
+  }
+});
+
+test('turn still blocks when the edge of a single pixel enters the disk',()=>{
+  const p=createWaypointPlanner(),q={...normal,goals:[[-1.4,0]]};
+  p.prepare(fine([[1255,148]]));
+  assert.ok(p.plan(q).legs?.length);
+  p.prepare(fine([[1257,148]]));
+  const reply=p.plan(q);
+  assert.match(reply.error,/At robot.*mapped obstacle/);
+  assert.ok(Math.abs(reply.blocker.x+.445)<1e-8);
+  assert.ok(Math.abs(reply.blocker.cellSizeM-.01)<1e-9);
+});
+
+test('moving an occupied pixel inside the same coarse cell revokes a prior grant',()=>{
+  const planner=createWaypointPlanner();
+  let request;
+  const controller=createRouteController({now:()=>10000,wallClock:()=>10000,requestPlan:q=>{request=q}});
+  controller.update({ros:{online:true},drive:{armed:true,online:true,level:0,rpm:[0,0]},
+    lidar:{id:1,points:[],stamp:10},mapping:{id:83,wheels_online:true,pose:[0,0,0],
+      odom_pose:[0,0,0],pose_stamp_ms:10000,reset:{ticket:3}}},layout);
+  const clear=fine([[1400,174]]),blocked=fine([[1400,172]]);
+  assert.deepEqual(clear.free,blocked.free);
+  controller.setGridId(83,clear);
+  controller.start({goals:normal.goals,level:0,first:0,loopToStart:false});
+  planner.prepare(clear);
+  controller.acceptPlan({...planner.plan(request),mapId:83,generation:request.generation});
+  assert.equal(controller.status().legs[0].length,1);
+  controller.setGridId(84,clear);
+  assert.equal(controller.status().legs[0].length,1);
+  controller.setGridId(85,blocked);
+  assert.equal(controller.status().legs.length,0);
+});

@@ -23,6 +23,8 @@ class Policy:
     surface_m: float = 0.04  # shared live obstacle cell
     end_margin_m: float = 0.08  # shared range deadband
     max_spacing_deg: float = 2.0  # never infer open space from sparse beams
+    endpoint_m: float = 6.0  # same local horizon as matching and SLAM
+    sensor_m: float = 12.0  # valid measured returns accepted by the reader
 
 
 def rotation(yaw):
@@ -168,7 +170,7 @@ class Evidence:
         a = np.r_[a[-1] - math.tau, a, a[0] + math.tau]
         r = np.r_[r[-1], r, r[0]]
         dx, dy = (self.xy - origin).T
-        radius = ranges.max()
+        radius = min(ranges.max(), self.policy.endpoint_m)
         ix = np.flatnonzero((np.abs(dx) < radius) & (np.abs(dy) < radius))
         x, y = dx[ix], dy[ix]
         distance = np.hypot(x, y)
@@ -179,8 +181,16 @@ class Evidence:
         near = np.minimum(azimuth - a[lo], a[hi] - azimuth)
         res = self.grid["resolution"]
         margin = max(self.policy.end_margin_m, 2 * res)
-        passed = (distance > 0.12) & (np.minimum(r[lo], r[hi]) > distance + margin)
-        ok = passed & (gap <= 1.6 * step) & (distance * near <= res * 0.7)
+        # A measured wall beyond the mapping horizon can still bracket a
+        # nearby cell. Never extend clearing beyond that horizon or across
+        # a chassis mask. Missing / invalid ranges supply no ray.
+        passed = ((distance > 0.12) &
+                  (np.minimum(np.minimum(r[lo], r[hi]), self.policy.endpoint_m) > distance + margin))
+        flank = (np.degrees(heading - a[hi]) + mount["yaw_deg"]) % 360
+        span = np.degrees(gap)
+        for start, end in mount["wheel_masks_deg"]:
+            passed &= ~(((start - flank) % 360 <= span) | ((flank >= start) & (flank <= end)))
+        ok = passed & (gap <= 1.6 * step) & (span <= self.policy.max_spacing_deg) & (distance * near <= res * 0.7)
         # Only an observation added over fully free floor may be withdrawn
         # at the resolution at which it was confirmed. Keep static wall
         # clearing at the native pixel scale, even under a duplicate edit.
@@ -188,12 +198,7 @@ class Evidence:
         if not len(dynamic):
             self.crossings.clear()
             return ix[ok].tolist(), []
-        # Never straddle a hardware mask, even if it is narrower than a gap.
-        flank = (np.degrees(heading - a[hi[dynamic]]) + mount["yaw_deg"]) % 360
-        span = np.degrees(gap[dynamic])
-        visible = passed[dynamic].copy()
-        for start, end in mount["wheel_masks_deg"]:
-            visible &= ~(((start - flank) % 360 <= span) | ((flank >= start) & (flank <= end)))
+        visible = passed[dynamic]
         # A nearer return contradicts prior clearing votes immediately.
         if self.crossings:
             for point in self.xy[ix[dynamic[~visible]]].tolist():
@@ -203,7 +208,7 @@ class Evidence:
         # caps. At least one beam must intersect the live cell's half-diagonal.
         size = self.policy.surface_m
         eligible = visible & (
-            (span <= self.policy.max_spacing_deg)
+            (span[dynamic] <= self.policy.max_spacing_deg)
             & (gap[dynamic] <= 2.25 * step)
             & (distance[dynamic] * gap[dynamic] <= 2 * size)
             & (distance[dynamic] * near[dynamic] <= size / math.sqrt(2))
@@ -243,7 +248,7 @@ class Evidence:
         if self.last is not None and stamp - self.last > self.policy.max_gap_s:
             self.reset_votes()
         self.last = stamp
-        pts = scan_points(scan, geometry, degrees_per_bin=0.5)
+        pts = scan_points(scan, geometry, degrees_per_bin=0.5, max_range=self.policy.sensor_m)
         if not len(pts):
             self.crossings.clear()
             return
@@ -253,8 +258,11 @@ class Evidence:
         rot = rotation(pose[2])
         origin = np.array([mount["x"], mount["y"]]) @ rot + pose[:2]
         world = pts @ rot + pose[:2]
+        rays = world - origin
+        # Keep actual ranges for crossing tests. Clipping distant returns to
+        # 6 m before voting would create a ring of fictitious endpoints.
         _, inside = pixels(grid, world)
-        endpoints = world[inside]
+        endpoints = world[inside & (np.sum(rays*rays, axis=1) <= self.policy.endpoint_m**2 + 1e-10)]
         bins = np.rint(endpoints / self.pitch).astype(np.int64)
         ids = self.bin_ids(endpoints)
         # Use the actual return closest to the bin centre. Scan direction
@@ -266,7 +274,7 @@ class Evidence:
         valid[valid] = self.present[idx[valid]] == ids[valid]
         known = set(map(tuple, bins[valid].tolist()))
         free = {}
-        strict, sparse = self.through(origin, world - origin, pose[2], mount)
+        strict, sparse = self.through(origin, rays, pose[2], mount)
         for j in strict:
             point = tuple(self.xy[j].tolist())
             if tuple(round(v / self.pitch) for v in point) not in hits:

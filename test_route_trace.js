@@ -25,6 +25,7 @@ test('full scan pairs with its decision, timing and geometry without credentials
     mapping: {id: 49, pose: [0, 1, 2], map_odom: [1, 2, .3], reset: {ticket: 2, ...privateData}},
     drive: {armed: true, rpm: [10, 11], ...privateData}, ultrasonic: {0: {state: 'live', meters: .4, ...privateData}}};
   const state = {running: true, mapId: 43, reason: 'Planning', scanId: 52, correctionAngle: 3.4,
+    blocker:{source:'occupied',x:2,y:3,cell:[3,4],gridId:43,cellSizeM:.01,...privateData},
     legs: [[[0, 1], [2, 3], [4, 5]], [[6, 7]]], check: 'grid mismatch', ...privateData};
   trace.sample(telemetry, state, {motion: 'holding', velocity: [0, 0], reason: 'Holding',
     gridId: 43, tickMs: 61, readMs: 7, gridWaitMs: 110, ...privateData});
@@ -43,6 +44,7 @@ test('full scan pairs with its decision, timing and geometry without credentials
   assert.equal(a.reason, 'Holding');
   assert.equal(a.motion, 'holding');
   assert.equal(a.correctionAngle, 3.4);
+  assert.deepEqual(a.blocker,{source:'occupied',x:2,y:3,cell:[3,4],gridId:43,cellSizeM:.01});
   assert.equal(a.check, 'grid mismatch');
   assert.equal(a.gridWaitMs, 110);
   assert.equal(a.gridMismatch, true);

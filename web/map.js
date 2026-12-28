@@ -287,10 +287,23 @@ function createWaypointPlanner() {
       usedDetail = true;
       return false;
     }
-    // Check the physical turning circle at the real coordinates, including occupied cell edges.
+    // The native pixel is still occupied. Test its entire square, not just
+    // its centre. Keep the coarse A* grid, live guards, voice and Follow
+    // unchanged. An ambiguous or incomplete block has no such refinement.
+    const stride = Math.round(step/.01);
+    function nativeSquare(x,y,i) {
+      if (!request.allowPartial || request.directOnly || checkStraightOnly ||
+          i<0 || !map.single?.[i] || map.unknown?.[i] || stride<2 ||
+          stride>15 || Math.abs(step-.01*stride)>1e-9) return null;
+      const bit=map.single[i]-1;
+      if (bit<0 || bit>=stride*stride) return null;
+      return [x+(bit%stride+.5)/stride,y+(Math.floor(bit/stride)+.5)/stride,.5/stride];
+    }
     function cellSource(x,y,i) {
-      const p=robotPoint((x+.5)*step,(y+.5)*step,map.origin);
-      return describeBlocker(request.pose,p,i<0?'outside-map':map.unknown?.[i]?'unknown':'occupied',[x,y]);
+      const [cx,cy,half]=nativeSquare(x,y,i) || [x+.5,y+.5,.5];
+      const p=robotPoint(cx*step,cy*step,map.origin);
+      return {...describeBlocker(request.pose,p,i<0?'outside-map':map.unknown?.[i]?'unknown':'occupied',[x,y]),
+        cellSizeM:2*half*step, gridId:request.mapId};
     }
     function blocker(point, extra = 0, report = null) {
       const r = request.radius + extra;
@@ -318,6 +331,12 @@ function createWaypointPlanner() {
             if (report && !unmapped) report(cellSource(x,y,i));
             unmapped = true;
           } else if (!map.unknown?.[i] && !map.free[i]) {
+            const square=nativeSquare(x,y,i);
+            if (square) {
+              const [cx,cy,half]=square;
+              if (Math.max(0,Math.abs(cx-gx)-half)**2 + Math.max(0,Math.abs(cy-gy)-half)**2 >
+                  cells*cells+1e-9) continue;
+            }
             if (report) report(cellSource(x,y,i));
             return 'a mapped obstacle is inside the turning circle';
           }
@@ -325,8 +344,8 @@ function createWaypointPlanner() {
       }
       return unmapped ? 'part of the turning circle is unmapped' : '';
     }
-    function endpoint(point) {
-      const reason = blocker(point);
+    function endpoint(point, report = null) {
+      const reason = blocker(point,0,report);
       if (reason) return { reason };
       const [cx, cy] = cell(point);
       const direct = index([cx, cy]);
@@ -385,6 +404,13 @@ function createWaypointPlanner() {
               (Math.hypot(x+.5-ax,y+.5-ay)-Math.SQRT1_2)*step > request.radius) continue;
           if (Math.abs(dx * ux + dy * uy) <= half + cellProjection &&
               Math.abs(dy * ux - dx * uy) <= side + cellProjection) {
+            const square=nativeSquare(x,y,i);
+            if (square) {
+              const [cx,cy,h]=square, sx=cx-mx, sy=cy-my;
+              const projection=(Math.abs(ux)+Math.abs(uy))*h;
+              if (Math.abs(sx*ux+sy*uy)>half+projection+1e-9 ||
+                  Math.abs(sy*ux-sx*uy)>side+projection+1e-9) continue;
+            }
             if (report) report(cellSource(x,y,i));
             return false;
           }
@@ -531,7 +557,9 @@ function createWaypointPlanner() {
       }
       return (budget>=.10 && straightStep()) || {error:'Path blocked · straight ahead',blocker:obstruction};
     }
-    let start = endpoint(request.pose);
+    let obstruction = null;
+    const reportFirst = value => { obstruction = value; };
+    let start = endpoint(request.pose,reportFirst);
     let segmentStart = request.pose;
     let correction = false;
     const straight = [];
@@ -656,14 +684,17 @@ function createWaypointPlanner() {
           }
         }
       }
-      if (!goal.reason && (!start.reason || aligned) && straightCorridor(segmentStart, point)) {
+      if (!goal.reason && (!start.reason || aligned) &&
+          straightCorridor(segmentStart, point, false, n===0 && !start.reason ? reportFirst : null)) {
+        if (n===0) obstruction=null;
         legs.push([point]);
         straight.push(true);
         start = goal;
         segmentStart = point;
         continue;
       }
-      if (start.reason) return { error: 'At robot · ' + start.reason.replace('from the target', 'from the axle') };
+      if (start.reason) return { error: 'At robot · ' + start.reason.replace('from the target', 'from the axle'),
+        ...(obstruction ? {blocker:obstruction} : {}) };
       reachable = null;
       let path = goal.reason ? null : search(start.index, goal.index);
       if (!path && request.allowPartial) {
@@ -727,7 +758,8 @@ function createWaypointPlanner() {
       segmentStart = destination;
       start = goal;
     }
-    return { legs, straight, pivotOrigin, usedDetail, ...(correction ? {correction} : {}), adjusted };
+    return { legs, straight, pivotOrigin, usedDetail, ...(correction ? {correction} : {}),
+      ...(obstruction ? {blocker:obstruction} : {}), adjusted };
   }
   return {prepare, arcClear, plan: request => plan(request), checkStraight: request => plan(request, true),
     checkPivot: request => plan(request,'pivot'),
@@ -834,6 +866,15 @@ function gridFromPixels(pixels, imageWidth, imageHeight, geometry, channels = 4,
   // At larger strides an unknown conservatively marks the entire cell.
   const detail = geometry.resolution === 0.01 && stride <= 4 ? stride : 1;
   const unknown = new Uint16Array(width * height);
+  const single = geometry.resolution === .01 && stride > 1 && stride <= 15 ?
+    new Uint8Array(width * height) : null;
+  function lonePixel(base,hit) {
+    for (let y=0; y<stride; y++) for (let x=0; x<stride; x++) {
+      const i=base-y*pitch+x*channels;
+      if (i!==hit && pixels[i]!==177) return false;
+    }
+    return true;
+  }
   // Only interpolate isolated 1 cm pinholes surrounded by 5 cm of fully free
   // cells. Inspect raw samples so a cluster can never disappear in stages.
   function isolatedGap(x, y, offset) {
@@ -864,6 +905,8 @@ function gridFromPixels(pixels, imageWidth, imageHeight, geometry, channels = 4,
           if (red >= 155) continue;
           if (red !== 18) {
             // Occupied pixels win over all unknown or free pixels.
+            if (single && red===40 && lonePixel(row+gx*stride*channels,offset))
+              single[i]=1+dy*stride+dx;
             free[i] = 0;
             mask = 0;
             break cell;
@@ -876,7 +919,7 @@ function gridFromPixels(pixels, imageWidth, imageHeight, geometry, channels = 4,
       if (mask) { free[i] = 0; unknown[i] = mask; }
     }
   }
-  return {id: geometry.id, origin: geometry.origin, step: geometry.resolution * stride, width, height, free, unknown, detail};
+  return {id: geometry.id, origin: geometry.origin, step: geometry.resolution * stride, width, height, free, unknown, detail, single};
 }
 
 // Every previously free cell in the conservative swept envelope must remain free.
@@ -905,7 +948,10 @@ function legClearanceUnchanged(previous, next, pose, leg, radius) {
     for (let y = y0; y <= y1; y++) {
       let a = y * previous.width + x0, b = y * next.width + x0;
       for (let x = x0; x <= x1; x++, a++, b++) {
-        if (!previous.free[a] || next.free[b]) continue;
+        // A previously free part of a mixed cell may have become occupied
+        // even when both coarse cells still read as blocked.
+        if (next.free[b] || (!previous.free[a] &&
+            (!previous.single?.[a] || previous.single[a]===next.single?.[b]))) continue;
         const px = x - from[0], py = y - from[1];
         const t = lengthSquared ? Math.max(0, Math.min(1, (px * dx + py * dy) / lengthSquared)) : 0;
         if ((px - t * dx) ** 2 + (py - t * dy) ** 2 <= margin ** 2) return false;

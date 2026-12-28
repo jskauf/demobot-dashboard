@@ -27,12 +27,12 @@ def prepare_map(tile):
     return {'free': free, 'distance': distances, 'origin': tile['origin'], 'res': tile['resolution']}
 
 
-def scan_points(lidar, geometry, *, degrees_per_bin=3, with_bins=False):
+def scan_points(lidar, geometry, *, degrees_per_bin=3, with_bins=False, max_range=6.):
     mount = geometry['lidar']
     bins = {}
     edges = list(zip(geometry['footprint'], geometry['footprint'][1:] + geometry['footprint'][:1]))
     for degrees, meters, quality in lidar.get('points', []):
-        if not (.12 <= meters <= 6. and math.isfinite(degrees) and quality > 0):
+        if not (.12 <= meters <= max_range and math.isfinite(degrees) and quality > 0):
             continue
         degrees %= 360
         if any(a <= degrees <= b for a, b in mount['wheel_masks_deg']):

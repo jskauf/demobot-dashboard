@@ -39,6 +39,16 @@ function nativeGrid(raw, {width:w, height:h, resolution:r, id, origin}) {
   const detail = r === .01 && stride <= 4 ? stride : 1;
   const free = new Uint8Array(width*height).fill(1);
   const unknown = new Uint16Array(width*height);
+  // One-based native pixel offset, only for a single solid sample on
+  // otherwise completely free floor. The coarse cost grid stays blocked.
+  const single = r === .01 && stride > 1 ? new Uint8Array(width*height) : null;
+  function lonePixel(base, hit) {
+    for (let y=0; y<stride; y++) for (let x=0; x<stride; x++) {
+      const i=base+y*w+x;
+      if (i!==hit && raw[i]!==0) return false;
+    }
+    return true;
+  }
   function isolatedGap(x, y, i) {
     if (r !== .01 || x < 5 || x >= w-5 || y < 5 || y >= h-5) return false;
     // Only native zero has the fully free red value 177.
@@ -63,13 +73,16 @@ function nativeGrid(raw, {width:w, height:h, resolution:r, id, origin}) {
     block: for (let j=0; j<stride; j++) for (let k=0; k<stride; k++) {
       const i = base+j*w+k, v = raw[i];
       if (v <= 16) continue;
-      if (v <= 100) { free[index]=0; mask=0; break block; }
+      if (v <= 100) {
+        if (single && v===100 && lonePixel(base,i)) single[index]=1+j*stride+k;
+        free[index]=0; mask=0; break block;
+      }
       if (raw[i-1] === 0 && raw[i+1] === 0 && isolatedGap(gx*stride+k,gy*stride+j,i)) continue;
       mask |= detail === 1 ? 1 : 1 << (j*stride+k);
     }
     if (mask) { unknown[index]=mask; free[index]=0; }
   }
-  return {id, origin, step:r*stride, width, height, free, unknown, detail};
+  return {id, origin, step:r*stride, width, height, free, unknown, detail, single};
 }
 
 module.exports = {gridHeader, decodeGrid};

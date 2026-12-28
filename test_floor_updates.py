@@ -81,6 +81,45 @@ class Changes(unittest.TestCase):
         self.series(1.0)
         self.assertEqual(self.cell(), 100)
 
+    def test_far_returns_clear_nearby_crossings_without_creating_endpoints(self):
+        from map_matching import scan_points
+        self.assertEqual(len(scan_points(sweep(10, 9.), geometry)), 0)
+        for base, seed in [(grid(True), Edits()), (grid(), Edits(hit=[[1,0]]))]:
+            self.g, self.e = base, Evidence(seed)
+            self.series(9., count=9)
+            self.assertEqual(self.cell(), 100)
+            self.series(9., count=5)
+            self.assertEqual(self.cell(), 0)
+            self.assertFalse(self.e.hit)
+            self.series(1.)
+            self.assertEqual(self.cell(), 100)
+
+    def test_far_beams_never_paint_a_ring_or_clear_beyond_local_range(self):
+        raw = bytearray(1200*400)
+        raw[200*1200+825] = 100
+        self.g = dict(grid(), width=1200, raw_cells=bytes(raw))
+        self.series(9.)
+        self.assertFalse(self.e.hit)
+        self.assertFalse(self.e.clear)
+
+    def test_far_rays_require_valid_flanks_and_respect_a_nearer_hit(self):
+        for bad in (None, [0, 12.1, 30], [0, 8, 0], [0, .7, 35], [0, 1.04, 20]):
+            self.g, self.e = grid(True), Evidence(Edits())
+            for _ in range(16):
+                self.t += .1
+                scan = sweep(self.t, 8)
+                scan['points'] = [p for p in scan['points'] if p[0] != 0]
+                if bad:
+                    scan['points'].append(bad)
+                self.e.observe(self.g, scan, [0,0,0], geometry)
+            self.assertEqual(self.cell(), 100, bad)
+
+    def test_far_returns_do_not_cross_a_mask_even_for_a_source_cell(self):
+        self.g = grid(True)
+        masked = dict(geometry, lidar=dict(geometry['lidar'], wheel_masks_deg=[[.05, .1]]))
+        self.sparse(half=.3, distance=9., layout=masked, count=22)
+        self.assertEqual(self.cell(), 100)
+
     def test_missing_invalid_rays_and_angular_gaps_are_not_free(self):
         self.g = grid(True)
         for i in range(50):

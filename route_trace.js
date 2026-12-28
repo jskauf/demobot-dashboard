@@ -40,6 +40,10 @@ function record(data, state, meta, seq, dropped) {
     ...numbers(meta, 'standby runtimeInitMs workerInitMs startToRunnerMs startToGridMs startToMotionMs gridCacheHit gridBuildMs'),
     plannedTarget: vector(meta.plannedTarget ?? state.plannedTarget ?? state.legs?.[0]?.[0]),
     gridId: Number.isFinite(gridId) ? gridId : null,
+    ...(state.blocker ? {blocker:{
+      ...numbers(state.blocker, 'x y distanceM alongM lateralM cellSizeM gridId'),
+      source:text(state.blocker.source), cell:vector(state.blocker.cell,2),
+    }} : {}),
     gridMismatch: m?.id != null && m.id !== gridId,
     motion: text(meta.motion ?? state.motion), reason: text(meta.reason ?? state.reason), check: text(meta.check ?? state.check),
     velocity: vector(meta.velocity ?? state.velocity, 2), rpm: vector(d?.rpm, 2),
