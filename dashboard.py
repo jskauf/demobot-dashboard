@@ -30,6 +30,7 @@ from urllib.request import Request, urlopen
 import zlib
 
 from PIL import Image
+from camera_profile import warm_up as warm_up_camera
 from smbus2 import SMBus, i2c_msg
 
 from drive_stream import PORT as DRIVE_STREAM_PORT, run_drive_stream
@@ -343,6 +344,8 @@ def capture_frames(fps, copy):
         '-flush_packets', '1', '-f', 'mpjpeg', 'pipe:1',
     ])
     verified = False
+    cancelled = threading.Event()
+    setup = None
     try:
         while not stop_event.is_set():
             line = proc.stdout.readline()
@@ -367,7 +370,14 @@ def capture_frames(fps, copy):
                 verified = True
                 print(f'Camera {fps} fps, native={copy}', flush=True)
             record('camera', frame)
+            if setup is None:
+                setup = threading.Thread(target=warm_up_camera, args=(CAMERA, sample, cancelled),
+                                         name='camera-startup', daemon=True)
+                setup.start()
     finally:
+        cancelled.set()
+        if setup is not None:
+            setup.join()
         close_process(proc)
 
 
