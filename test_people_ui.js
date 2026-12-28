@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const path = require('node:path');
 const source = require('node:fs').readFileSync(path.join(__dirname, 'web/app.js'), 'utf8');
-const camera = source.slice(source.indexOf('const peopleButton ='), source.indexOf('function checkParkedCamera'));
+const camera = source.slice(source.indexOf('const peopleButton ='), source.indexOf('new IntersectionObserver', source.indexOf('const peopleButton =')));
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
 const boxes = [[.25, .2, .75, .9, .946]];
 
@@ -25,8 +25,8 @@ function fixture() {
   }
   const ctx = {
     element, document: {hidden: false, createElement: () => ({style:{}})}, window:{},
-    cameraVisible:true, cameraStream:null, cameraFrame:0, cameraReceived:0, cameraPreview:false,
-    cameraBackoffUntil:0, parkedCameraBackoffUntil:0, enabledHere:false, telemetryReceived:99,
+    cameraVisible:true, cameraStream:null, cameraFrame:0, cameraReceived:0,
+    enabledHere:false, telemetryReceived:99, telemetryStamp:0, driveOffset:null,
     cameraPixels:'', performance:{now:()=>100}, display(){}, Blob, TextDecoder, AbortController,
     setTimeout(fn, ms){timers.push({fn,ms});return timers.length;}, clearTimeout(){},
     URL: {createObjectURL(){return 'image'},revokeObjectURL(){}},
@@ -57,11 +57,12 @@ test('stream metadata follows newest complete frame across partial chunks and ex
 test('fallback uses per-frame snapshot header and turning People off cancels stale work',async()=>{
   const {ctx,element,timers,calls}=fixture();
   ctx.enabledHere=true;
-  ctx.cameraBackoffUntil=200;
+  ctx.performance.now=()=>1100; // 1 s without telemetry while armed
   ctx.response={ok:true,status:200,arrayBuffer:async()=>jpeg,
     headers:new Headers({'X-Frame-Id':'42','X-Person-Boxes':JSON.stringify(boxes)})};
   await ctx.connectCamera();
   assert.equal(ctx.cameraFrame,42);
+  assert.match(calls[0].url,/camera-preview\.jpg/);
   assert.equal(calls[0].options.headers['X-BotBox-People'],'1');
   assert.equal(element('personBoxes').children.length,2);
   assert(timers.some(t=>t.ms===500));
@@ -87,4 +88,85 @@ test('legacy JPEG remains intact and corrupt metadata never draws boxes',()=>{
   assert.equal(ctx.parsePersonBoxes('null'),null);
   assert.equal(ctx.parsePersonBoxes('[[0,0,1,1,3],[1,1,0,0,1]]').length,0);
   assert.throws(()=>ctx.unpackCameraFrame(jpeg,true),/metadata/);
+});
+
+test('HD stays connected across arm and route changes and short telemetry jitter', async () => {
+  const {ctx,calls} = fixture();
+  const controller = new AbortController();
+  ctx.cameraStream=controller;
+  ctx.telemetryReceived=1000;
+  ctx.checkCameraQuality(1450);
+  ctx.enabledHere=true;
+  ctx.checkCameraQuality(1475);
+  ctx.enabledHere=false;
+  ctx.window.waypointNavigation={isRunning:()=>true};
+  ctx.checkCameraQuality(1480);
+  assert.equal(controller.signal.aborted,false);
+  ctx.cameraStream=null;
+  ctx.performance.now=()=>1490;
+  ctx.response={ok:false};
+  await ctx.connectCamera();
+  assert.equal(calls[0].url,'/api/camera-stream');
+  assert.equal(calls[0].options.priority,'low');
+});
+
+test('armed dashboard requests HD on a healthy link',async()=>{
+  const {ctx,calls}=fixture();
+  ctx.enabledHere=true;
+  ctx.response={ok:false};
+  await ctx.connectCamera();
+  assert.equal(calls[0].url,'/api/camera-stream');
+});
+
+test('parked stream uses medium first, then snapshots for sustained gaps and recovers in steps',()=>{
+  const {ctx}=fixture();
+  const quality=()=>vm.runInContext('cameraQuality',ctx);
+  const controller=ctx.cameraStream=new AbortController();
+  ctx.telemetryReceived=1000;
+  ctx.checkCameraQuality(1700);
+  assert.equal(quality(),'hd');
+  ctx.checkCameraQuality(1800);
+  assert.equal(quality(),'medium');
+  assert(controller.signal.aborted);
+  ctx.checkCameraQuality(2500);
+  assert.equal(quality(),'snapshot');
+  const healthy=t=>{
+    ctx.cameraReceived=ctx.telemetryReceived=t-30;
+    ctx.checkCameraQuality(t);
+  };
+  for(let t=2700;t<=5500;t+=200) healthy(t);
+  assert.equal(quality(),'snapshot');
+  healthy(5700);
+  assert.equal(quality(),'medium');
+  for(let t=5900;t<=8900;t+=200) healthy(t);
+  assert.equal(quality(),'hd');
+});
+
+test('buffered telemetry degrades the preview and missing frames prevent recovery',()=>{
+  const {ctx}=fixture();
+  const quality=()=>vm.runInContext('cameraQuality',ctx);
+  ctx.enabledHere=true;
+  ctx.driveOffset=0;
+  ctx.telemetryReceived=100;
+  ctx.telemetryStamp=Date.now()-595;
+  ctx.checkCameraQuality(150);
+  assert.equal(quality(),'medium');
+  ctx.telemetryStamp=Date.now()-920;
+  ctx.checkCameraQuality(160);
+  assert.equal(quality(),'snapshot');
+  ctx.telemetryStamp=0;
+  for(let t=200;t<5000;t+=100) {
+    ctx.telemetryReceived=t;
+    ctx.checkCameraQuality(t);
+  }
+  assert.equal(quality(),'snapshot');
+});
+
+test('a failed HD request tries 640 by 360 before falling back to snapshots',async()=>{
+  const {ctx,calls}=fixture();
+  ctx.response={ok:false};
+  await ctx.connectCamera();
+  await ctx.connectCamera();
+  await ctx.connectCamera();
+  assert.deepEqual(calls.map(c=>c.url),['/api/camera-stream','/api/camera-stream?driving=1','/api/camera-preview.jpg?after=0']);
 });

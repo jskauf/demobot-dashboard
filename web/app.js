@@ -28,11 +28,6 @@ let cameraReceived = 0;
 let cameraStream = null;
 let cameraStreamActivity = 0;
 let cameraVisible = false;
-let cameraPreview = false;
-let drivingStream = false;
-let cameraBackoffUntil = 0;
-let parkedHD = false;
-let parkedCameraBackoffUntil = 0;
 let telemetryStream = null;
 let telemetryConnecting = 0;
 let lastScanCount = 0;
@@ -995,7 +990,7 @@ function showTelemetry(data) {
   const received = performance.now();
   if (data.clock_ms <= telemetryStamp && received - telemetryReceived < 5000) return;
   // Check the previous gap before a buffered burst resets the receipt time.
-  if (telemetryReceived) checkParkedCamera(received);
+  if (telemetryReceived) checkCameraQuality(received);
   telemetryStamp = data.clock_ms;
   telemetryReceived = received;
   observeClock(data.clock_ms);
@@ -1044,6 +1039,46 @@ function showTelemetry(data) {
 const peopleButton = element('cameraPeople');
 let peopleEnabled = Boolean(peopleButton);
 let boxesExpiry;
+
+// Both streams are display-only. Keep a healthy HD connection open across
+// arming, waypoint transitions and parking. Motion still gets tighter limits.
+let cameraQuality = 'hd';
+let healthySince = null;
+function drivingView() {
+  return enabledHere || Boolean(window.waypointNavigation?.isRunning());
+}
+
+function reduceCameraQuality() {
+  healthySince = null;
+  cameraQuality = cameraQuality === 'hd' ? 'medium' : 'snapshot';
+}
+
+function checkCameraQuality(now) {
+  if (document.hidden || !cameraVisible) return;
+  const active = drivingView();
+  const packetAge = telemetryStamp && driveOffset !== null ? Date.now() + driveOffset - telemetryStamp : 0;
+  const lag = Math.max(now - telemetryReceived, packetAge);
+  const previous = cameraQuality;
+  if (lag >= (active ? 850 : 1500)) {
+    cameraQuality = 'snapshot';
+    healthySince = null;
+  } else if (lag >= (active ? 500 : 750)) {
+    if (cameraQuality === 'hd') reduceCameraQuality();
+    healthySince = null;
+  } else if (cameraQuality !== 'hd') {
+    // Require actual frames as well as timely telemetry before stepping up.
+    if (!telemetryReceived || lag > 300 || !cameraReceived || now - cameraReceived > 1000) {
+      healthySince = null;
+    } else {
+      healthySince ??= now;
+      if (now - healthySince >= 3000) {
+        cameraQuality = cameraQuality === 'snapshot' ? 'medium' : 'hd';
+        healthySince = null;
+      }
+    }
+  }
+  if (previous !== cameraQuality && cameraStream) resetCameraStream();
+}
 
 function parsePersonBoxes(json) {
   try {
@@ -1097,7 +1132,7 @@ function renderPersonBoxes(boxes = null) {
     if (y0 > 0.15) label.style.transform = 'translateY(-100%)';
     overlay.append(box, label);
   }
-  boxesExpiry = setTimeout(() => renderPersonBoxes(), cameraPreview ? 500 : 1000);
+  boxesExpiry = setTimeout(() => renderPersonBoxes(), drivingView() ? 500 : 1000);
 }
 
 function resetCameraStream() {
@@ -1143,6 +1178,7 @@ async function showCameraFrame(frame, jpeg, boxes, signal) {
 
 async function connectCamera() {
   if (document.hidden || !cameraVisible || cameraStream) return;
+  checkCameraQuality(performance.now());
   const controller = new AbortController();
   cameraStream = controller;
   cameraStreamActivity = performance.now();
@@ -1150,16 +1186,12 @@ async function connectCamera() {
   const options = {cache: 'no-store', priority: 'low', signal: controller.signal,
     headers: peopleEnabled ? {'X-BotBox-People': '1'} : {}};
   let retryDelay = 550;
-  let snapshot = false;
+  const snapshot = cameraQuality === 'snapshot';
   try {
-    const preview = enabledHere || Boolean(window.waypointNavigation?.isRunning());
-    if (cameraPreview !== preview) renderPersonBoxes();
-    cameraPreview = preview;
-    drivingStream = cameraPreview && started >= cameraBackoffUntil && started - telemetryReceived < 500;
-    snapshot = cameraPreview ? !drivingStream : started < parkedCameraBackoffUntil;
     if (snapshot) {
       const response = await fetch('/api/camera-preview.jpg?after=' + cameraFrame, options);
-      if (response.ok && response.status !== 204) {
+      if (!response.ok) throw new Error('Camera preview unavailable');
+      if (response.status !== 204) {
         const boxes = parsePersonBoxes(response.headers.get('X-Person-Boxes'));
         await showCameraFrame(Number(response.headers.get('X-Frame-Id')), await response.arrayBuffer(), boxes, controller.signal);
       }
@@ -1167,14 +1199,13 @@ async function connectCamera() {
       // when the last frame took a long time or sensor packets have gone quiet.
       const finished = performance.now();
       const elapsed = finished - started;
-      if (response.ok && finished - telemetryReceived < 200 && elapsed < 200) {
-        const period = cameraPreview ? 125 : 250;
+      if (finished - telemetryReceived < 200 && elapsed < 200) {
+        const period = drivingView() ? 125 : 250;
         retryDelay = Math.max(15, period - elapsed, 2 * elapsed);
       }
       return;
     }
-    parkedHD = !cameraPreview;
-    const path = drivingStream ? '/api/camera-stream?driving=1' : '/api/camera-stream';
+    const path = cameraQuality === 'medium' ? '/api/camera-stream?driving=1' : '/api/camera-stream';
     const response = await fetch(path, options);
     const annotated = response.headers.get('X-BotBox-People') === '1';
     if (!response.ok || !response.body) throw new Error('Camera stream unavailable');
@@ -1182,7 +1213,10 @@ async function connectCamera() {
     let pending = new Uint8Array(0);
     while (true) {
       const {value, done} = await reader.read();
-      if (done) break;
+      if (done) {
+        if (!controller.signal.aborted) reduceCameraQuality();
+        break;
+      }
       cameraStreamActivity = performance.now();
       const bytes = new Uint8Array(pending.length + value.length);
       bytes.set(pending);
@@ -1205,29 +1239,15 @@ async function connectCamera() {
       }
     }
   } catch {
-    if (drivingStream && !controller.signal.aborted) cameraBackoffUntil = performance.now() + 3000;
-    if (parkedHD && !controller.signal.aborted) parkedCameraBackoffUntil = performance.now() + 10000;
+    if (!controller.signal.aborted) reduceCameraQuality();
     renderPersonBoxes();
     // The most recent frame stays visible until the camera reconnects.
   } finally {
+    const cancelled = controller.signal.aborted;
     controller.abort();
     cameraStream = null;
-    drivingStream = false;
-    parkedHD = false;
-    if (!document.hidden && cameraVisible) setTimeout(connectCamera, snapshot || cameraPreview ? retryDelay : 500);
+    if (!document.hidden && cameraVisible) setTimeout(connectCamera, cancelled ? 0 : retryDelay);
   }
-}
-
-function checkParkedCamera(now) {
-  if (document.hidden || !cameraVisible || enabledHere || window.waypointNavigation?.isRunning()) return;
-  const gap = now - telemetryReceived;
-  const packetAge = telemetryStamp && driveOffset !== null ? Date.now() + driveOffset - telemetryStamp : 0;
-  // Preserve HD through ordinary Wi-Fi jitter. During recovery require ten
-  // seconds of timely telemetry before sharing the link with HD again.
-  const limit = now < parkedCameraBackoffUntil ? 250 : 350;
-  if (Math.max(gap, packetAge) <= (telemetryReceived ? limit : 1000)) return;
-  parkedCameraBackoffUntil = now + 10000;
-  if (parkedHD) resetCameraStream();
 }
 
 new IntersectionObserver(([entry]) => {
@@ -1296,11 +1316,6 @@ async function refreshRouteTelemetry() {
 
 function checkFreshness() {
   const now = performance.now();
-  if (cameraStream && cameraPreview !== (enabledHere || Boolean(window.waypointNavigation?.isRunning()))) resetCameraStream();
-  if (drivingStream && now - telemetryReceived > 850) {
-    cameraBackoffUntil = now + 3000;
-    resetCameraStream();
-  }
   if (cameraReceived && now - cameraReceived > 1600) {
     display('cameraState', now - cameraReceived > 9000 ? 'Last frame' : 'Delayed', 'waiting');
   }
@@ -1315,7 +1330,10 @@ function checkFreshness() {
     display('driveState', 'Link delayed', 'waiting');
     display('driveHint', 'Waiting for fresh motor status.');
   }
-  if (!document.hidden && cameraStream && now - cameraStreamActivity > 5600) resetCameraStream();
+  if (!document.hidden && cameraStream && !cameraStream.signal.aborted && now - cameraStreamActivity > 5600) {
+    reduceCameraQuality();
+    resetCameraStream();
+  }
   if (!document.hidden && telemetryStream && now - Math.max(telemetryConnecting, streamReceived) > 5200) {
     telemetryStream.close();
     telemetryStream = null;
@@ -1355,7 +1373,7 @@ async function pollDrive() {
 pollRoute();
 if (element('voiceToggle')) pollVoice();
 setInterval(checkFreshness, 700);
-setInterval(() => checkParkedCamera(performance.now()), 200);
+setInterval(() => checkCameraQuality(performance.now()), 200);
 setInterval(refreshRouteTelemetry, 100);
 connectTelemetry();
 connectDrive();
