@@ -200,7 +200,7 @@ function renderVoice() {
   const on = Boolean(state.enabled);
   const activeHere = Boolean(voiceSession);
   const otherPage = on && !activeHere;
-  const label = {off: 'Off', starting: 'Starting microphone', listening: 'Listening', awake: 'Awake', spinning: 'Turning', error: 'Microphone error'};
+  const label = {off: 'Off', starting: 'Starting microphone', listening: 'Listening', awake: 'Awake', spinning: 'Turning', moving: 'Moving', error: 'Microphone error'};
   display('voiceState', voiceConnected ? label[state.state] || (on ? 'Listening' : 'Off') : 'Unavailable',
     !voiceConnected || state.state === 'error' ? 'fault' : on ? 'live' : 'idle');
   const testing = activeHere && voiceSession.mode === 'test';
@@ -228,12 +228,23 @@ function renderVoice() {
   display('voiceRoute', (count || state.routeSelected || on) ? routeLabel + ' · ' + detail : detail);
   display('voiceFeedback', voiceError);
   for (const [i, name] of ['Left', 'Right'].entries()) {
-    const db = voiceConnected && on ? state.levels?.[i] : null;
+    const db = voiceConnected && on ? (i ? state.signal?.noiseDb : state.levels?.[0]) : null;
     const available = Number.isFinite(db);
     element('voice' + name).value = available ? Math.max(-96, Math.min(0, db)) : -96;
     display('voice' + name + 'Value', available ? Math.round(db) + ' dBFS' : '—');
   }
   display('voicePhrase', on ? (state.phrase || 'Waiting for speech…') : '—');
+  if (element('voiceQuality')) {
+    const health = [];
+    if (on && state.signal?.clipping) health.push('Mic clipping');
+    if (state.audioGaps) health.push(state.audioGaps + (state.audioGaps === 1 ? ' audio gap' : ' audio gaps'));
+    if (on && state.recognition?.earlyStop) health.push('Stop detected early');
+    else if (on && state.recognition?.endpoint === 'quiet' && Number.isFinite(state.recognition?.endpointMs))
+      health.push('Speech end delay ' + state.recognition.endpointMs + ' ms');
+    else if (!on && (state.accepted || state.rejected))
+      health.push('Last session · ' + (state.accepted || 0) + ' accepted · ' + (state.rejected || 0) + ' rejected');
+    display('voiceQuality', voiceConnected ? health.join(' · ') : '');
+  }
   const continuity = element('voiceContinuity');
   if (continuity) continuity.textContent = state.persistent || state.supportsOnboardVoice
     ? 'Listens after this tab closes. Press Stop to end listening.'

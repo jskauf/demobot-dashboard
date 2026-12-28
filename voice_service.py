@@ -16,6 +16,7 @@ import time
 from typing import TYPE_CHECKING
 
 from route_service import validate_start
+from voice_detection import STOP_WORDS
 if TYPE_CHECKING:
     from voice_wiggle import WakeWiggle
     from voice_spin import VoiceSpin
@@ -54,6 +55,7 @@ class Session:
     spin_end_ms: float = -1
     move_ticket: int | None = None
     move_proc: subprocess.Popen | None = None
+    spoken_route: subprocess.Popen | None = None
     proc: subprocess.Popen | None = None
 
 
@@ -90,7 +92,8 @@ class VoiceService:
         # Let the listener resolve its capture profile on each new session.
         return subprocess.Popen([str(executable), '-u', str(self.root/'voice_listener.py'), '--model', str(model)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, encoding='utf-8',
-                                start_new_session=True, cwd=self.root)
+                                start_new_session=True, cwd=self.root,
+                                env={**os.environ,'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'})
 
     def event(self, kind, reason):
         self.state.update(lastEvent=kind, reason=reason, eventId=self.state['eventId'] + 1)
@@ -157,6 +160,13 @@ class VoiceService:
                 self.armed_credentials = None
             self.seen_armed = armed
             s = self.session
+            if s and s.wake_ms is not None and self.clock()*1000-s.wake_ms >= 5000:
+                self.clear_wake(s)
+                if self.state['state']=='awake':
+                    self.state['state']='listening'
+                    self.event('timeout', 'Listening for Hey BotBox')
+            if s and s.spoken_route is not None and s.spoken_route is not self.routes.proc:
+                s.spoken_route = None
             if s and s.expired(self.clock()):
                 self.cancel('Voice session expired')
             elif s and drive and drive.get('estop'):
@@ -208,7 +218,8 @@ class VoiceService:
                     ticket, blocked = self.map_state()
                     if not blocked:
                         s.move_ticket = ticket
-            self.state.update(state='starting', phrase='', levels=[-96, -96])
+            self.state.update(state='starting', phrase='', levels=[-96, -96], recognition=None,
+                              signal=None, audioGaps=0, accepted=0, rejected=0)
             self.event('starting', 'Opening onboard microphone')
             threading.Thread(target=self.listen, args=(s, self.last_proc), daemon=True).start()
             return 200, {**self.status(), 'lease': s.lease}
@@ -301,7 +312,7 @@ class VoiceService:
                     data = json.loads(line)
                     if not isinstance(data, dict):
                         raise ValueError
-                    self.handle(s, data)
+                    self.handle(s, data, background=True)
         except (OSError, ValueError):
             with self.lock:
                 if self.session is s:
@@ -311,7 +322,32 @@ class VoiceService:
                 if self.session is s:
                     self.cancel('Microphone listener disconnected', error=True)
 
-    def handle(self, s, data):
+    @staticmethod
+    def clear_wake(s):
+        s.wake_ms = None
+        s.authorized_wake = False
+        if s.wiggle:
+            s.wiggle.cancel()
+            s.wiggle = None
+
+    def interrupt(self, s, text):
+        """Revoke this listener's wake and stop only work owned by it."""
+        self.clear_wake(s)
+        s.spin_end_ms = self.clock()*1000
+        self.state['phrase'] = text
+        if s.spin:
+            s.spin.cancel()
+            self.event('cancel', 'Stopping turn')
+        elif self.routes.proc is not None and (
+                self.routes.proc is s.move_proc or self.routes.proc is s.spoken_route):
+            code, reply = self.routes.operator_stop(self.motor)
+            self.event('cancel', 'Voice route cancelled' if code == 200 else
+                       reply.get('error', 'Check drive stop'))
+        else:
+            self.state['state'] = 'listening'
+            self.event('cancel', 'Voice command cancelled')
+
+    def handle(self, s, data, *, background=False):
         kind = data.get('event')
         wiggle = None
         with self.lock:
@@ -324,17 +360,30 @@ class VoiceService:
             if kind == 'error':
                 self.cancel(str(data.get('message') or 'Microphone unavailable')[:160], error=True)
                 return
-            if s.move_proc is not None and kind != 'levels':
-                if (kind == 'heard' and self.routes.proc is s.move_proc
-                        and data.get('text') in ('stop', 'stop moving', 'cancel', 'hey bot box stop', 'hey bot box cancel')):
-                    code, reply = self.routes.operator_stop(self.motor)
-                    self.event('cancel', 'Voice move cancelled' if code == 200 else
-                               reply.get('error', 'Check drive stop'))
+            if kind=='recognition':
+                counter = 'accepted' if data.get('accepted') else 'rejected'
+                self.state[counter] = self.state.get(counter,0)+1
+                self.state['recognition'] = {k:data[k] for k in (
+                    'confidence','accepted','keyword','earlyStop','endpointMs','noiseDb','endpoint')
+                    if k in data}
                 return
-            if s.spin and kind != 'levels':
-                # No queued actions during a turn. A spoken stop needs no wake.
-                if kind == 'heard' and data.get('text') in ('stop', 'stop spinning', 'cancel', 'hey bot box cancel'):
-                    s.spin.cancel()
+            if kind=='signal':
+                self.state['signal'] = {k:data.get(k) for k in ('noiseDb','peakDb','clipping')}
+                return
+            if kind=='audio_gap':
+                self.state['audioGaps'] = self.state.get('audioGaps',0)+1
+                self.clear_wake(s)
+                if self.state['state']=='awake':
+                    self.state['state']='listening'
+                    self.event('timeout','Audio interrupted · say Hey BotBox again')
+                return
+            if kind=='interrupt' or (kind=='heard' and not data.get('interrupt')
+                                     and isinstance(data.get('text'),str) and data['text'] in STOP_WORDS):
+                self.interrupt(s, data.get('text','stop'))
+                return
+            if kind=='heard' and data.get('interrupt'):
+                return
+            if (s.spin or s.move_proc is not None or s.spoken_route is not None) and kind != 'levels':
                 return
             if kind == 'ready':
                 s.listener_ready = True
@@ -348,9 +397,14 @@ class VoiceService:
             elif kind == 'heard':
                 self.state['phrase'] = str(data.get('text', ''))[:160]
                 note = data.get('reason') if data.get('accepted') is False else None
+                if data.get('accepted') is False:
+                    self.clear_wake(s)
+                    self.state['state'] = 'listening'
+                    if isinstance(note,str) and note.startswith('Unclear'):
+                        note += ' · repeat from Hey BotBox'
                 self.event('heard', note[:160] if isinstance(note, str) and note else self.state['reason'])
             elif kind == 'timeout':
-                s.wake_ms = None
+                self.clear_wake(s)
                 self.state['state'] = 'listening'
                 self.event('timeout', 'Listening for Hey BotBox')
             elif kind in ('wake', 'command'):
@@ -360,13 +414,14 @@ class VoiceService:
                 if stamp <= s.spin_end_ms:
                     return
                 if kind == 'wake':
+                    self.clear_wake(s)
                     s.wake_ms = stamp
                     s.authorized_wake = s.confirmed and s.level is not None
                     self.state['state'] = 'awake'
                     self.event('wake', 'Heard Hey BotBox')
                     if s.confirmed and s.level is not None and not data.get('inline'):
                         def allowed():
-                            if self.session is not s or not s.confirmed or s.expired(self.clock()):
+                            if self.session is not s or s.wiggle is not wiggle or not s.confirmed or s.expired(self.clock()):
                                 return False
                             code, drive = self.motor('/status')
                             return code == 200 and self.authorized(s, drive)
@@ -378,17 +433,29 @@ class VoiceService:
                 elif s.wake_ms is not None and 0 <= stamp-s.wake_ms < 5000:
                     self.command(s, data.get('command'))
         if wiggle:
-            reason = wiggle.run()
-            with self.lock:
-                if self.session is s and s.wiggle is wiggle:
-                    self.event('wake', reason)
+            def acknowledge():
+                try:
+                    reason = wiggle.run()
+                except Exception:
+                    reason = 'Wake acknowledgement interrupted'
+                with self.lock:
+                    if self.session is s and s.wiggle is wiggle:
+                        s.wiggle = None
+                        if s.wake_ms is not None:
+                            self.event('wake', reason)
+            if background:
+                # The microphone reader must remain available to process Stop.
+                threading.Thread(target=acknowledge,name='voice-ack',daemon=True).start()
+            else:
+                acknowledge()
 
     def command(self, s, command):
         s.wake_ms = None
+        if s.wiggle:
+            s.wiggle.cancel()
+            s.wiggle = None
         self.state['state'] = 'listening'
         if command == 'cancel':
-            if s.wiggle:
-                s.wiggle.cancel()
             self.event('cancel', 'Voice command cancelled')
             return
         movement = MOVE_COMMAND.fullmatch(command) if isinstance(command, str) else None
@@ -399,8 +466,6 @@ class VoiceService:
             if not s.authorized_wake or not s.confirmed or s.level is None or not self.spin_inputs:
                 self.event('command', 'Enable voice control to spin')
                 return
-            if s.wiggle:
-                s.wiggle.cancel()
             self.start_spin(s)
             return
         if command != 'go_to_waypoint':
@@ -409,13 +474,13 @@ class VoiceService:
             self.event('command', 'Heard go to waypoint · select a route and arm web controls')
             return
         route, s.route = s.route, None
-        if s.wiggle:
-            s.wiggle.cancel()
         code, drive = self.motor('/status')
         if self.map_state() != (s.map_ticket, False):
             reason = 'Map changed since the selected route'
         elif code == 200 and not s.expired(self.clock()) and self.authorized(s, drive):
             code, reply = self.routes.start(route, self.motor)
+            if code == 200:
+                s.spoken_route = self.routes.proc
             reason = 'Started selected waypoint route' if code == 200 else reply.get('error', 'Route unavailable')
         else:
             reason = 'Drive authorization expired'
@@ -439,8 +504,6 @@ class VoiceService:
                 or s.move_ticket is None or self.map_state() != (s.move_ticket, False)):
             self.event('command', 'Check map position and drive availability')
             return
-        if s.wiggle:
-            s.wiggle.cancel()
         try:
             data, (grid_id, tile), _ = self.move_inputs()
             m, scan = data['mapping'], data['lidar']

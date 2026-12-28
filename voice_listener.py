@@ -17,7 +17,7 @@ import time
 # exposes six native channels. Only the first feeds recognition.
 RESPEAKER = ('hw:CARD=ArrayUAC10,DEV=0', 16000, 6)
 LEGACY_DASHBOARD = ('plughw:CARD=sndrpigooglevoi,DEV=0', 48000, 2)
-AUDIO_HZ = 20
+AUDIO_HZ = 50
 MAX_AUDIO_AGE = .35
 
 WAKE = 'hey bot box'
@@ -197,11 +197,14 @@ def listen(args):
 
 
 def capture_audio(args, diagnostics):
+    from voice_detection import VoicePipeline
     def record_gap(reason, now):
-        diagnostics.publish({'event': 'audio_gap', 'monotonic_ms': round(now * 1000), 'reason': reason})
+        event = {'event':'audio_gap','monotonic_ms':round(now*1000),'reason':reason}
+        diagnostics.publish(event)
+        emit(event,now)
     if not args.model.is_dir():
         raise ValueError('Offline speech model is missing')
-    decoder = SpeechDecoder(args.model, args.rate)
+    decoder = VoicePipeline(args.model, args.rate)
     command = ['arecord', '--quiet', '--buffer-time=140000', '--period-time=20000',
                '--device', args.device, '--format', 'S16_LE',
                '--rate', str(args.rate), '--channels', str(args.channels), '--file-type', 'raw']
@@ -241,6 +244,8 @@ def capture_audio(args, diagnostics):
         next_level = 0.
         ready = False
         channel = 0
+        clipped = peak = 0
+        next_signal = 0.
         while True:
             seq, now, raw = chunks.get()
             awake = decoder.gate.deadline is not None
@@ -271,9 +276,25 @@ def capture_audio(args, diagnostics):
             elif l_db - r_db > 6:
                 channel = 0
             chosen = right if channel else left
+            peak = max(peak,max(chosen),-min(chosen))
+            clipped += sum(abs(x)>=32760 for x in chosen)
+            if now >= next_signal:
+                signal_info = dict(event='signal', monotonic_ms=round(now*1000),
+                                   peakDb=round(20*math.log10(max(1,peak)/32768),1),
+                                   clipping=clipped>0, noiseDb=round(getattr(decoder.end,'floor',-96.),1))
+                emit(signal_info,now)
+                if now >= getattr(diagnostics,'next_signal',0):
+                    diagnostics.publish(signal_info)
+                    diagnostics.next_signal = now+10
+                next_signal = now+1
+                clipped = peak = 0
             if sys.byteorder != 'little':
                 chosen.byteswap()
-            events = decoder.feed(chosen.tobytes(), now)
+            events = decoder.feed(chosen.tobytes(), now, r_db if channel else l_db)
+            for event in events:
+                if event['event']=='interrupt':
+                    emit(event,now)
+                    diagnostics.publish(event)
             oldest_action = min((e['monotonic_ms']/1000 for e in events
                                  if e['event'] in ('wake','command')), default=now)
             if time.monotonic() - oldest_action > MAX_AUDIO_AGE:
@@ -283,6 +304,8 @@ def capture_audio(args, diagnostics):
                     emit({'event': 'timeout', 'cause': 'audio_gap'}, now)
                 continue
             for event in events:
+                if event['event']=='interrupt':
+                    continue
                 if event['event'] == 'recognition':
                     diagnostics.publish(event)
                 emit(event, event.get('monotonic_ms', round(now * 1000))/1000)

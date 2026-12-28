@@ -180,19 +180,20 @@
           <p id="voiceContinuity"></p>
           <details class="voice-phrases">
             <summary>Voice commands</summary>
-            <p>Say <strong>“Hey BotBox”</strong>, then <strong>“follow waypoints”</strong> or <strong>“go to waypoint”</strong> to start the selected route.</p>
-            <p><strong>“Hey BotBox, move forward two feet”</strong> works in Slow. Say forward, backward, left or right with 1–10 feet. Forward and backward keep the same heading. Left and right turn 90°, drive straight, then turn back.</p>
-            <p><strong>“Hey BotBox, spin around”</strong> turns once in place. Say <strong>“Stop”</strong> to cancel the turn.</p>
-            <p><strong>“Cancel”</strong> dismisses the wake prompt. Press <strong>Stop route</strong> to end navigation.</p>
+            <p><strong>“Hey BotBox, spin around”</strong> turns once in place.</p>
+            <p><strong>“Hey BotBox, two feet forward”</strong> works in Slow. Say 1–10 feet forward, backward, left or right.</p>
+            <p>Say <strong>“Hey BotBox”</strong>, pause, then say <strong>“follow waypoints”</strong> or <strong>“go to waypoint”</strong>.</p>
+            <p>Say <strong>“Stop”</strong> or <strong>“Cancel”</strong> to interrupt a voice action. Speech can be missed. Keep the physical stop accessible.</p>
           </details>
         </div>
         <div class="voice-monitor">
           <div class="voice-meters" aria-label="Microphone input levels">
-            <label>Left <meter id="voiceLeft" min="-96" max="0" value="-96"></meter><output id="voiceLeftValue">—</output></label>
-            <label>Right <meter id="voiceRight" min="-96" max="0" value="-96"></meter><output id="voiceRightValue">—</output></label>
+            <label>Mic <meter id="voiceLeft" min="-96" max="0" value="-96"></meter><output id="voiceLeftValue">—</output></label>
+            <label>Noise <meter id="voiceRight" min="-96" max="0" value="-96"></meter><output id="voiceRightValue">—</output></label>
           </div>
           <p class="voice-last">Last heard <strong id="voicePhrase">—</strong></p>
           <p id="voiceEvent"></p>
+          <p id="voiceQuality"></p>
         </div>
       </div>
     </section>

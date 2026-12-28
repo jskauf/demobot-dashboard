@@ -218,3 +218,14 @@ test('navigating during an upgrade keeps onboard mic testing and cancels the pen
   assert.equal(status.driveAuthorized,false);
   assert.equal(f.calls.filter(c=>c.action==='arm').length,0);
 });
+
+test('voice metrics show the actual noise floor and distinguish movement from listening', () => {
+  const f=mockDashboard({status:{enabled:true,state:'moving',levels:[-21,-21],
+    signal:{noiseDb:-56,clipping:true},recognition:{earlyStop:true},audioGaps:2}});
+  f.run("renderVoice()");
+  assert.equal(f.element('voiceState').textContent,'Moving');
+  assert.equal(f.element('voiceRight').value,-56);
+  assert.match(f.element('voiceQuality').textContent,/Mic clipping.*2 audio gaps.*Stop detected/);
+  f.run("voiceStatus = {enabled:false,state:'off',accepted:2,rejected:1};renderVoice()");
+  assert.match(f.element('voiceQuality').textContent,/2 accepted.*1 rejected/);
+});
