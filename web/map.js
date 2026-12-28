@@ -2,7 +2,7 @@
 
 // The inner point is a steering target. Only the outer radius and the
 // original heading tolerance determine whether a loop really completed.
-const returnGoal = Object.freeze({aim: .03, radius: .05, heading: Math.PI / 36, recheck: .07});
+const returnGoal = Object.freeze({aim: .03, radius: .05, heading: Math.PI / 36, recheck: .07, capture: .20});
 
 // This script also runs as the map's planning worker.
 function createWaypointPlanner() {
@@ -647,7 +647,7 @@ function createWaypointPlanner() {
         const dx = point[0] - request.pose[0], dy = point[1] - request.pose[1];
         const ux = Math.cos(request.pose[2]), uy = Math.sin(request.pose[2]);
         const along = dx * ux + dy * uy;
-        if (along > 0.02 && Math.hypot(dx, dy) <= 0.20 && Math.abs(dx * uy - dy * ux) <= returnGoal.aim) {
+        if (along > 0.02 && Math.hypot(dx, dy) <= returnGoal.capture && Math.abs(dx * uy - dy * ux) <= returnGoal.aim) {
           const capture = [request.pose[0] + along * ux, request.pose[1] + along * uy];
           if (!blocker(capture, 0.03) && straightCorridor(request.pose, capture)) {
             legs.push([capture]);
@@ -1070,13 +1070,14 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     return {meters:Math.hypot(pose[0]-ref.pose[0]-c*dx+s*dy, pose[1]-ref.pose[1]-s*dx-c*dy),
       radians:Math.abs(angleDiff(pose[2],odom[2]+rot))};
   }
-  function rollingCorrection(target,angle,homeHeading=null) {
+  function rollingCorrection(target,angle,homeHeading=null,returnLine=false) {
     const prev=lastProgress, arc=prev?.arc, tick=now(), m=sensorData.mapping;
     const home=homeHeading!==null;
     // Only continue a moving, direct Slow leg to the very same waypoint.
     // Never start from rest, turn a constrained exit, or cut a planned corner.
     if (prev?.waypoint!==nextGoal || !prev.odom || !straightLeg || !pivotOrigin ||
-        legs[0]?.length!==1 || (home ? distance(target,startPose)>returnGoal.aim+1e-6 : distance(target,goals[nextGoal])>1e-6) ||
+        legs[0]?.length!==1 || (home ? distance(target,startPose)>returnGoal.aim+1e-6 :
+          distance(target,returnLine ? startPose : goals[nextGoal])>1e-6) ||
         usedDetail || !grid || (grid.id!==undefined && grid.id!==mapId) ||
         !Number.isSafeInteger(m.id) || tick-plannedAt>350 || tick-prev.at>150 ||
         !freshCorrectionData(false) || !pose.every(Number.isFinite) ||
@@ -1091,7 +1092,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const matched=m.id===mapId && !awaitingReplan;
     const change=frameShift(prev,m.odom_pose);
     if (!arc && (!matched || m.pose_stamp_ms===prev.poseStamp)) return null;
-    if (arc || home) {
+    if (arc || home || returnLine) {
       if (change.meters>.03 || change.radians>.03) return null;
     } else if (change.meters<.01 && change.radians<.01) return null;
     // An already checked arc can span a short background grid load only
@@ -1140,7 +1141,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     verifier.prepare(grid,true);
     if (!verifier.arcClear(pose,target,radius,bodyHits.map(([x,y])=>robotPoint(x,y,pose)),memory)) return null;
     const verified=matched ? {at:tick,pose:pose.slice(),odom:m.odom_pose.slice()} : arc.verified;
-    return {v,w,anchor,verified,latest:m.id,grid:mapId};
+    return {v,w,anchor,verified,latest:m.id,grid:mapId,returnLine};
   }
   function recheckExit(target) {
     if (!grid?.free || grid.free.length !== grid.width * grid.height ||
@@ -2034,7 +2035,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const headingError = returning ? angleDiff(startPose[2], pose[2]) : 0;
     const headingReady = Math.abs(headingError) <= returnGoal.heading;
     const approachZone = !partial && !headingReady && !aligningStart && !recapturingStart &&
-      homeDistance > returnGoal.aim && homeDistance <= returnGoal.recheck;
+      homeDistance > returnGoal.aim && homeDistance <= returnGoal.capture;
     // Check the remaining crawl before crossing the arrival boundary. A
     // previously verified crawl can bridge only the short, bounded handoff
     // checked in continueToCenter. Otherwise wait for a current plan.
@@ -2139,12 +2140,29 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     const homeApproach=returning && !partial && !aligningStart && !recapturingStart && !atStart &&
       homeDistance<=.42 && headingReady;
-    const continueArc=lastProgress?.arc && (returning || (Math.abs(angle)>=.025 && distance(pose,corner)>=.30));
+    // The final parking direction can be nearly opposite the approach.
+    // Steer toward the line of travel while still outside the parking zone.
+    // Only a small projected miss on a direct leg qualifies. A return arc
+    // uses the same swept clearance and wheel constraints as a waypoint.
+    const returnLine=returning && !partial && !aligningStart && !recapturingStart && !closing && !homeApproach &&
+      (homeDistance > .42 || (lastProgress?.arc?.returnLine && homeDistance>=.30)) &&
+      straightLeg && Math.abs(angle)<=.16 &&
+      Math.abs(Math.sin(angle)*homeDistance)<=returnGoal.radius;
+    const continueArc=lastProgress?.arc && ((returning && !lastProgress.arc.returnLine) ||
+      (Math.abs(angle)>=.025 && distance(pose,corner)>=.30));
     if (!voiceMove && !exit && (turn || continueArc) && lastProgress?.waypoint===nextGoal &&
-        (!returning || homeApproach || (continueArc && !atStart))) {
-      const arc=returning && !homeApproach ? null : rollingCorrection(corner,angle,homeApproach ? headingError : null);
+        (!returning || homeApproach || returnLine || (continueArc && !atStart))) {
+      // Never initiate a curve on an outstanding grid revision. Brake for
+      // the handoff without committing to a pivot. Only the next fresh
+      // plan can authorize motion while both wheels still roll forward.
+      if (returnLine && !lastProgress.arc && (sensorData.mapping.id!==mapId || awaitingReplan)) {
+        guardMessage='Holding · checking return path';
+        return [0,0];
+      }
+      const arc=returning && !homeApproach && !returnLine ? null :
+        rollingCorrection(corner,angle,homeApproach ? headingError : null,returnLine);
       if (arc) {
-        check=homeApproach ? 'verified home approach' : 'verified waypoint arc';
+        check=homeApproach ? 'verified home approach' : returnLine ? 'verified return arc' : 'verified waypoint arc';
         correctionAngle=angle*180/Math.PI;
         guardMessage='';
         return checkedMotion(arc.v,arc.w,arc);

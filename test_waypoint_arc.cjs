@@ -173,6 +173,41 @@ function nearHome(sign=1,options={}) {
 function shiftHome(sign=1) {
   return {pose:[.005,-sign*.0059,0],odom:[.005,0,0]};
 }
+test('a small miss on the return leg steers toward Home independently of the parking heading',()=>{
+  for (const sign of [1,-1]) {
+    const f=moving({returning:true,goal:[.65,sign*.0178],heading:sign*2.88});
+    const moved={pose:[.01,-sign*.0143,0],odom:[.01,0,0],ms:30};
+    for (let i=0;i<3;i++) assert.deepEqual(f.step({...moved,id:2}),[0,0]);
+    f.load(2);
+    const [v,w]=f.step(moved);
+    assert.ok(v>Math.abs(w) && Math.sign(w)===-sign);
+    assert.equal(f.c.status().check,'verified return arc');
+    // Continue through the old pivot threshold and release at half the threshold.
+    for(const yaw of [.012,.03]) {
+      const cmd=f.step({pose:[.01,-sign*.0143,sign*yaw],odom:[.01,0,sign*yaw]});
+      assert.ok(cmd[0]>0);
+      assert.equal(f.c.status().check==='verified return arc',yaw<.025);
+    }
+  }
+});
+test('a return arc requires current sweep clearance and positive wheel feedback',()=>{
+  for(const bad of [{hit:[0,.36,47]},{rpm:[0,0]},{age:410},{stop:'front left'},{obstacle:true}]){
+    const f=moving({returning:true,goal:[.65,.0178],heading:2.88});
+    if(bad.obstacle) f.load(2,[.24,0]);
+    const cmd=f.step({pose:[.01,-.0143,0],odom:[.01,0,0],...bad});
+    assert.ok(!cmd || !cmd[0],JSON.stringify([cmd,bad]));
+    assert.notEqual(f.c.status().check,'verified return arc');
+  }
+});
+test('the near return uses a checked straight projection when the parking direction is still far away',()=>{
+  for(const [along,before,after] of [[.12,.0032,.0094],[.065,.0139,.0201]]){
+    const f=moving({returning:true,goal:[along,before],heading:1.1});
+    const [v,w]=f.step({pose:[.001,before-after,0],odom:[.001,0,0],rpm:[5,5]});
+    assert.ok(v>0 && w===0);
+    assert.equal(f.c.status().check,'verified approach to start');
+    assert.deepEqual(f.step({pose:[.002,before-after,0],odom:[.002,0,0],rpm:[5,5],hit:[0,.3,47]}),[0,0]);
+  }
+});
 test('near Home the recorded 3.35 degree correction keeps both wheels rolling on either side',()=>{
   for (const sign of [-1,1]) {
     const f=nearHome(sign);
