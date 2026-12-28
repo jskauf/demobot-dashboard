@@ -30,3 +30,15 @@ class BackgroundTests(TestCase):
             bus._active_channel = (12,time.monotonic()-5)
             self.assertEqual(bus.channel_delay(),{})
             self.assertEqual(read.call_count,2)
+
+    def test_route_connection_uses_the_core_left_out_of_bulk_workers(self):
+        with patch.object(pool.os,'sched_getaffinity',create=True,return_value={2,4,5,7}), \
+             patch.object(pool.os,'sched_setaffinity',create=True) as setter:
+            self.assertTrue(pool.prefer_control_core())
+            setter.assert_called_once_with(0,{7})
+            setter.side_effect = OSError()
+            self.assertFalse(pool.prefer_control_core())
+        with patch.object(pool.os,'sched_getaffinity',create=True,return_value={1,2,3}), \
+             patch.object(pool.os,'sched_setaffinity',create=True) as setter:
+            self.assertFalse(pool.prefer_control_core())
+            setter.assert_not_called()

@@ -131,7 +131,6 @@ def record(key, value, *, odom_gap=()):
             sensor_update.notify_all()
         if key == 'lidar':
             prepared_points = prepared
-            scan_received.set()
             if map_reset['pending']:
                 home_history.clear()
             else:
@@ -143,13 +142,18 @@ def record(key, value, *, odom_gap=()):
         elif key == 'map_pose':
             history_item = dict(value, _missed_odometry=odom_gap) if odom_gap else value
             pose_history.append((map_reset['ticket'],history_item))
-        if key in ('lidar', 'map_pose'):
-            live_floor.changed.set()
         if key == 'camera':
             camera_times[sequence] = time.time_ns() // 1_000_000
             if len(camera_times)>24:
                 del camera_times[next(iter(camera_times))]
-        return sequence
+        published = sequence
+    # The sample and all history are complete. Wake the readers after
+    # releasing the sensor lock, so they never queue behind notification.
+    if key == 'lidar':
+        scan_received.set()
+    if key in ('lidar', 'map_pose'):
+        live_floor.changed.set()
+    return published
 
 def sample(key, maximum_age=3):
     start = time.monotonic_ns() if profile.active else None
@@ -291,11 +295,11 @@ def floor_snapshot(last_scan):
 
 
 def start_localization():
-    from live_position import LivePosition
+    from position_worker import PositionMonitor
     from position_guard import PositionGuard
     guard = PositionGuard(map_library, lambda: None if map_reset['pending'] else map_reset['ticket'],
                           suspend_for_position, stop_event)
-    monitor = LivePosition(guard.context,localization_snapshot,map_library.reference_preview,
+    monitor = PositionMonitor(guard.context,localization_snapshot,map_library.reference_preview,
                            guard.report, scan_event=scan_received, extension_loader=map_library.extension_preview)
     map_library.freeze_extension = monitor.freeze_extension
     monitor.start(stop_event)
@@ -750,6 +754,7 @@ def botdrive(path, data=None):
                 status,code = json.load(result),result.status
         reply = {key: status[key] for key in (
             'drive_generation', 'drive_seq', 'drive_skipped_slots', 'drive_ticks', 'rpm_mono_ms', 'odom_rpm',
+            'wheel_target_hz', 'wheel_armed_hz', 'wheel_overruns',
             'armed', 'online', 'estop', 'fault', 'volts', 'level', 'levels',
             'message', 'web_arm_session', 'driver', 'rpm', 'rpm_stamp_ms', 'rpm_sample_id', 'remote', 'pin', 'mine', 'follow_active', 'follow_capable',
         ) if key in status}

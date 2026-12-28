@@ -12,6 +12,7 @@ import stat
 import struct
 import threading
 import time
+from compute_pool import prefer_control_core
 from io import BytesIO
 from urllib.request import Request
 
@@ -175,10 +176,16 @@ class Channel(socketserver.BaseRequestHandler):
         tid = threading.get_native_id()
         reader = FramedReader()
         previous_write = None
+        control_reader = False
         try:
             while True:
                 meta, body = reader.read(sock, time.monotonic()+120, 2_000_000)
                 trace = meta.get('profile') is True and meta.get('op') in ('snapshot', 'command')
+                # One thread per connection. The planner, ROS, operator
+                # and Stop channels retain the entire allowed CPU set.
+                if trace and not control_reader:
+                    prefer_control_core()
+                    control_reader = True
                 if trace:
                     received = time.monotonic_ns()
                     start_cpu = time.thread_time_ns()

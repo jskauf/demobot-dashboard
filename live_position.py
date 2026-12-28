@@ -44,14 +44,15 @@ class LivePosition:
         self.threads = ()
         self.retry_at = 0.
 
-    def start(self, stop_event):
+    def start(self, stop_event, *, external_sampler=False):
         if self.threads:
             raise RuntimeError('Live position monitor already started')
         self.stop = stop_event
+        jobs = [(self._align, 'travel-check'), (self._solve, 'wall-search')]
+        if not external_sampler:
+            jobs.insert(0, (self._watch, 'wall-check'))
         self.threads = tuple(threading.Thread(target=target, name=name, daemon=True)
-                             for target, name in [(self._watch, 'wall-check'),
-                                                  (self._align, 'travel-check'),
-                                                  (self._solve, 'wall-search')])
+                             for target, name in jobs)
         for thread in self.threads:
             thread.start()
 

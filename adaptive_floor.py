@@ -128,6 +128,11 @@ def vetted_preview(tile, previous, cells):
     Unconfirmed new occupied pixels must not become positive matches.
     """
     from map_alignment import wall_distances
+    if 'png' in previous:
+        # The isolated checker returns a frozen preview. Rebuild its arrays
+        # only on the parked save thread, outside the supervisor's locks.
+        from map_matching import prepare_map
+        previous = prepare_map(previous)
     with Image.open(io.BytesIO(base64.b64decode(tile['png'], validate=True))) as img:
         if img.size != (tile['width'],tile['height']):
             raise ValueError('Map geometry changed')

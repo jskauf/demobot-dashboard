@@ -8,10 +8,12 @@ The onboard supervisor requests one decision every 25 ms. The drive service in b
 | Arducam | 30 FPS | Native 1280 × 720 MJPEG with a 20 FPS fallback. The detector takes the latest available frame. |
 | Person tracking | 40 Hz | Recheck range, sensor freshness, map clearance and command expiry on each decision. Only distinct camera frames count as identity evidence. |
 | Pose | 40 Hz | Integrate odometry and publish position together. Keep the wheel ID and timestamp used for that integration. |
-| Wheels | 20 Hz armed, 2 Hz parked | Use fractional RPM for odometry and the existing whole RPM values for control checks. |
+| Wheels | 40 Hz armed, 2 Hz disarmed | Use fractional RPM for odometry and the existing whole RPM values for control checks. |
 | LiDAR | 9 / 10 / 12 Hz on the tested C1 | Use the measured scan interval. Repeated decisions do not refresh a scan. |
 
 The rates describe scheduling or capture. Inference can finish less often than the camera delivers frames. The controller may hold motion when readings expire or a map update invalidates its plan.
+
+The motor service reads one complete wheel pair per armed output slot. Full voltage and fault reads stay at 2 Hz. If processing an armed slot causes the motor loop to skip a deadline, wheel polling returns to 20 Hz for two health intervals. Wheel samples keep their acquisition timestamps and stop requests still preempt incomplete reads. The drive status exposes wheel_target_hz, wheel_armed_hz and wheel_overruns. Check the rate using distinct rpm_sample_id values over time.
 
 The ROS motion reader polls the local supervisor on a separate thread with one request in flight. The position timer takes the latest completed reply without waiting. Repeated wheel samples retain their acquisition times. Gyro data expires after 180 ms and wheel speed expires after 700 ms. Position updates between scans use odometry. They do not count as new LiDAR measurements or map corrections.
 
@@ -121,6 +123,8 @@ The SLAM mapper targets one full 1 cm occupancy grid every four seconds while su
 
 The mapping bridge keeps the full ROS occupancy grid subscribed while armed, moving, resetting, loading or missing current feedback. When disarmed with fresh zero wheel speed, a stationary gyro and two matching accepted grids, it can release the full-grid subscription. The floor worker continues incorporating current LiDAR observations. Scan matching, pose updates, transforms and local obstacle checks do not depend on that subscription. An accepted pose, movement, arming, expired feedback or a map operation restores demand. A periodic refresh requests a fresh publication at least every 12 seconds while idle. The wake subscription uses volatile durability to avoid consuming an old latched grid.
 
-On Linux with at least four available CPUs, the SLAM launch, floor revision worker and trajectory preview worker use the permitted CPUs except the highest-numbered one. Control, pose collection, motor I/O and Stop retain the full allowed CPU set. This is a scheduling preference for background work. No exclusive CPU reservation or real-time policy is required.
+On Linux with at least four allowed CPUs, SLAM, the floor revision worker, position worker and trajectory preview worker use all permitted CPUs except the highest-numbered one. The dedicated route socket reader uses that last CPU for the lifetime of its connection. Other clients, pose collection, motor I/O and Stop retain their normal scheduling. Smaller CPU sets and platforms without affinity support use the default scheduler.
+
+The supervisor passes the latest scan and its synchronized pose to a private position worker. That process runs the same wall checks, travel calibration, extension learning and drift search. Its socket carries one request at a time. The supervisor checks the map session, scan ID, timestamp and age before publishing a result. Unavailable results cannot verify a correction. Frozen extension cells are combined with the matching prior preview on the parked save thread. Navigation and proximity checks continue to use the live sensor stream independently of the worker.
 
 The route trace includes snapshotSampleLockUs and commandSampleLockUs. These sum the measured sensor lock acquisition intervals during the corresponding exchange. channelRunqueueUs is the Linux cumulative runnable delay of the latest profiled channel thread, sampled off the control path about once per second. Compare consecutive samples only for the same channelTid, once per cpuSampleMs. These counters cannot assign a particular per-second delay to an individual request.
