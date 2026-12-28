@@ -13,7 +13,7 @@ slam_toolbox:
     transform_publish_period: 0.05
     restamp_tf: true
     # Full floor publication target. Local obstacle updates follow live scans.
-    map_update_interval: 0.5
+    map_update_interval: 4.0
     minimum_time_interval: 0.075
     minimum_travel_distance: 0.05
     minimum_travel_heading: 0.04363323129985824  # 2.5 degrees

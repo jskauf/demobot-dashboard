@@ -117,6 +117,8 @@ Offline checks use `python3 -B -m unittest discover -p 'test_voice*.py'` and `no
 
 ### Full map demand and scheduling
 
+The SLAM mapper targets one full 1 cm occupancy grid every four seconds while subscribed. Rebuilding a large floor can delay matching new scans, so use the sweep timestamps and pose corrections to check latency. The controller still checks live returns every cycle, and the floor worker can publish changed cells between full rebuilds. The dashboard can take longer to show a newly loaded floor.
+
 The mapping bridge keeps the full ROS occupancy grid subscribed while armed, moving, resetting, loading or missing current feedback. When disarmed with fresh zero wheel speed, a stationary gyro and two matching accepted grids, it can release the full-grid subscription. The floor worker continues incorporating current LiDAR observations. Scan matching, pose updates, transforms and local obstacle checks do not depend on that subscription. An accepted pose, movement, arming, expired feedback or a map operation restores demand. A periodic refresh requests a fresh publication at least every 12 seconds while idle. The wake subscription uses volatile durability to avoid consuming an old latched grid.
 
 On Linux with at least four available CPUs, the SLAM launch, floor revision worker and trajectory preview worker use the permitted CPUs except the highest-numbered one. Control, pose collection, motor I/O and Stop retain the full allowed CPU set. This is a scheduling preference for background work. No exclusive CPU reservation or real-time policy is required.
