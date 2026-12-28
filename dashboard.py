@@ -916,6 +916,11 @@ def publish_grid(pair):
 
 def floor_trusted():
     status = map_library.position_status or {}
+    alignment = status.get('alignment') or {}
+    if (alignment.get('protectMap') and alignment.get('ticket')==map_reset['ticket']
+            and alignment.get('instance')==map_library.instance and alignment.get('map')==map_library.active_id
+            and -.02 <= time.time()-alignment['stamp'] <= 1.25):
+        return False
     return (not map_library.blocked and not status.get('drift') and
             status.get('state') not in ('disagree','unavailable') and not status.get('ambiguous'))
 
@@ -1557,11 +1562,14 @@ class Handler(BaseHTTPRequestHandler):
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError('Invalid pose metadata')
             info[key] = value
-        for key in ('odom_pose', 'map_odom'):
+        for key in ('odom_pose', 'map_odom', 'raw_odom_pose'):
             vector = data.get(key)
             if vector is not None and (len(vector) != 3 or not all(math.isfinite(v) for v in vector)):
                 raise ValueError('Invalid odometry')
             info[key] = vector
+        bias = data.get('travel_bias')
+        if type(bias) in (float, int) and math.isfinite(bias):
+            info['travel_bias'] = bias
         # Support older combined bridge packets during an update.
         incoming = decode_grid(data['map']) if 'map' in data else None
         points = data.get('trajectory')
@@ -1605,6 +1613,18 @@ class Handler(BaseHTTPRequestHandler):
         if reset_succeeded:
             map_library.reset_done()
         reply['map_operation'] = map_library.bridge(data.get('map_operation_result'), data.get('map_bridge_instance'))
+        status = map_library.position_status
+        if not isinstance(status, dict):
+            status = {}
+        alignment = status.get('alignment') or {}
+        if (verified and not pending and not reset_succeeded and info['wheels_online'] and pose
+                and not status.get('drift') and not status.get('ambiguous')
+                and status.get('state') in ('agree','uncertain')
+                and alignment.get('ticket') == current_ticket == data.get('ticket')
+                and alignment.get('instance') == data.get('map_bridge_instance') == map_library.instance
+                and alignment.get('map') == map_library.active_id and alignment.get('travelDeg') is not None
+                and -.02 <= time.time()-alignment['stamp'] <= 1.25):
+            reply['travel_bias'] = math.radians(alignment['travelDeg'])
         self.send(200, reply)
 
     def log_message(self, _format, *args):

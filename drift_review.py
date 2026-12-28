@@ -28,6 +28,7 @@ class Frame:
     geometry: dict
     pose: list
     odom: list
+    raw_odom: list = None
 
     @property
     def stamp(self):
@@ -49,7 +50,10 @@ def fresh_frame(packet, scan, geometry, clock):
         value = packet.get(key)
         if not isinstance(value, (int, float)) or not abs(value / 1000 - stamp) <= skew:
             return None
-    return Frame(scan, geometry, list(pose), list(odom))
+    raw = packet.get('raw_odom_pose')
+    synced = packet['pose_stamp_ms'] == packet['odom_stamp_ms'] == round(stamp * 1000)
+    return Frame(scan, geometry, list(pose), list(odom),
+                 list(raw) if synced and valid_pose(raw) else None)
 
 
 @dataclass(frozen=True)
@@ -204,7 +208,11 @@ def at_scan_time(packet, history, stamp):
         def blend(u,v):
             return [u[0]+f*(v[0]-u[0]),u[1]+f*(v[1]-u[1]),
                     math.remainder(u[2]+f*math.remainder(v[2]-u[2],math.tau),math.tau)]
-        return dict(packet,pose=blend(a['pose'],b['pose']),
+        raw = [row.get('raw_odom_pose') for row in (a,b)]
+        extra = {}
+        if 'raw_odom_pose' in packet:
+            extra['raw_odom_pose'] = blend(*raw) if all(valid_pose(v) for v in raw) and nearby(*raw,.10,.30) else None
+        return dict(packet,**extra,pose=blend(a['pose'],b['pose']),
                     odom_pose=blend(a['odom_pose'],b['odom_pose']),
                     pose_stamp_ms=round(target),odom_stamp_ms=round(target))
     return packet

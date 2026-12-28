@@ -19,6 +19,7 @@ class LocalTransformTest(unittest.TestCase):
             import mapping_ros as bridge
         self.b = bridge
         self.node = Mock(buffer=bridge.Buffer(), gyro=None, x=1., y=2., heading=0.,
+                         travel=bridge.TravelModel(),
                          clock_time=time.monotonic(), last_speed=time.monotonic(),
                          linear_speed=0., turn_speed=0.)
 

@@ -14,6 +14,7 @@ import threading
 from urllib.request import Request
 from control_bus import open_bridge as urlopen
 from control_timing import MotionReader, POSE_PERIOD
+from travel_model import TravelModel
 import zlib
 import uuid
 
@@ -281,6 +282,7 @@ class DemoBotMapping(Node):
         self.reset_ticket = 0
         self.reset_done = None
         self.x = self.y = self.heading = 0.0
+        self.travel = TravelModel()
         self.linear_speed = self.turn_speed = 0.0
         self.clock_time = time.monotonic()
         self.last_speed = -math.inf
@@ -374,8 +376,10 @@ class DemoBotMapping(Node):
         else:
             self.gyro_epoch = None
         mid_heading = self.heading + heading_change / 2
-        self.x += self.linear_speed * math.cos(mid_heading) * dt
-        self.y += self.linear_speed * math.sin(mid_heading) * dt
+        bias = self.travel.step(mid_heading, self.linear_speed, turn_speed, dt, now,
+                                now-self.last_speed <= .18 and self.gyro_epoch is not None)
+        self.x += self.linear_speed * math.cos(mid_heading-bias) * dt
+        self.y += self.linear_speed * math.sin(mid_heading-bias) * dt
         self.heading = (self.heading + heading_change + math.pi) % math.tau - math.pi
 
         stamp = self.get_clock().now().to_msg()
@@ -398,7 +402,8 @@ class DemoBotMapping(Node):
         message.pose.pose.position.x = self.x
         message.pose.pose.position.y = self.y
         message.pose.pose.orientation = transform.transform.rotation
-        message.twist.twist.linear.x = self.linear_speed
+        message.twist.twist.linear.x = self.linear_speed * math.cos(bias)
+        message.twist.twist.linear.y = -self.linear_speed * math.sin(bias)
         message.twist.twist.angular.z = turn_speed
         self.odom.publish(message)
 
@@ -602,6 +607,8 @@ class DemoBotMapping(Node):
             try:
                 reply = self.pose_future.result()
                 reset = reply['reset']
+                self.travel.receive(reply.get('travel_bias'), time.monotonic(),
+                                    reset=bool(reset or self.server_ticket != reply['ticket']))
                 self.trail_decoder.viewer = reply.get('trajectory_viewer', True) is not False
                 if not reset and self.reset_future is None:
                     self.request_graph_operation(reply.get('map_operation'))
@@ -649,6 +656,8 @@ class DemoBotMapping(Node):
                 'odom_pose': [self.x, self.y, self.heading], 'wheel_stamp_ms': self.odom_wheels[0],
                 'wheel_sample_id': self.odom_wheels[1], 'wheels_online': time.monotonic() - self.last_speed <= .7,
                 'reset_done': self.reset_done, 'ticket': self.server_ticket}
+        data.update(raw_odom_pose=[self.travel.raw_x,self.travel.raw_y,self.heading],
+                    travel_bias=self.travel.used)
         if self.missed_odometry:
             data['missed_odometry'], self.missed_odometry = self.missed_odometry, []
         self.pose_future = self.io.submit(post_mapping, '/internal/mapping', data, .35)

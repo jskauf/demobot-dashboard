@@ -12,6 +12,7 @@ import time
 from drift_review import DriftReview, GlobalVotes, fresh_frame
 from map_matching import prepare_map
 from adaptive_floor import FloorExtension
+from scan_alignment import Alignment
 
 
 log = logging.getLogger(__name__)
@@ -38,6 +39,8 @@ class LivePosition:
         self.review = DriftReview()
         self.condition = threading.Condition()
         self.job = self.answer = None
+        self.align_job = self.alignment = None
+        self.session = object()
         self.threads = ()
         self.retry_at = 0.
 
@@ -47,6 +50,7 @@ class LivePosition:
         self.stop = stop_event
         self.threads = tuple(threading.Thread(target=target, name=name, daemon=True)
                              for target, name in [(self._watch, 'wall-check'),
+                                                  (self._align, 'travel-check'),
                                                   (self._solve, 'wall-search')])
         for thread in self.threads:
             thread.start()
@@ -67,6 +71,8 @@ class LivePosition:
         self.review = DriftReview()
         with self.condition:
             self.job = self.answer = None
+            self.align_job = self.alignment = None
+            self.session = object()
         self.retry_at = 0.
 
     def _watch(self):
@@ -145,12 +151,62 @@ class LivePosition:
         if frame and not -.02 <= time.time() - frame.stamp <= .35:
             decision = self.review.interrupt()
         with self.condition:
+            if not frame or decision['drift'] or decision['state']=='unavailable':
+                self.session = object()
+                self.align_job = self.alignment = None
+            else:
+                if frame.raw_odom is not None:
+                    # Coalesce work. The extension is a saved raster, never
+                    # the live measurements currently being evaluated.
+                    grid = self.extension.saved if self.extension is not None else self.grid
+                    self.align_job = (self.session, grid, frame)
+                    self.condition.notify_all()
+                if self.alignment and 0 <= frame.stamp-self.alignment['stamp'] <= 1.25:
+                    decision['alignment'] = self.alignment
             if self.review.searching() and not decision['confirmed'] and self.answer is None:
                 self.job = (self.review.epoch, self.grid, frame)
-                self.condition.notify()
+                self.condition.notify_all()
             else:
                 self.job = None
         self.report(key, decision)
+
+    def _align(self):
+        if sys.platform.startswith('linux'):
+            try:
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 8)
+            except OSError:
+                pass
+        session = None
+        while not self.stop.is_set():
+            with self.condition:
+                if self.align_job is None:
+                    self.condition.wait(.25)
+                    continue
+                token, grid, frame = self.align_job
+                self.align_job = None
+            if token is not session:
+                session, tracker = token, Alignment()
+            try:
+                if not -.02 <= time.time()-frame.stamp <= .35:
+                    continue
+                result = tracker.observe(grid,frame)
+            except Exception:
+                log.exception('Discarding travel calibration')
+                tracker = Alignment()
+                with self.condition:
+                    if self.session is token:
+                        self.alignment = None
+                continue
+            finally:
+                del grid
+            if result and -.02 <= time.time()-result['stamp'] <= .45:
+                with self.condition:
+                    if self.session is not token or self.stop.is_set():
+                        continue
+                    old = self.alignment or {}
+                    self.alignment = result
+                if any(old.get(k)!=result[k] for k in ('growing','protectMap','updated','travelDeg')):
+                    print('Travel alignment', result, flush=True)
 
     def _solve(self):
         # Linux sets niceness per thread. Leave the process and drive workers alone.

@@ -52,7 +52,9 @@ function record(data, state, meta, seq, dropped) {
     ...numbers(data, 'clock_ms'), ros: numbers(data?.ros, 'online'),
     drive: {...numbers(d, 'online armed fault estop volts level rpm_stamp_ms rpm_sample_id status_received_ms'), rpm: status.rpm},
     mapping: {...numbers(m, 'id trajectory_id wheels_online pose_stamp_ms pose_received_ms pose_emitted_ms map_odom_stamp_ms odom_stamp_ms wheel_sample_id wheel_stamp_ms home_ticket'),
-      reset: numbers(m?.reset, 'ticket pending'), pose: vector(m?.pose), odom_pose: vector(m?.odom_pose), map_odom: vector(m?.map_odom), home: vector(m?.home)},
+      reset: numbers(m?.reset, 'ticket pending'), pose: vector(m?.pose), odom_pose: vector(m?.odom_pose), map_odom: vector(m?.map_odom),
+      ...(m?.raw_odom_pose ? {raw_odom_pose:vector(m.raw_odom_pose),travel_bias:m.travel_bias} : {}),
+      home: vector(m?.home)},
     // The lidar SDK's maximum scan size is 8192 nodes.
     lidar: {...numbers(l, 'id stamp period count nearest timed scan_ticket'), scan_odom:vector(l?.scan_odom),
       points: l?.points?.slice(0, 8192).map(p => vector(p))},

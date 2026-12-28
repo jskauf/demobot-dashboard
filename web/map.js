@@ -1154,7 +1154,22 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       w=-v*factor/gain;
       bow=d*.5*Math.tan(e*.5);
     }
-    if (!(Math.abs(w)<=.15) || (!matched && (w*arc.w<0 || Math.abs(w)>Math.abs(arc.w)+.01))) return null;
+    const requestedW = w;
+    if (!(Math.abs(w)<=.15) || (!matched &&
+        (w*arc.requestedW<0 || Math.abs(w)>Math.abs(arc.requestedW)+.01))) return null;
+    // Ease into an already checked forward arc. Never hold steering through
+    // a sign change or exceed the current curvature. Keep the raw pose for
+    // obstacle checks, replanning, stall detection and arrival.
+    if (!home) {
+      const prior = arc && arc.w*w>0 ? Math.abs(arc.w) : 0;
+      const elapsed = Math.min(50,Math.max(0,tick-prev.at));
+      const limit = matched ? prior + elapsed*.0005 : prior;
+      if (Math.abs(w)>limit) {
+        w = Math.sign(w)*limit;
+        // Reserve a further interval of travel for the steering ramp.
+        bow += .03;
+      }
+    }
     const frameMargin=shift.meters+2*distance(pose,target)*Math.sin(shift.radians*.5);
     const radius=Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055+.13+bow+frameMargin;
     const memory=[];
@@ -1163,7 +1178,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const raw=bodyHits.map(([x,y])=>robotPoint(x,y,pose));
     if (!verifier.arcClear(pose,target,radius,raw.concat(obstacles),memory)) return null;
     const verified=matched ? {at:tick,pose:pose.slice(),odom:m.odom_pose.slice()} : arc.verified;
-    return {v,w,anchor,verified,latest:m.id,grid:mapId,returnLine};
+    return {v,w,requestedW,anchor,verified,latest:m.id,grid:mapId,returnLine};
   }
   function recheckExit(target) {
     if (!grid?.free || grid.free.length !== grid.width * grid.height ||

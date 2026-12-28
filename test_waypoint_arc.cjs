@@ -254,3 +254,14 @@ test('the Slow loop only finishes after reaching and settling inside both origin
   assert.ok(settle>=4 && Math.hypot(.3086-x,.0119-y)<=.05 && Math.abs(.044-h)<=Math.PI/36);
   assert.equal(f.c.status().reason,'Returned to start');
 });
+
+test('a map correction ramps steering, freezes the ramp on grid handoff and brakes on a hit',()=>{
+  const f=moving();
+  const first=arc(f,{ms:25});
+  assert.ok(first[1]<0 && Math.abs(first[1])<=.0125);
+  const next=arc(f,{ms:25});
+  assert.ok(Math.abs(next[1])>Math.abs(first[1]) && Math.abs(next[1])<=.025);
+  const held=arc(f,{id:2,ms:25});
+  assert.equal(held[1],next[1]);
+  assert.deepEqual(f.step({id:2,ms:25,hit:[0,.26,47]}),[0,0]);
+});

@@ -70,6 +70,8 @@ class PositionGuard:
                 while self.stable and stamp-self.stable[0]['stamp']>1.4:
                     self.stable.popleft()
             status['stationarySupport'] = len(self.stable)>=5 and .6<=stamp-self.stable[0]['stamp']<=1.4
+            if observation.get('alignment'):
+                status['alignment'] = dict(observation['alignment'], instance=key[0], map=key[1], ticket=key[2])
             lib.position_status = status
             if (observation.get('confirmed') is not True or not observation['drift']
                     or observation['state'] != 'disagree' or self.failed_key == key
