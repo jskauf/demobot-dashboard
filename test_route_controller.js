@@ -568,10 +568,11 @@ test('use the inner target on the verified final straight, with braking allowanc
     }
     assert.ok(cmd[1]<0);
     const afterCoast=Math.hypot(x+.006,side);
-    // On an oblique approach the planner can run out of straight corridor
-    // just before 3 cm. The predicted stop must still be in the inner disk.
-    assert.ok((Math.hypot(x,side)<=.03001 || -x<=.02) && x<-.006);
-    assert.ok(afterCoast<.03 && afterCoast>=.022,JSON.stringify({side,x,afterCoast}));
+    // The 2 cm braking target is independent of the planner's lateral
+    // tolerance. Oblique approaches can run out of verified corridor first.
+    assert.ok(-x<=.02001 && x<-.006,JSON.stringify({side,x,afterCoast}));
+    assert.ok(afterCoast<.03 && afterCoast>=.012,JSON.stringify({side,x,afterCoast}));
+    if (!side) assert.ok(afterCoast<=.0141);
   }
 });
 

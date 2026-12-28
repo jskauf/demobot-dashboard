@@ -2,7 +2,7 @@
 
 // The inner point is a steering target. Only the outer radius and the
 // original heading tolerance determine whether a loop really completed.
-const returnGoal = Object.freeze({aim: .03, radius: .05, heading: Math.PI / 36, recheck: .07, capture: .20});
+const returnGoal = Object.freeze({pivot: .02, aim: .03, radius: .05, heading: Math.PI / 36, recheck: .07, capture: .20});
 
 // This script also runs as the map's planning worker.
 function createWaypointPlanner() {
@@ -1909,8 +1909,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // age of this pose, and never drive on past the closest point.
     const speed = (drive.rpm[0]+drive.rpm[1])*Math.PI*layout.wheel_radius_m/60;
     const coast = speed*(.16 + Math.max(0,wallClock()-m.pose_stamp_ms)/1000);
-    // The 3 cm disk marks where to start braking. Subtracting coast from
-    // that approach left too little room for the observed SLAM corrections.
+    // Keep the verified 3 cm lateral corridor independent of the 2 cm
+    // braking target. Never roll past closest approach to reach the target.
     if (!(along > coast && lateral <= returnGoal.aim)) return false;
     const change = frameShift(prev,m.odom_pose);
     return change.meters <= .01 && change.radians <= .03 &&
@@ -2058,7 +2058,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const headingError = returning ? angleDiff(startPose[2], pose[2]) : 0;
     const headingReady = Math.abs(headingError) <= returnGoal.heading;
     const approachZone = !partial && !headingReady && !aligningStart && !recapturingStart &&
-      homeDistance > returnGoal.aim && homeDistance <= returnGoal.capture;
+      homeDistance > returnGoal.pivot && homeDistance <= returnGoal.capture;
     // Check the remaining crawl before crossing the arrival boundary. A
     // previously verified crawl can bridge only the short, bounded handoff
     // checked in continueToCenter. Otherwise wait for a current plan.

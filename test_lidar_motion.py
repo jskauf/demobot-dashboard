@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
-from lidar_motion import deskew, motion_window, midpoint_odom
+from lidar_motion import deskew, motion_window, midpoint_odom, missed_odometry
 from lidar_rates import MappingSweeps
 from test_control_timing import method
 
@@ -91,6 +91,57 @@ class Motion(unittest.TestCase):
         for rows in ([],[a],[b],[b,a],[a,(85,0,0,math.pi)],
                      [a,(20,.2,0,math.pi)],[a,(20,0,0,0)],[a,(20,math.nan,0,0)]):
             self.assertIsNone(midpoint_odom(rows))
+
+    def test_gap_limit_is_midpoint_only(self):
+        for gap in [69,74,76,80,81,125]:
+            rows=[(-40,0,0,-.01),(gap-40,0,0,.01)]
+            self.assertEqual(midpoint_odom(rows) is not None,gap<=80)
+        s=scan()
+        s['motion']=[r for r in s['motion'] if r[0] not in (-25,0)]
+        self.assertIsNotNone(midpoint_odom(s['motion']))
+        self.assertIsNone(deskew(s,MOUNT))
+
+    def test_fill_uses_original_samples_without_faking_a_live_pose(self):
+        gap=[[975,True,.002,0,.01],[1000,True,.004,0,.02]]
+        prior=dict(wheels_online=True,odom_pose=[0,0,0],odom_stamp_ms=950)
+        now=dict(wheels_online=True,odom_pose=[.006,0,.03],odom_stamp_ms=1025)
+        for bad in [gap[::-1],gap*3,[[945,True,0,0,0]],[[1025,True,0,0,0]],
+                    [[975,True,math.nan,0,0]], [[975,1,0,0,0]]]:
+            self.assertFalse(missed_odometry(bad,950,1025))
+        def window():
+            item=dict(now,_missed_odometry=missed_odometry(gap,950,1025))
+            return motion_window([(2,prior),(2,item)],2,990,.10)
+        self.assertEqual([x[0] for x in window()],[-40,-15,10,35])
+        self.assertAlmostEqual(midpoint_odom(window())[0],.0032)
+        gap[0][1]=False
+        self.assertIsNone(midpoint_odom(window()))
+
+    def test_mapping_defers_history_across_an_inflight_upload_only_in_same_session(self):
+        clock=Mock()
+        clock.monotonic.return_value=1.
+        clock.time.return_value=1.
+        class Missing(Exception): pass
+        post=Mock()
+        send=method('mapping_ros.py','update_dashboard',
+                    dict(time=clock,Time=Mock(),TransformException=Missing,post_mapping=post))
+        for ticket in [1,2]:
+            n=Mock(reset_future=None,server_ticket=1,missed_odometry=[],reset_done=None,odom_wheels=(1,2),
+                   x=0.,y=0.,heading=.2,last_speed=.97,graph_op=None,loaded_after_ms=0)
+            n.buffer.lookup_transform.side_effect=Missing()
+            n.pose_future.done.return_value=False
+            for k in range(6):
+                n.odom_stamp_ms=800+25*k
+                send(n)
+            n.io.submit.assert_not_called()
+            n.pose_future.done.return_value=True
+            n.pose_future.result.return_value=dict(reset=0,ticket=ticket)
+            n.odom_stamp_ms=950
+            send(n)
+            packet=n.io.submit.call_args.args[2]
+            self.assertEqual(packet['odom_stamp_ms'],950)
+            self.assertEqual([r[0] for r in packet.get('missed_odometry',[])],
+                             [825,850,875,900,925] if ticket==1 else [])
+            self.assertFalse(n.missed_odometry)
 
     def test_only_ros_bridge_receives_motion_window(self):
         import dashboard as d

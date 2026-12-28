@@ -97,6 +97,27 @@ class LocalRunner(fixture.Startup):
         self.assertEqual(r['planGridId'],r['requestedMapId'])
         self.assertLessEqual(r['previousEndUs'],r['tickStartUs'])
 
+    def test_repeat_sweeps_keep_full_points_and_original_age_in_trace(self):
+        first = self.telemetry()['lidar']
+        first.update(count=len(first['points']))
+        def snapshot():
+            packet = self.telemetry()
+            packet['lidar'] = first
+            return packet
+        self.d.telemetry = snapshot
+        self.start()
+        self.wait_for(lambda:len(self.commands)>=3)
+        self.shutdown()
+        path=Path.home()/'.cache'/'demobot-routes'/'route-0.jsonl'
+        rows=[json.loads(line) for line in path.read_text().splitlines()]
+        reused=[(r,u) for r,u in rows if r.get('snapshotReused')]
+        self.assertGreaterEqual(len(reused),2)
+        self.assertGreater(reused[-1][0]['scanAgeMs'],reused[0][0]['scanAgeMs'])
+        for _,u in reused:
+            self.assertEqual(u['lidar']['points'],first['points'])
+            self.assertEqual(u['lidar']['stamp'],first['stamp'])
+        self.assertNotIn('reuse_points',first)
+
     def test_passive_arrival_check_cannot_reactivate_a_finished_route(self):
         service=self.service
         service.state.update(routeId='done',running=False,startPose=[0,0,0],
@@ -151,6 +172,20 @@ class LocalRunner(fixture.Startup):
         self.assertFalse(self.commands)
 
 class Boundary(unittest.TestCase):
+    def test_scan_hint_is_exact_private_and_never_caches_live_state(self):
+        packet=dict(lidar=dict(id=22,stamp=1.2,points=[[0,1,42]],count=1),
+                    drive=dict(estop=True),mapping=dict(reset=dict(ticket=3,pending=False)))
+        for key in [None,[],[3,21,1.2,1],[4,22,1.2,1],[3,22,1.3,1],[3,22,1.2,2]]:
+            self.assertIs(onboard.route_snapshot(packet,key),packet)
+        key=[3,22,1.2,1]
+        reply=onboard.route_snapshot(packet,key)
+        self.assertTrue(reply['drive']['estop'])
+        self.assertNotIn('points',reply['lidar'])
+        self.assertTrue(reply['lidar']['reuse_points'])
+        self.assertIn('points',packet['lidar'])
+        packet['mapping']['reset']['pending']=True
+        self.assertIs(onboard.route_snapshot(packet,key),packet)
+
     def setUp(self):
         self.d,self.web=load_modules()
         self.dispatch=onboard.dispatcher(self.d,NS(port=8090,origin=[]))

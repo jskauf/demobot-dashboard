@@ -37,9 +37,10 @@ from drive_stream import PORT as DRIVE_STREAM_PORT, run_drive_stream
 from sonar_schedule import MAX_AGE as SONAR_MAX_AGE, SonarSchedule
 from map_library import MapLibrary
 from lidar_rates import ScanRate, stable_pose
-from lidar_motion import motion_window, midpoint_odom
+from lidar_motion import motion_window, midpoint_odom, missed_odometry
 from map_sweep import MapSweep, NeedsSeed
 from route_service import RouteService
+from home_scan import parked_view
 from voice_service import VoiceService
 from person_detector import People
 from uwb import ANCHORS, Ranges
@@ -74,7 +75,9 @@ floor_frames = queue.Queue(maxsize=1)
 empty_floor = Edits()
 floor_edits = empty_floor
 pose_history = deque(maxlen=math.ceil(.6 / POSE_PERIOD))  # Preserve the LiDAR alignment window.
-routes = RouteService(ROOT, drive_lock, lambda ticket: settled_sample(ticket))
+home_history = deque(maxlen=5)
+routes = RouteService(ROOT, drive_lock, lambda ticket: settled_sample(ticket),
+                      lambda ticket: home_view(ticket))
 motor_link = MotorLink()
 trajectory_until = 0.
 voice = VoiceService(
@@ -109,7 +112,7 @@ def frame_people(frame_id, jpeg, *, bearing_only=False):
 commands = {}
 sequence = 0
 
-def record(key, value):
+def record(key, value, *, odom_gap=()):
     global sequence, sensor_revision
     with lock:
         sequence += 1
@@ -119,8 +122,17 @@ def record(key, value):
             sensor_update.notify_all()
         if key == 'lidar':
             scan_received.set()
+            if map_reset['pending']:
+                home_history.clear()
+            else:
+                # Retain only references. No point processing in the reader or controller.
+                home_history.append((map_reset['ticket'], value, sample('drive_status', .25)[1],
+                                     sample('map_pose', .45)[1]))
+        elif key == 'drive_status' and (not value or not value.get('online') or value.get('rpm') != [0, 0]):
+            home_history.clear()
         elif key == 'map_pose':
-            pose_history.append((map_reset['ticket'],value))
+            history_item = dict(value, _missed_odometry=odom_gap) if odom_gap else value
+            pose_history.append((map_reset['ticket'],history_item))
         if key in ('lidar', 'map_pose'):
             live_floor.changed.set()
         if key == 'camera':
@@ -147,6 +159,15 @@ def settled_sample(ticket):
             and pose.get('wheels_online') and -30 <= now-(drive.get('rpm_stamp_ms') or 0) < 250
             and all(-30 <= now-(pose.get(k) or 0) < 450 for k in ('pose_stamp_ms','odom_stamp_ms'))):
         return pose
+
+def home_view(ticket):
+    with lock:
+        if ticket is None:
+            ticket = map_reset['ticket']
+        if not settled_sample(ticket):
+            return None
+        rows = tuple(home_history)
+    return parked_view(rows, ticket, time.time(), robot_geometry)
 
 def map_snapshot():
     with lock:
@@ -1576,7 +1597,9 @@ class Handler(BaseHTTPRequestHandler):
                 if home is None and verified and 'map' in samples and pose and info['wheels_online']:
                     home = pose[:2]
                 info.update(home=home, home_ticket=current_ticket)
-                record('map_pose', info)
+                gap = missed_odometry(data.get('missed_odometry'), previous.get('odom_stamp_ms'),
+                                      info['odom_stamp_ms']) if previous.get('home_ticket') == current_ticket else ()
+                record('map_pose', info, odom_gap=gap)
             reply = {'reset': pending, 'ticket': current_ticket, 'has_trajectory': 'trajectory' in samples,
                      'has_map': 'map' in samples, 'trajectory_viewer': time.monotonic() < trajectory_until}
         if reset_succeeded:

@@ -253,6 +253,7 @@ class DemoBotMapping(Node):
         )
         self.io = ThreadPoolExecutor(max_workers=2, thread_name_prefix='mapping-http')
         self.bulk_future = self.pose_future = None
+        self.missed_odometry = []
         self.server_ticket = None
         self.last_pose_warning = self.last_bulk_warning = -10.
         self.wheel_stamp_ms = self.wheel_sample_id = self.odom_stamp_ms = None
@@ -591,6 +592,11 @@ class DemoBotMapping(Node):
                 self.invalidate_graph_cache()
         if self.pose_future is not None:
             if not self.pose_future.done():
+                # Retain actual odometry while the last HTTP/IPC response is
+                # pending. Only the newest pose will count as a live update.
+                self.missed_odometry.append([self.odom_stamp_ms, time.monotonic()-self.last_speed <= .7,
+                                             self.x,self.y,self.heading])
+                del self.missed_odometry[:-5]
                 self.deliver_bulk()
                 return
             try:
@@ -601,6 +607,7 @@ class DemoBotMapping(Node):
                     self.request_graph_operation(reply.get('map_operation'))
                 if self.server_ticket != reply['ticket']:
                     self.map_signature = None
+                    self.missed_odometry.clear()
                 self.server_ticket = reply['ticket']
                 if self.reset_done and not reset:
                     self.reset_done = None
@@ -642,6 +649,8 @@ class DemoBotMapping(Node):
                 'odom_pose': [self.x, self.y, self.heading], 'wheel_stamp_ms': self.odom_wheels[0],
                 'wheel_sample_id': self.odom_wheels[1], 'wheels_online': time.monotonic() - self.last_speed <= .7,
                 'reset_done': self.reset_done, 'ticket': self.server_ticket}
+        if self.missed_odometry:
+            data['missed_odometry'], self.missed_odometry = self.missed_odometry, []
         self.pose_future = self.io.submit(post_mapping, '/internal/mapping', data, .35)
         self.deliver_bulk()
 

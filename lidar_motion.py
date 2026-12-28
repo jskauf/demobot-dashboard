@@ -7,11 +7,35 @@ from bisect import bisect_right
 import math
 
 
+def missed_odometry(rows, previous, latest):
+    """Accept only ordered, bounded history strictly between two delivered poses."""
+    if not rows or not previous or not latest or not isinstance(rows, list) or len(rows)>5:
+        return ()
+    samples = []
+    for row in rows:
+        if not isinstance(row, list) or len(row)!=5:
+            return ()
+        stamp, online, *pose = row
+        if (type(stamp) is not int or not previous < stamp < latest or latest-stamp > 200
+                or type(online) is not bool or not all(type(v) in (float,int) and math.isfinite(v) for v in pose)):
+            return ()
+        samples.append(dict(odom_stamp_ms=stamp, wheels_online=online, odom_pose=pose))
+        previous=stamp
+    return tuple(samples)
+
+
+def _samples(history):
+    for epoch, packet in history:
+        for prior in packet.get('_missed_odometry', ()):
+            yield epoch,prior
+        yield epoch,packet
+
+
 def motion_window(history, ticket, middle_ms, period):
     """Copy a short, contiguous odometry window from the current session."""
     half = period * 500
     rows = []
-    for epoch, m in history:
+    for epoch, m in _samples(history):
         stamp = m.get('odom_stamp_ms')
         pose = m.get('odom_pose')
         if epoch != ticket or not stamp or not m.get('wheels_online') or not pose:
@@ -22,6 +46,8 @@ def motion_window(history, ticket, middle_ms, period):
             continue
         if rows and dt == rows[-1][0]:
             continue
+        if rows and dt < rows[-1][0]:
+            rows.clear()
         rows.append((dt, *pose))
         if dt >= half:
             break
@@ -42,7 +68,9 @@ def midpoint_odom(rows):
         if not a[0] <= 0 <= b[0]:
             continue
         dt = b[0]-a[0]
-        if (not 0 < dt <= 60 or any(len(r) != 4 or
+        # Up to three nominal 25 ms samples plus scheduling jitter. This
+        # bound applies only to the midpoint, never to beam deskew.
+        if (not 0 < dt <= 80 or any(len(r) != 4 or
                 not all(math.isfinite(x) for x in r) for r in (a,b))
                 or math.hypot(b[1]-a[1],b[2]-a[2]) > .001*dt
                 or abs(math.remainder(b[3]-a[3],math.tau)) > .004*dt):

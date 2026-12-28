@@ -14,6 +14,24 @@ def result(code, body, kind='application/json', headers=None):
 def reject(reason, code=409):
     return dict(status=code,error=reason,kind='application/json',headers={}), b''
 
+def route_snapshot(packet, cached):
+    """Omit only the immutable points already held by this private reader."""
+    if not isinstance(cached,list) or len(cached)!=4:
+        return packet
+    scan = packet.get('lidar') or {}
+    reset = (packet.get('mapping') or {}).get('reset') or {}
+    ticket,sid,stamp,points = reset.get('ticket'),scan.get('id'),scan.get('stamp'),scan.get('points')
+    if (reset.get('pending') is not False or type(ticket) is not int or ticket<0
+            or type(sid) is not int or sid<=0 or type(stamp) not in (int,float) or not math.isfinite(stamp)
+            or not points or len(points)!=scan.get('count')
+            or cached != [ticket,sid,stamp,len(points)]):
+        return packet
+    # Clock, acquisition time, odometry anchor, floor and safety data are
+    # always from the latest telemetry read. Never mutate shared samples.
+    compact = dict(scan,reuse_points=True)
+    del compact['points']
+    return dict(packet,lidar=compact)
+
 def command(d, request):
     """Route requests are a subset of ordinary drive commands. The runner
     cannot arm, select a speed, supply a PIN or mint an operator lease.
@@ -84,7 +102,7 @@ def dispatcher(d, options):
     def dispatch(meta,body):
         op=meta['op']
         if op=='snapshot':
-            return result(200,d.telemetry())
+            return result(200,route_snapshot(d.telemetry(),meta.get('cachedScan')))
         if op=='layout':
             return result(200,d.robot_geometry)
         if op=='command':

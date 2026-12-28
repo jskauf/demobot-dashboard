@@ -14,6 +14,8 @@ import threading
 import time
 import zlib
 
+from home_scan import compare_home
+
 
 # Only publish route measurements. The worker also receives a private drive lease and PIN.
 DIAGNOSTIC_FIELDS = (
@@ -54,9 +56,11 @@ def validate_start(data):
 
 
 class RouteService:
-    def __init__(self, root, lock, settled_read=None):
+    def __init__(self, root, lock, settled_read=None, scan_read=None):
         self.root = root
         self.settled_read = settled_read
+        self.scan_read = scan_read
+        self.home_reference = None
         self.control_path = None
         self.arm_session = None
         self.lock = lock
@@ -202,6 +206,12 @@ class RouteService:
             self.events.clear()
             self.recent_samples.clear()
             self.last_sample = -math.inf
+            self.home_reference = None
+            if self.scan_read and data['loopToStart'] and data['first'] == 0:
+                try:
+                    self.home_reference = self.scan_read(None)
+                except Exception as exc:
+                    print('Waypoint start view unavailable', type(exc).__name__, flush=True)
             self.event()
             threading.Thread(target=self.monitor, args=(proc,), daemon=True).start()
             try:
@@ -257,6 +267,7 @@ class RouteService:
             if self.proc or self.state.get('routeId') != route_id or self.cancelled:
                 return
             arrival = self.state
+            reference = self.home_reference
         packet = self.settled_read(ticket)
         if not packet:
             return
@@ -271,6 +282,20 @@ class RouteService:
                       settledDeg=round(math.degrees(abs(math.remainder(pose[2]-home[2], math.tau))),2),
                       odomChangeCm=round(100*math.dist(wheel[:2],odom[:2]),2),
                       odomChangeDeg=round(math.degrees(abs(math.remainder(odom[2]-wheel[2],math.tau))),2))
+        if self.scan_read:
+            # Only this delayed observer fits points, outside both controller locks.
+            check = dict(state='inconclusive', reason='Wheels moved after arrival')
+            if values['odomChangeCm'] <= .5 and values['odomChangeDeg'] <= .6:
+                try:
+                    check = compare_home(reference, self.scan_read(ticket), ticket, home, pose)
+                except Exception as exc:
+                    check = dict(state='inconclusive', reason='View unavailable', error=type(exc).__name__)
+            with self.lock:
+                if self.state is not arrival or self.proc or self.cancelled or not self.settled_read(ticket):
+                    return
+                values['homeCheck'] = self.state['homeCheck'] = {
+                    **check, 'arrivalCm': values['arrivalCm'], 'settledCm': values['settledCm'],
+                    'settledDeg': values['settledDeg']}
         print('Waypoint settled ' + json.dumps(values),flush=True)
 
     def monitor(self, proc):
