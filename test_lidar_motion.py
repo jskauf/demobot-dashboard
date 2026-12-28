@@ -1,0 +1,137 @@
+"""Offline checks against known motion, with the real ROS publish callback."""
+import copy
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+from lidar_motion import deskew, motion_window
+from lidar_rates import MappingSweeps
+from test_control_timing import method
+
+MOUNT = json.loads(Path('geometry.json').read_text())['lidar']
+
+
+def scan(turn=.4, speed=.0, period=.1, inverted=True):
+    slots = [0, 12, 70, 290, 352, 359]
+    # Unwrapped heading crosses pi during both clockwise and CCW turns.
+    motion = [(t, -speed*t*.001, 0., math.remainder(math.pi+turn*t*.001,math.tau))
+              for t in range(-75,76,25)]
+    points = [[(-i if inverted else i)%360,2.,47] for i in slots]
+    return dict(id=71,stamp=1.,period=period,points=points,slots=slots,slot_count=360,motion=motion)
+
+
+class Motion(unittest.TestCase):
+    def test_wall_and_mount_geometry_at_multiple_rates_and_directions(self):
+        # Independently construct raw intersections with a stationary wall.
+        for hz in (9,10,12):
+            for turn in (-.4,0,.4):
+                for inverted in (True,False):
+                    packet = scan(turn, .12, 1/hz, inverted)
+                    mount = dict(MOUNT,inverted=inverted,yaw_deg=6)
+                    yaw=math.radians(mount['yaw_deg'])
+                    def endpoint(angle,r,t):
+                        h=math.pi+turn*t
+                        return (-.12*t+mount['x']*math.cos(h)-mount['y']*math.sin(h)
+                                +r*math.cos(h+yaw-math.radians(angle)))
+                    for (i,ray) in zip(packet['slots'],packet['points']):
+                        t=(i/360-.5)/hz
+                        x=endpoint(ray[0],0,t)
+                        ray[1]=(-1.5-x)/(endpoint(ray[0],1,t)-x)
+                    before=copy.deepcopy(packet)
+                    out=deskew(packet,mount)
+                    self.assertEqual(len(out),len(packet['points']))
+                    self.assertEqual(packet,before)
+                    for a,r,q in out:
+                        self.assertAlmostEqual(endpoint(a,r,0),-1.5,places=8)
+                        self.assertEqual(q,47)
+
+    def test_both_sides_of_forward_seam_are_almost_one_sweep_apart(self):
+        s=scan()
+        out=deskew(s,dict(MOUNT,x=0,y=0))
+        self.assertAlmostEqual(out[0][0], math.degrees(.02))
+        self.assertAlmostEqual(math.remainder(out[-1][0],360),1-math.degrees(.04*179/360))
+        self.assertIsNotNone(deskew(dict(s,motion=s['motion'][:-2]),MOUNT))
+        accelerating=s['motion'][:-2]
+        accelerating[-1]=(25,0,0,-math.pi+.02)
+        self.assertIsNone(deskew(dict(s,motion=accelerating),MOUNT))
+
+    def test_invalid_or_discontinuous_input_falls_back_as_one_scan(self):
+        s=scan()
+        for change in [dict(motion=None), dict(motion=s['motion'][3:]),dict(motion=s['motion'][:-3]),
+                       dict(motion=s['motion'][:2]+s['motion'][5:]),
+                       dict(motion=s['motion'][:2]+[(0,1.,1.,2.)]+s['motion'][4:]),
+                       dict(motion=s['motion'][:3]+[(0,0.,0.,float('nan'))]+s['motion'][4:]),
+                       dict(motion=scan(0)['motion']),dict(period=.2),dict(slot_count=None),
+                       dict(slots=s['slots'][1:]),dict(slots=sorted(s['slots'],reverse=True)),
+                       dict(slots=[0,12,70,71,352,359])]:
+            self.assertIsNone(deskew(dict(s,**change),MOUNT))
+
+    def test_odom_window_cannot_mix_map_resets_or_missing_odometry(self):
+        history=[(4,dict(odom_stamp_ms=1000+k,wheels_online=True,odom_pose=[0.,0.,.0004*k]))
+                 for k in range(-100,80,25)]
+        s=scan()
+        def result():
+            return deskew(dict(s,motion=motion_window(history,4,1000,.10)),MOUNT)
+        self.assertIsNotNone(result())
+        saved=history[3]
+        history[3]=(3,saved[1])
+        self.assertIsNone(result())
+        history[3]=(4,dict(saved[1],wheels_online=False))
+        self.assertIsNone(result())
+
+    def test_only_ros_bridge_receives_motion_window(self):
+        import dashboard as d
+        s=scan()
+        history=[(4,dict(odom_stamp_ms=1000+t,wheels_online=True,odom_pose=[x,y,h]))
+                 for t,x,y,h in s['motion']]
+        with patch.object(d,'pose_history',history),patch.object(d,'samples',{}), \
+                patch.object(d,'map_reset',dict(ticket=4,pending=False,error=None)):
+            d.record('lidar',s)
+            self.assertNotIn('slots',d.telemetry()['lidar'])
+            self.assertNotIn('motion',d.telemetry(compact=True)['lidar'])
+            self.assertIsNotNone(deskew(d.telemetry(sensor_bridge=True)['lidar'],MOUNT))
+            d.map_reset['pending']=True
+            self.assertNotIn('motion',d.telemetry(sensor_bridge=True)['lidar'])
+
+    def publish(self, packet, now=1.08, **kw):
+        env=dict(deepcopy=copy.deepcopy,math=math,time=NS(time=lambda:now),deskew=deskew,
+                 LaserScan=NS,Time=Mock(),LIDAR_MOUNT=MOUNT,in_footprint=lambda *_:False)
+        node=NS(parked_anchor=None,mapping_sweeps=MappingSweeps(),slam_inputs={},slam_scan=Mock(),
+                corrected=0,scan_count=0,dense_scans=0,filled=0)
+        def raw(key,sid,msg,*args):
+            msg.header=NS(stamp=NS(sec=1,nanosec=0))
+            node.raw=msg
+        node.publish=raw
+        node.bin_scan=method('sensor_ros.py','bin_scan',env).__func__
+        method('sensor_ros.py','publish_scan',env)(node,packet,**kw)
+        return node,node.slam_scan.publish.call_args.args[0]
+
+    def test_raw_message_stays_unmodified_and_ineligible_scans_fall_back(self):
+        s=scan()
+        node,out=self.publish(s)
+        self.assertIsNot(out,node.raw)
+        self.assertEqual(node.raw.ranges[360],2.)
+        self.assertNotEqual(out.ranges,node.raw.ranges)
+        self.assertEqual(node.slam_inputs,{10**9:(71,True)})
+        for kw in [dict(steady=[4,0,0,0]),dict(wall_restore=True),dict(now=1.45)]:
+            original,unchanged=self.publish(s,**kw)
+            self.assertEqual(original.raw.ranges,unchanged.ranges)
+            self.assertEqual(original.corrected,0)
+        s['slots']=None
+        original,unchanged=self.publish(s)
+        self.assertIs(original.raw,unchanged)
+
+    def test_only_pose_echoes_with_an_exact_timestamp_are_correlated(self):
+        n=NS(slam_inputs={10**9:(71,True)},get_logger=Mock())
+        echo=method('sensor_ros.py','slam_pose',dict(math=math))
+        msg=NS(header=NS(frame_id='map',stamp=NS(sec=1,nanosec=1)),
+               pose=NS(pose=NS(position=NS(x=0.,y=0.),orientation=NS(z=0.,w=1.))))
+        echo(n,msg)
+        n.get_logger.assert_not_called()
+        msg.header.stamp.nanosec=0
+        echo(n,msg)
+        echo(n,msg)
+        n.get_logger.return_value.info.assert_called_once()

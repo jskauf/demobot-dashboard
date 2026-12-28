@@ -22,7 +22,7 @@ test('full scan pairs with its decision, timing and geometry without credentials
   const privateData = {routeToken: 'private', driver: 'private', pin: 'private', web_arm_session: 'private'};
   const points = Array.from({length: 8192}, (_, i) => [i / 100, 0.41, 47]);
   const telemetry = {clock_ms: 1000, lidar: {id: 52, points, ...privateData}, ros: {online: true},
-    mapping: {id: 49, pose: [0, 1, 2], reset: {ticket: 2, ...privateData}},
+    mapping: {id: 49, pose: [0, 1, 2], map_odom: [1, 2, .3], reset: {ticket: 2, ...privateData}},
     drive: {armed: true, rpm: [10, 11], ...privateData}, ultrasonic: {0: {state: 'live', meters: .4, ...privateData}}};
   const state = {running: true, mapId: 43, reason: 'Planning', scanId: 52, correctionAngle: 3.4,
     legs: [[[0, 1], [2, 3], [4, 5]], [[6, 7]]], check: 'grid mismatch', ...privateData};
@@ -51,6 +51,7 @@ test('full scan pairs with its decision, timing and geometry without credentials
   assert.deepEqual(a.plannedTarget, [0, 1]);
   assert.deepEqual(b.plannedTarget, [1, 2]);
   assert.deepEqual(first.lidar.points, points);
+  assert.deepEqual(first.mapping.map_odom, [1, 2, .3]);
   assert.deepEqual(first.drive.rpm, [10, 11]);
   assert.deepEqual(second.drive.rpm, [0, 11]);
   assert.equal(first.lidar.id, a.scanId);

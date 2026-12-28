@@ -1,5 +1,6 @@
 """Publish the robot's sensor samples to ROS 2 with sensor-data QoS."""
 
+from copy import deepcopy
 import json
 import math
 from pathlib import Path
@@ -9,6 +10,8 @@ from control_bus import open_bridge as urlopen
 
 import rclpy
 from lidar_rates import MappingSweeps
+from lidar_motion import deskew
+from geometry_msgs.msg import PoseWithCovarianceStamped
 from rclpy.node import Node
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -38,6 +41,9 @@ class DemoBotSensors(Node):
             for key, topic in TOPICS.items()
         }
         self.slam_scan = self.create_publisher(LaserScan, '/demobot/slam_scan', qos_profile_sensor_data)
+        self.slam_inputs = {}
+        self.create_subscription(PoseWithCovarianceStamped, '/pose', self.slam_pose, qos_profile_sensor_data)
+        self.corrected = 0
         self.seen = {}
         self.mapping_sweeps = MappingSweeps()
         self.parked_anchor = None
@@ -75,17 +81,24 @@ class DemoBotSensors(Node):
         except (OSError, ValueError, TypeError):
             pass
 
-    def publish_scan(self, scan, wall_restore=False, steady=None):
-        message = LaserScan()
-        bins = 720
-        message.angle_min = -math.pi
-        message.angle_increment = math.tau / bins
-        message.angle_max = message.angle_min + (bins - 1) * message.angle_increment
-        message.range_min = .12
-        message.range_max = 12.
+    def slam_pose(self, message):
+        # Only associate an actual map pose with an exact input timestamp.
+        # The transform publisher also repeats and future-dates old results.
+        stamp = message.header.stamp
+        ns = stamp.sec*1_000_000_000 + stamp.nanosec
+        if message.header.frame_id != 'map' or ns not in self.slam_inputs:
+            return
+        sid, corrected = self.slam_inputs.pop(ns)
+        p = message.pose.pose
+        yaw = 2*math.atan2(p.orientation.z,p.orientation.w)
+        self.get_logger().info(f'SLAM pose scan={sid} stamp_ns={ns} deskew={corrected} '
+                               f'pose=({p.position.x:.4f},{p.position.y:.4f},{yaw:.5f})')
+
+    @staticmethod
+    def bin_scan(message, points, bins, adjusted=None):
         message.ranges = [math.inf] * bins
         message.intensities = [0.] * bins
-        for angle, meters, quality in scan['points']:
+        for i,(angle, meters, quality) in enumerate(points):
             if any(start <= angle <= end for start, end in LIDAR_MOUNT['wheel_masks_deg']):
                 continue
             if not message.range_min <= meters <= message.range_max:
@@ -96,10 +109,26 @@ class DemoBotSensors(Node):
             y = LIDAR_MOUNT['y'] + meters * math.sin(yaw)
             if in_footprint(x, y):
                 continue
+            # Apply the physical footprint and wheel masks to each original
+            # return before any correction. A self-hit must stay excluded.
+            if adjusted is not None:
+                angle, meters, quality = adjusted[i]
+                if not message.range_min <= meters <= message.range_max:
+                    continue
             index = round((180 - angle) * bins / 360) % bins
             if meters < message.ranges[index]:
                 message.ranges[index] = meters
                 message.intensities[index] = float(quality)
+
+    def publish_scan(self, scan, wall_restore=False, steady=None):
+        message = LaserScan()
+        bins = 720
+        message.angle_min = -math.pi
+        message.angle_increment = math.tau / bins
+        message.angle_max = message.angle_min + (bins - 1) * message.angle_increment
+        message.range_min = .12
+        message.range_max = 12.
+        self.bin_scan(message, scan['points'], bins)
         # Reordered angular bins describe one sweep at its acquisition midpoint.
         message.scan_time = float(scan['period'])
         self.publish('lidar', scan['id'], message, 'lidar_frame', Time(nanoseconds=round(scan['stamp'] * 1e9)))
@@ -114,24 +143,36 @@ class DemoBotSensors(Node):
         if not still:
             self.parked_anchor = steady
         extra = self.mapping_sweeps.update(scan,message.ranges,still)
+        # Never change a published raw message or fuse a moving scan with
+        # parked history. Use only an intact scan from the current session.
+        corrected = None
+        if steady is None and not wall_restore and 0 <= time.time()-scan['stamp'] < .20:
+            corrected = deskew(scan, LIDAR_MOUNT)
+            if corrected:
+                adjusted = deepcopy(message)
+                self.bin_scan(adjusted, scan['points'], bins, corrected)
+                message = adjusted
+                self.corrected += 1
         self.scan_count += 1
         if extra:
             self.dense_scans += 1
             self.filled += len(extra)
-            from copy import deepcopy
             message = deepcopy(message)
             for i,r in extra.items():
                 message.ranges[i] = r
         if self.scan_count == 100:
-            self.get_logger().info(f'LiDAR mapping: {self.dense_scans}/100 dense, {self.filled} filled bins')
-            self.dense_scans = self.filled = self.scan_count = 0
+            self.get_logger().info(f'LiDAR mapping: {self.dense_scans}/100 dense, {self.filled} filled bins, {self.corrected} deskewed')
+            self.dense_scans = self.filled = self.scan_count = self.corrected = 0
         if wall_restore:
-            from copy import deepcopy
             message = deepcopy(message)
             for i, distance in enumerate(message.ranges):
                 if distance < 1.25:
                     message.ranges[i] = math.nan
                     message.intensities[i] = 0.
+        ns = message.header.stamp.sec*1_000_000_000 + message.header.stamp.nanosec
+        self.slam_inputs[ns] = (scan['id'],bool(corrected))
+        if len(self.slam_inputs) > 96:
+            self.slam_inputs.pop(next(iter(self.slam_inputs)))
         self.slam_scan.publish(message)
 
     def publish_range(self, channel, reading):

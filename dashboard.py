@@ -37,6 +37,7 @@ from drive_stream import PORT as DRIVE_STREAM_PORT, run_drive_stream
 from sonar_schedule import MAX_AGE as SONAR_MAX_AGE, SonarSchedule
 from map_library import MapLibrary
 from lidar_rates import ScanRate, stable_pose
+from lidar_motion import motion_window
 from map_sweep import MapSweep, NeedsSeed
 from route_service import RouteService
 from voice_service import VoiceService
@@ -452,11 +453,13 @@ def lidar():
             midpoint = start + period / 2
             wall_midpoint = time.time() + (midpoint - time.monotonic())
             points = []
-            for angle_q14, distance_q2, quality, _ in node.iter_unpack(frame):
+            slots = []
+            for slot, (angle_q14, distance_q2, quality, _) in enumerate(node.iter_unpack(frame)):
                 distance = distance_q2 / 4000
                 if .05 <= distance <= 12 and quality >> 2:
                     bearing = (direction * angle_q14 * 90 / 16384) % 360
                     points.append([round(bearing, 2) % 360, distance, quality >> 2])
+                    slots.append(slot)
             if adaptive:
                 _,drive = sample('drive_status', .35)
                 was_failed = policy.failed
@@ -469,6 +472,7 @@ def lidar():
                 if policy.failed and not was_failed:
                     print('LiDAR nominal rate unconfirmed, disabled switching', flush=True)
             record('lidar', {'points': points, 'stamp': wall_midpoint, 'period': period,
+                             'slots':slots, 'slot_count':count if period == measured_period else None,
                              'targetRpm':policy.rpm if adaptive else None,
                              'measuredRpm':policy.measured, 'rateVerified':policy.verified,
                              'rateRetries':policy.retries, 'adaptive':sorted(policy.allowed)})
@@ -924,7 +928,7 @@ def revise_floor():
             evidence = epoch = None
             stop_event.wait(.5)
 
-def telemetry(compact=False, *, viewer=False):
+def telemetry(compact=False, *, viewer=False, sensor_bridge=False):
     global trajectory_until
     if viewer or compact:
         trajectory_until = time.monotonic()+4.
@@ -969,6 +973,13 @@ def telemetry(compact=False, *, viewer=False):
         # Every planner and map preview must see the same nearby returns.
         'points': points,
     }
+    # The private ROS bridge alone needs ray timing. Keep this out of every
+    # dashboard response, drive packet and planner observation.
+    if sensor_bridge and sweep and sweep.get('slot_count') and not reset['pending']:
+        with lock:
+            history = tuple(pose_history)
+        lidar_data.update(slots=sweep['slots'], slot_count=sweep['slot_count'],
+                          motion=motion_window(history, reset['ticket'], sweep['stamp']*1000, sweep['period']))
     clock_ms = round(time.time() * 1000)
     floor = None if not pose else live_floor.read(reset['ticket'], lidar_id, clock_ms)
     # Active route and Follow workers export their actual decision inputs.
@@ -1126,7 +1137,7 @@ class Handler(BaseHTTPRequestHandler):
             with sensor_update:
                 sensor_update.wait_for(lambda: sensor_revision != after or stop_event.is_set(), .12)
                 revision = sensor_revision
-            packet = telemetry()
+            packet = telemetry(sensor_bridge=True)
             self.send(200, {**{k:packet[k] for k in ('lidar','ultrasonic','thermal','slam_wall_restore')},
                             'steady':stable_pose(packet.get('drive'),packet.get('mapping') or {},
                                                  sample('gyro',.12)[1],time.monotonic(),time.time()*1000),
@@ -1507,10 +1518,11 @@ class Handler(BaseHTTPRequestHandler):
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError('Invalid pose metadata')
             info[key] = value
-        odom = data.get('odom_pose')
-        if odom is not None and (len(odom) != 3 or not all(math.isfinite(v) for v in odom)):
-            raise ValueError('Invalid odometry')
-        info['odom_pose'] = odom
+        for key in ('odom_pose', 'map_odom'):
+            vector = data.get(key)
+            if vector is not None and (len(vector) != 3 or not all(math.isfinite(v) for v in vector)):
+                raise ValueError('Invalid odometry')
+            info[key] = vector
         # Support older combined bridge packets during an update.
         incoming = decode_grid(data['map']) if 'map' in data else None
         points = data.get('trajectory')

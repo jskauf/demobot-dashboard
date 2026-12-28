@@ -619,21 +619,26 @@ class DemoBotMapping(Node):
                 if time.monotonic() - self.last_pose_warning > 5:
                     self.get_logger().warning(f'Pose upload failed: {error}')
                     self.last_pose_warning = time.monotonic()
-        pose = pose_stamp = correction_stamp = None
+        pose = pose_stamp = correction_stamp = map_odom = None
         try:
             stamped = self.buffer.lookup_transform('map', 'base_link', Time())
             transform = stamped.transform
             pose = [transform.translation.x, transform.translation.y, get_yaw(transform.rotation)]
             pose_stamp = stamp_ms(stamped.header.stamp)
-            correction_stamp = stamp_ms(self.buffer.lookup_transform('map', 'odom', Time()).header.stamp)
+            # Retain the actual latest SLAM transform for route replay. Its
+            # publication stamp can differ from the interpolated base pose.
+            tf = self.buffer.lookup_transform('map', 'odom', Time())
+            correction_stamp = stamp_ms(tf.header.stamp)
+            shift = tf.transform.translation
+            map_odom = [shift.x, shift.y, get_yaw(tf.transform.rotation)]
         except TransformException:
             pass
         if (self.graph_op and self.graph_op['action'] == 'load') or (
                 self.loaded_after_ms and (not pose_stamp or pose_stamp <= self.loaded_after_ms
                                           or not correction_stamp or correction_stamp <= self.loaded_after_ms)):
-            pose = pose_stamp = correction_stamp = None
+            pose = pose_stamp = correction_stamp = map_odom = None
         data = {'map_bridge_instance': self.bridge_instance, 'map_operation_result': self.graph_result, 'pose': pose, 'pose_stamp_ms': pose_stamp, 'map_odom_stamp_ms': correction_stamp,
-                'pose_emitted_ms': round(time.time() * 1000), 'odom_stamp_ms': self.odom_stamp_ms,
+                'map_odom': map_odom, 'pose_emitted_ms': round(time.time() * 1000), 'odom_stamp_ms': self.odom_stamp_ms,
                 'odom_pose': [self.x, self.y, self.heading], 'wheel_stamp_ms': self.odom_wheels[0],
                 'wheel_sample_id': self.odom_wheels[1], 'wheels_online': time.monotonic() - self.last_speed <= .7,
                 'reset_done': self.reset_done, 'ticket': self.server_ticket}
