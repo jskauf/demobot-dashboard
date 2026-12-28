@@ -94,6 +94,7 @@ class RouteLink {
           if (stamps) {
             stamps[op+'FirstUs']=header.first_us;
             stamps[op+'HandlerCpuUs']=header.handler_cpu_us;
+            stamps[op+'SampleLockUs']=header.sample_lock_us;
             stamps[op+'PriorWriteUs']=header.previous_write_us;
             stamps[op+'ReceivedUs']=header.received_us;
             stamps[op+'ReadyUs']=header.ready_us;

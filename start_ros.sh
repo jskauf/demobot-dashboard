@@ -5,7 +5,7 @@ python3 -B -u /app/sensor_ros.py &
 sensors=$!
 python3 -B -u /app/mapping_ros.py &
 mapping=$!
-ros2 launch slam_toolbox online_async_launch.py slam_params_file:=/app/slam.yaml use_sim_time:=false &
+python3 -B /app/compute_pool.py ros2 launch slam_toolbox online_async_launch.py slam_params_file:=/app/slam.yaml use_sim_time:=false &
 slam=$!
 
 stop_ros() {

@@ -123,7 +123,7 @@ class Motion(unittest.TestCase):
         class Missing(Exception): pass
         post=Mock()
         send=method('mapping_ros.py','update_dashboard',
-                    dict(time=clock,Time=Mock(),TransformException=Missing,post_mapping=post))
+                    dict(time=clock,math=math,Time=Mock(),TransformException=Missing,post_mapping=post))
         for ticket in [1,2]:
             n=Mock(reset_future=None,server_ticket=1,missed_odometry=[],reset_done=None,odom_wheels=(1,2),
                    x=0.,y=0.,heading=.2,last_speed=.97,graph_op=None,loaded_after_ms=0)

@@ -144,9 +144,35 @@ class FramedReader:
         return header, packet[split:end]
 
 
+class ControlProfile(threading.local):
+    active = False
+    lock_ns = 0
+
+
+profile = ControlProfile()
+_active_channel = None
+
+
+def channel_delay():
+    # Called by the one-second CPU sampler, never by a command. A process
+    # restart or new reader resets the cumulative kernel delay counter.
+    active = _active_channel
+    if active is not None:
+        tid, stamp = active
+        if time.monotonic() - stamp < 2:
+            try:
+                delay = int(Path(f'/proc/self/task/{tid}/schedstat').read_text().split()[1])
+                return dict(channelTid=tid, channelRunqueueUs=delay//1000)
+            except (OSError,ValueError,IndexError):
+                pass
+    return {}
+
+
 class Channel(socketserver.BaseRequestHandler):
     def handle(self):
         sock = self.request
+        global _active_channel
+        tid = threading.get_native_id()
         reader = FramedReader()
         previous_write = None
         try:
@@ -156,12 +182,17 @@ class Channel(socketserver.BaseRequestHandler):
                 if trace:
                     received = time.monotonic_ns()
                     start_cpu = time.thread_time_ns()
+                    _active_channel = (tid, received/1e9)
+                    profile.lock_ns = 0
+                profile.active = trace
                 response, data = self.server.dispatch(meta, body)
                 sock.settimeout(1.5)
                 if trace:
                     # Local timestamps only. No user- or client-supplied
                     # timing data participates in authorization or expiry.
+                    profile.active = False
                     response = dict(response, first_us=reader.first_us, received_us=received//1000,
+                                    sample_lock_us=profile.lock_ns//1000,
                                     handler_cpu_us=(time.thread_time_ns()-start_cpu)//1000,
                                     ready_us=time.monotonic_ns()//1000)
                     if previous_write:

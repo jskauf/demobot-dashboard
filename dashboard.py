@@ -2,7 +2,7 @@
 
 import argparse
 import sys
-from control_bus import ADDRESS, Service
+from control_bus import ADDRESS, Service, profile, channel_delay
 from motor_link import MotorLink
 import asyncio
 from base64 import b64decode, b64encode
@@ -152,7 +152,10 @@ def record(key, value, *, odom_gap=()):
         return sequence
 
 def sample(key, maximum_age=3):
+    start = time.monotonic_ns() if profile.active else None
     with lock:
+        if start is not None:
+            profile.lock_ns += time.monotonic_ns()-start
         sample_id, stamp, value = samples.get(key, (0, 0, None))
     if value is not None and time.monotonic() - stamp <= maximum_age:
         return sample_id, value
@@ -708,6 +711,7 @@ def watch_hardware():
             with open('/proc/stat') as counters:
                 load = meter.update(counters,time.monotonic(),time.process_time(),time.time_ns()//1_000_000)
             if load is not None:
+                load.update(channel_delay())
                 record('route_load',load)
         except (OSError,ValueError):
             pass
@@ -750,7 +754,10 @@ def botdrive(path, data=None):
             'message', 'web_arm_session', 'driver', 'rpm', 'rpm_stamp_ms', 'rpm_sample_id', 'remote', 'pin', 'mine', 'follow_active', 'follow_capable',
         ) if key in status}
         if code == 200:
+            before_lock = time.monotonic_ns() if profile.active else None
             with lock:
+                if before_lock is not None:
+                    profile.lock_ns += time.monotonic_ns()-before_lock
                 fresh = drive_snapshots.accept(reply, issued, time.monotonic(), time.time_ns()//1_000_000)
                 if fresh is not None:
                     record('drive_status', fresh)
@@ -948,17 +955,26 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
         cpu_id, cpu = sample('cpu')
         imu_id, imu = sample('imu', 6)
     # Take one coherent set of references before interpolating or encoding.
+    before_lock = time.monotonic_ns() if decision else None
     with lock:
-        lidar_id, sweep = sample('lidar')
-        _, ros = sample('ros', 8)
-        map_id, _ = sample('map', math.inf)
-        trajectory_id, _ = sample('trajectory', math.inf)
-        _, pose = sample('map_pose', 4)
-        _, drive_status = sample('drive_status', 1.1)
+        if before_lock is not None and profile.active:
+            profile.lock_ns += time.monotonic_ns()-before_lock
+        captured = time.monotonic()
+        def latest(key, age=3):
+            sample_id, stamp, value = samples.get(key, (0,0,None))
+            if value is not None and captured - stamp <= age:
+                return sample_id, value
+            return 0,None
+        lidar_id, sweep = latest('lidar')
+        _, ros = latest('ros', 8)
+        map_id, _ = latest('map', math.inf)
+        trajectory_id, _ = latest('trajectory', math.inf)
+        _, pose = latest('map_pose', 4)
+        _, drive_status = latest('drive_status', 1.1)
         reset = {key: map_reset[key] for key in ('ticket', 'pending', 'error')}
         history = tuple(pose_history) if sweep and sweep.get('slot_count') else ()
-        readings = [sample(f'ultrasonic_{ch}', SONAR_MAX_AGE) for ch in channels]
-        sonar = sample('ultrasonic_stop',math.inf)[1] or ''
+        readings = [latest(f'ultrasonic_{ch}', SONAR_MAX_AGE) for ch in channels]
+        sonar = latest('ultrasonic_stop',math.inf)[1] or ''
     if reset['pending']:
         map_id = 0
         pose = None

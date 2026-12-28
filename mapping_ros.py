@@ -18,7 +18,8 @@ from travel_model import TravelModel
 import zlib
 import uuid
 
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import TransformStamped, PoseWithCovarianceStamped
+from map_demand import MapDemand
 from nav_msgs.msg import OccupancyGrid, Odometry
 import rclpy
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
@@ -145,6 +146,8 @@ def decode_trajectory(raw, loaded_after_ms):
 
 
 def _trail_priority():
+    from compute_pool import limit_background
+    limit_background()
     # The preview worker can fall behind without delaying pose or odometry.
     try:
         os.nice(5)
@@ -248,10 +251,12 @@ class DemoBotMapping(Node):
         self.static_tf = StaticTransformBroadcaster(self)
         self.buffer = Buffer()
         self.odom = self.create_publisher(Odometry, '/demobot/odom', 10)
-        self.create_subscription(
-            OccupancyGrid, '/map', self.receive_map,
-            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
-        )
+        self.map_demand = MapDemand()
+        self.grid_subscription = self.subscribe_grid(initial=True)
+        self.grid_wheels, self.grid_bridge_ok = None, -math.inf
+        self.create_subscription(PoseWithCovarianceStamped, '/pose', self.graph_changed,
+                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.create_timer(.1, self.check_map_demand)
         self.io = ThreadPoolExecutor(max_workers=2, thread_name_prefix='mapping-http')
         self.bulk_future = self.pose_future = None
         self.missed_odometry = []
@@ -320,6 +325,7 @@ class DemoBotMapping(Node):
         self.update_dashboard()
 
     def apply_motion(self, motion):
+        self.grid_wheels = motion.get('wheels') if isinstance(motion,dict) else None
         try:
             gyro = motion['gyro']
             if gyro is None or (isinstance(gyro, dict) and 'epoch' in gyro and
@@ -407,6 +413,31 @@ class DemoBotMapping(Node):
         message.twist.twist.angular.z = turn_speed
         self.odom.publish(message)
 
+    def subscribe_grid(self, *, initial=False):
+        # A transient subscriber on wake could mistake an old latched grid
+        # for a new one. Wait for the next publication on the live connection.
+        durability = DurabilityPolicy.TRANSIENT_LOCAL if initial else DurabilityPolicy.VOLATILE
+        return self.create_subscription(OccupancyGrid, '/map', self.receive_map,
+                                        QoSProfile(depth=1, durability=durability))
+
+    def graph_changed(self, message):
+        # SLAM publishes a pose for accepted scans, independently of /map.
+        self.map_demand.refresh = True
+
+    def check_map_demand(self):
+        now = time.monotonic()
+        healthy = (self.server_ticket is not None and self.map_signature is not None
+                   and self.graph_op is None and self.reset_future is None and not self.reset_done
+                   and now - self.grid_bridge_ok <= .35)
+        want = self.map_demand.needed(now, (self.server_ticket,self.grid_epoch),
+                                      self.grid_wheels, self.gyro, healthy)
+        if want and self.grid_subscription is None:
+            self.grid_subscription = self.subscribe_grid()
+        elif (not want and self.grid_subscription is not None
+              and self.pending_map is None and self.bulk_future is None):
+            if self.destroy_subscription(self.grid_subscription):
+                self.grid_subscription = None
+
     def receive_map(self, grid):
         if self.graph_op and self.graph_op['action'] == 'load':
             return
@@ -474,6 +505,8 @@ class DemoBotMapping(Node):
                 if accepted and ticket == self.server_ticket and epoch == self.grid_epoch:
                     if signature is not None:
                         self.map_signature = signature
+                        if hasattr(self, 'map_demand'):
+                            self.map_demand.accepted((ticket,epoch), signature)
                     if elapsed_ms:
                         self.grids_delivered += 1
                         self.grid_peak_ms = max(self.grid_peak_ms, elapsed_ms)
@@ -607,6 +640,8 @@ class DemoBotMapping(Node):
             try:
                 reply = self.pose_future.result()
                 reset = reply['reset']
+                self.grid_bridge_ok = (time.monotonic() if reply.get('has_map')
+                                       and not reset and not reply.get('map_operation') else -math.inf)
                 self.travel.receive(reply.get('travel_bias'), time.monotonic(),
                                     reset=bool(reset or self.server_ticket != reply['ticket']))
                 self.trail_decoder.viewer = reply.get('trajectory_viewer', True) is not False

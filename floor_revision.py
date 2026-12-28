@@ -11,6 +11,14 @@ import sys
 import time
 import zlib
 
+if __name__ == '__main__':
+    from compute_pool import limit_background
+    limit_background()
+    try:
+        os.nice(3)
+    except (AttributeError, OSError):
+        pass
+
 import numpy as np
 
 from control_bus import MAX_DATA, read_packet, send_packet
