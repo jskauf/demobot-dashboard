@@ -97,6 +97,20 @@ class LocalRunner(fixture.Startup):
         self.assertEqual(r['planGridId'],r['requestedMapId'])
         self.assertLessEqual(r['previousEndUs'],r['tickStartUs'])
 
+    def test_passive_arrival_check_cannot_reactivate_a_finished_route(self):
+        service=self.service
+        service.state.update(routeId='done',running=False,startPose=[0,0,0],
+                             pose=[.04,0,.02],odomPose=[1,1,0])
+        service.settled_read=Mock(return_value=dict(pose=[.059,0,.04],odom_pose=[1,1,0]))
+        with patch('builtins.print') as output:
+            service.settled_check('replaced',5)
+            service.settled_read.assert_not_called()
+            service.settled_check('done',5)
+            event=json.loads(output.call_args.args[0].removeprefix('Waypoint settled '))
+            self.assertEqual((event['arrivalCm'],event['settledCm'],event['odomChangeCm']),(4.,5.9,0.))
+        self.assertFalse(service.state['running'])
+        self.assertFalse(self.commands)
+
     def test_stop_during_delayed_reply(self):
         entered=threading.Event()
         release=threading.Event()

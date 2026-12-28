@@ -309,6 +309,7 @@ function run() {
     }
     await planner.terminate();
     const ended = status(false, finishing);
+    if (finishing==='Returned to start') ended.returnTicket=resetTicket;
     if (latest) trace.sample(latest, ended, {...timing, motion:'stopped', velocity:[0,0], gridId});
     void trace.close();
     if (route) publish(ended);

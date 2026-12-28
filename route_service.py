@@ -54,8 +54,9 @@ def validate_start(data):
 
 
 class RouteService:
-    def __init__(self, root, lock):
+    def __init__(self, root, lock, settled_read=None):
         self.root = root
+        self.settled_read = settled_read
         self.control_path = None
         self.arm_session = None
         self.lock = lock
@@ -249,6 +250,29 @@ class RouteService:
             proc.kill()
             proc.wait()
 
+    def settled_check(self, route_id, ticket):
+        # Read-only observation after the runner releases its lease. Never
+        # resume the controller or change the recorded completion decision.
+        with self.lock:
+            if self.proc or self.state.get('routeId') != route_id or self.cancelled:
+                return
+            arrival = self.state
+        packet = self.settled_read(ticket)
+        if not packet:
+            return
+        pose,odom = packet.get('pose'),packet.get('odom_pose')
+        home,first,wheel = (arrival.get(k) for k in ('startPose','pose','odomPose'))
+        if not all(isinstance(v,(tuple,list)) and len(v)==3 and all(math.isfinite(x) for x in v)
+                   for v in (home,first,wheel,pose,odom)):
+            return
+        values = dict(routeId=route_id, time_ms=round(time.time()*1000),
+                      arrivalCm=round(100*math.dist(first[:2],home[:2]),2),
+                      settledCm=round(100*math.dist(pose[:2],home[:2]),2),
+                      settledDeg=round(math.degrees(abs(math.remainder(pose[2]-home[2], math.tau))),2),
+                      odomChangeCm=round(100*math.dist(wheel[:2],odom[:2]),2),
+                      odomChangeDeg=round(math.degrees(abs(math.remainder(odom[2]-wheel[2],math.tau))),2))
+        print('Waypoint settled ' + json.dumps(values),flush=True)
+
     def monitor(self, proc):
         try:
             for line in proc.stdout:
@@ -265,6 +289,12 @@ class RouteService:
                     if not self.state['running']:
                         self.occupancy = None
                         self.state.update(motion='stopped', velocity=[0, 0])
+                        if (self.settled_read and data.get('reason') == 'Returned to start'
+                                and type(data.get('returnTicket')) is int):
+                            timer = threading.Timer(4., self.settled_check,
+                                                    (self.state['routeId'],data['returnTicket']))
+                            timer.daemon = True
+                            timer.start()
                     elif 'occupancy' in data:
                         frame = data['occupancy']
                         self.occupancy = frame if isinstance(frame, dict) else None

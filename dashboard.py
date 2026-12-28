@@ -74,7 +74,7 @@ floor_frames = queue.Queue(maxsize=1)
 empty_floor = Edits()
 floor_edits = empty_floor
 pose_history = deque(maxlen=math.ceil(.6 / POSE_PERIOD))  # Preserve the LiDAR alignment window.
-routes = RouteService(ROOT, drive_lock)
+routes = RouteService(ROOT, drive_lock, lambda ticket: settled_sample(ticket))
 motor_link = MotorLink()
 trajectory_until = 0.
 voice = VoiceService(
@@ -135,6 +135,18 @@ def sample(key, maximum_age=3):
     if value is not None and time.monotonic() - stamp <= maximum_age:
         return sample_id, value
     return 0, None
+
+def settled_sample(ticket):
+    with lock:
+        if map_reset['pending'] or map_reset['ticket'] != ticket:
+            return None
+        _, pose = sample('map_pose', .45)
+        _, drive = sample('drive_status', .25)
+    now = time.time()*1000
+    if (pose and drive and drive.get('online') and drive.get('rpm') == [0,0]
+            and pose.get('wheels_online') and -30 <= now-(drive.get('rpm_stamp_ms') or 0) < 250
+            and all(-30 <= now-(pose.get(k) or 0) < 450 for k in ('pose_stamp_ms','odom_stamp_ms'))):
+        return pose
 
 def map_snapshot():
     with lock:
