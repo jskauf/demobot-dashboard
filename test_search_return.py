@@ -1,6 +1,7 @@
 import math
 import time
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 from dataclasses import replace
@@ -16,10 +17,14 @@ class SearchBot(Bot):
         self.velocity = -w*.57
         return 200, {'mine':True, 'armed':True}
 
+    @contextmanager
     def setup_search(self):
-        self.runner.request('a'*32)
-        self.start = TurnEnd(0., 99, [0,0,0], self.time, self.inputs()[0]['lidar'])
-        return patch('map_sweep.time', SimpleNamespace(time=lambda:self.time,monotonic=lambda:self.time,sleep=self.sleep))
+        # Start and renew the lease on the same clock, even on a freshly booted Pi.
+        clock = SimpleNamespace(time=lambda: self.time, monotonic=lambda: self.time, sleep=self.sleep)
+        with patch('map_sweep.time', clock):
+            self.runner.request('a'*32)
+            self.start = TurnEnd(0., 99, [0,0,0], self.time, self.inputs()[0]['lidar'])
+            yield
 
 
 class Turns(unittest.TestCase):
