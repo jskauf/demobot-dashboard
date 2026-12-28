@@ -1,5 +1,9 @@
 'use strict';
 
+// The inner point is a steering target. Only the outer radius and the
+// original heading tolerance determine whether a loop really completed.
+const returnGoal = Object.freeze({aim: .03, radius: .05, heading: Math.PI / 36, recheck: .07});
+
 // This script also runs as the map's planning worker.
 function createWaypointPlanner() {
   let map;
@@ -643,7 +647,7 @@ function createWaypointPlanner() {
         const dx = point[0] - request.pose[0], dy = point[1] - request.pose[1];
         const ux = Math.cos(request.pose[2]), uy = Math.sin(request.pose[2]);
         const along = dx * ux + dy * uy;
-        if (along > 0.02 && Math.hypot(dx, dy) <= 0.20 && Math.abs(dx * uy - dy * ux) <= 0.03) {
+        if (along > 0.02 && Math.hypot(dx, dy) <= 0.20 && Math.abs(dx * uy - dy * ux) <= returnGoal.aim) {
           const capture = [request.pose[0] + along * ux, request.pose[1] + along * uy];
           if (!blocker(capture, 0.03) && straightCorridor(request.pose, capture)) {
             legs.push([capture]);
@@ -936,7 +940,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let correction = false, check = '', correctionAngle = null;
   let straightLeg = false, pivotOrigin = null, planMessage = '', planError = '', guardMessage = '';
   let lastHealthyAt = 0, updatedAt = -Infinity, lastProgress = null, pausedProgress = null;
-  let aligningStart = false, recapturingStart = false, arrivalStamp = null, arrivalSince = 0;
+  let aligningStart = false, recapturingStart = false, arrival = null;
   let partial = null, partialStop = null;
   const progress = {driving: {amount: 0, elapsed: 0}, turning: {amount: 0, elapsed: 0}};
   let observation = 0, requestedObservation = -1, approvedObservation = -1;
@@ -998,7 +1002,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     exitWaitSince = null;
     aligningStart = recapturingStart = false;
     partialStop = null;
-    arrivalStamp = null;
+    arrival = null;
     if (!directOnly) for (const state of Object.values(progress)) resetProgress(state);
     if (!Number.isInteger(nextGoal) || nextGoal < 0 || nextGoal > goals.length || (nextGoal === goals.length && !loopToStart)) {
       throw new Error('Invalid next waypoint');
@@ -1071,7 +1075,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // Only continue a moving, direct Slow leg to the very same waypoint.
     // Never start from rest, turn a constrained exit, or cut a planned corner.
     if (prev?.waypoint!==nextGoal || !prev.odom || !straightLeg || !pivotOrigin ||
-        legs[0]?.length!==1 || (home ? distance(target,startPose)>.030001 : distance(target,goals[nextGoal])>1e-6) ||
+        legs[0]?.length!==1 || (home ? distance(target,startPose)>returnGoal.aim+1e-6 : distance(target,goals[nextGoal])>1e-6) ||
         usedDetail || !grid || (grid.id!==undefined && grid.id!==mapId) ||
         !Number.isSafeInteger(m.id) || tick-plannedAt>350 || tick-prev.at>150 ||
         !freshCorrectionData(false) || !pose.every(Number.isFinite) ||
@@ -1112,7 +1116,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       // Only steer toward the parking heading if that reduces the miss.
       const along=forwardDelta(pose,startPose);
       const side=(startPose[1]-pose[1])*Math.cos(pose[2])-(startPose[0]-pose[0])*Math.sin(pose[2]);
-      if (!(along>.02 && Math.abs(side)<=.03)) return null;
+      if (!(along>.02 && Math.abs(side)<=returnGoal.aim)) return null;
       v=Math.min(cap,Math.max(.22,along*1.9));
       w=homeHeading*side>0 ? -Math.sign(homeHeading)*Math.min(.075,1.7*Math.abs(homeHeading),v*.12/gain) : 0;
       target=robotPoint(along,0,pose);
@@ -1146,12 +1150,11 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     verifier.prepare(grid,true);
     return verifier.checkExit({pose,goals:[target],footprint:layout.footprint,radius,obstacles,remembered});
   }
-  function recheckStraight(candidate) {
+  function recheckStraight(candidate, target = legs[0]?.[0]) {
     if (directOnly || !straightLeg || legs[0]?.length !== 1 || !candidate?.free || !pose ||
         usedDetail || candidate.step < .0099 || !Number.isFinite(candidate.step) ||
         candidate.width * candidate.height > 640 * 640 ||
         candidate.free.length !== candidate.width * candidate.height) return false;
-    const target = legs[0][0];
     // Bound the synchronous sweep. Larger checks stay on the planner worker.
     if (distance(pose, target) / candidate.step > 256) return false;
     const radius = Math.max(...layout.footprint.map(p => Math.hypot(...p))) + .055;
@@ -1850,6 +1853,73 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       odom:matched ? m.odom_pose?.slice() : prev.odom};
     return cmd;
   }
+  function continueToCenter() {
+    // Only extend a verified, moving approach. Never start from rest, cut a
+    // corner or chase the center after passing the point of closest approach.
+    const prev = lastProgress, m = sensorData.mapping, drive = sensorData.drive;
+    if (prev?.mode !== 'driving' || prev.linearSign !== 1 || prev.arc || now()-prev.at > 150 ||
+        !straightLeg || !pivotOrigin || correction || exitRequired ||
+        legs[0]?.length !== 1 || distance(legs[0][0],startPose) > returnGoal.aim + 1e-6 ||
+        now()-plannedAt > 350 || !Number.isSafeInteger(m.id) || sensorData.ultrasonic_stop ||
+        prev.odom?.length !== 3 || m.odom_pose?.length !== 3 || !Number.isFinite(m.odom_stamp_ms) ||
+        m.odom_stamp_ms < prev.odomStamp || m.pose_stamp_ms < prev.poseStamp ||
+        Math.abs(m.odom_stamp_ms-m.pose_stamp_ms) > 50 ||
+        !(Math.abs(wallClock()-drive.rpm_stamp_ms) <= 250) ||
+        drive.rpm?.length !== 2 || !drive.rpm.every(v => v > 0 && v <= 6)) return false;
+    // A grid load must not trigger an early pivot. Only carry an already
+    // verified crawl through a short handoff, inside its braking reserve.
+    // Recheck every live hit and the new grid as soon as it arrives.
+    const approved = prev.center;
+    if (m.id !== mapId || awaitingReplan) {
+      if (!approved || now()-approved.at > 150 || m.id < mapId || m.id < approved.latest ||
+          (m.id !== mapId && approved.grid !== mapId) ||
+          distance(approved.odom,m.odom_pose) > .01) return false;
+      const drift = frameShift(approved,m.odom_pose);
+      if (drift.meters > .005 || drift.radians > .01) return false;
+    }
+    const along = forwardDelta(pose,startPose);
+    const lateral = Math.abs((startPose[1]-pose[1])*Math.cos(pose[2]) -
+                            (startPose[0]-pose[0])*Math.sin(pose[2]));
+    // Measured crawl-to-pivot coast is about 0.16 s at 4 RPM. Include the
+    // age of this pose, and never drive on past the closest point.
+    const speed = (drive.rpm[0]+drive.rpm[1])*Math.PI*layout.wheel_radius_m/60;
+    const coast = speed*(.16 + Math.max(0,wallClock()-m.pose_stamp_ms)/1000);
+    // The 3 cm disk marks where to start braking. Subtracting coast from
+    // that approach left too little room for the observed SLAM corrections.
+    if (!(along > coast && lateral <= returnGoal.aim)) return false;
+    const change = frameShift(prev,m.odom_pose);
+    return change.meters <= .01 && change.radians <= .03 &&
+      recheckStraight(grid,robotPoint(along,0,pose));
+  }
+
+  function settleReturn(inside) {
+    const {mapping:m,lidar,drive} = sensorData;
+    const tick = now();
+    arrival ??= {since:tick};
+    const stopped = drive.rpm?.length === 2 && drive.rpm.every(v => Math.abs(v) <= 1) &&
+      Math.abs(wallClock()-drive.rpm_stamp_ms) <= 250;
+    // Count observations, not 40 Hz controller ticks. The first observation
+    // after braking must be followed by a distinct scan and pose on the
+    // same side of the boundary. A single fluctuation never orders a turn.
+    if (!stopped || arrival.inside !== inside) {
+      arrival.inside = stopped ? inside : null;
+      arrival.pose = m.pose_stamp_ms;
+      arrival.scan = lidar.id;
+      arrival.stamp = lidar.stamp;
+      arrival.wheel = drive.rpm_stamp_ms;
+      arrival.at = tick;
+    }
+    if (tick-arrival.at >= 200 && stopped && m.pose_stamp_ms > arrival.pose &&
+        lidar.id > arrival.scan && lidar.stamp > arrival.stamp && drive.rpm_stamp_ms > arrival.wheel) {
+      arrival = null;
+      return true;
+    }
+    lastProgress = null;
+    guardMessage = inside ? 'Settling at start' : 'Confirming distance to start';
+    if (tick-arrival.since >= 1200) stopRoute('Route stopped · could not confirm return position');
+    return false;
+  }
+
   function decide(intent) {
     check = '';
     correctionAngle = null;
@@ -1871,6 +1941,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return null;
     }
     if (issue) {
+      arrival = null;
       if (!holdReason) {
         pausedProgress = !directOnly && issue === 'localization delayed' && lastProgress?.mode === 'driving' ?
           lastProgress : null;
@@ -1918,7 +1989,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (partial) {
       // Face the approach point, never the blocked target's final heading.
       aligningStart = recapturingStart = false;
-      arrivalStamp = null;
+      arrival = null;
       const stop = legs[0]?.at(-1);
       if (!stop || now()-plannedAt > 1200) {
         guardMessage = 'Holding · rechecking closest clear stop';
@@ -1946,33 +2017,33 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       partialStop = null;
     }
     const homeDistance = returning ? distance(pose, startPose) : Infinity;
-    const atStart = homeDistance <= 0.05;
+    const atStart = homeDistance <= returnGoal.radius;
     const headingError = returning ? angleDiff(startPose[2], pose[2]) : 0;
-    const headingReady = Math.abs(headingError) <= Math.PI / 36;
-    if (!partial && homeDistance <= (recapturingStart ? 0.035 : 0.05)) {
+    const headingReady = Math.abs(headingError) <= returnGoal.heading;
+    const closing = !partial && atStart && !headingReady && !aligningStart && !recapturingStart &&
+      homeDistance > returnGoal.aim && continueToCenter();
+    if (!partial && !closing && homeDistance <= (recapturingStart ? .035 : returnGoal.radius)) {
       aligningStart = true;
       recapturingStart = false;
     }
-    // A small pose fluctuation during a pivot shouldn't switch to steering at
-    // the center. Reacquire position if heading is ready or drift exceeds 7 cm.
-    if (aligningStart && (homeDistance > 0.07 || (!atStart && headingReady))) {
-      aligningStart = false;
-      recapturingStart = true;
-    }
     const destination = legs[0]?.at(-1);
-    if (!partial && returning && atStart && headingReady) {
-      const stamp = sensorData.mapping.pose_stamp_ms;
-      if (arrivalStamp === null) {
-        arrivalStamp = stamp;
-        arrivalSince = now();
-      }
-      if (stamp <= arrivalStamp || now() - arrivalSince < 200 || sensorData.drive?.rpm?.some(rpm => Math.abs(rpm) > 1)) {
-        guardMessage = 'Settling at start';
-        lastProgress = null;
-        return [0, 0];
+    const nearMiss = aligningStart && !atStart && homeDistance <= returnGoal.recheck;
+    if (!partial && returning && headingReady && (atStart || nearMiss)) {
+      if (!settleReturn(atStart)) return running ? [0,0] : null;
+      if (nearMiss) {
+        // Confirmed outside. Drop the old pivot grant before approaching again.
+        aligningStart = false;
+        recapturingStart = true;
+        invalidateRoute();
+        planRoute();
+        return [0,0];
       }
     } else {
-      arrivalStamp = null;
+      arrival = null;
+    }
+    if (aligningStart && homeDistance > returnGoal.recheck) {
+      aligningStart = false;
+      recapturingStart = true;
     }
     if (!partial && (returning ? atStart && headingReady : destination && distance(pose, destination) < (voiceMove ? .045 : .15))) {
       nextGoal++;
@@ -2005,7 +2076,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     const corner = legs[0].find((point, i, leg) => distance(pose, point) > 0.065 || i === leg.length - 1);
     if (!corner) { guardMessage = 'Holding · route has no next point'; return [0, 0]; }
-    const angle = aligningStart ? headingError : angleDiff(Math.atan2(corner[1] - pose[1], corner[0] - pose[0]), pose[2]);
+    const angle = closing ? 0 : aligningStart ? headingError : angleDiff(Math.atan2(corner[1] - pose[1], corner[0] - pose[0]), pose[2]);
     const turn = aligningStart || Math.abs(angle) > (straightLeg ? 0.05 : 0.30);
     if (correction) {
       // This is never an unrestricted pivot grant. Freshly validate the
@@ -2102,6 +2173,15 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     guardMessage = '';
     const steering = -Math.sign(angle) * Math.min(0.64, Math.max(0.19, Math.abs(angle) * 1.25));
     const speedRatio = [1, 2, 5][routeLevel] ?? 1;
+    if (closing) {
+      check = 'verified approach to start';
+      const m = sensorData.mapping;
+      const verified = m.id === mapId && !awaitingReplan ?
+        {at:now(),pose:pose.slice(),odom:m.odom_pose.slice(),grid:mapId} : lastProgress.center;
+      const command = checkedMotion(.22 / speedRatio, 0);
+      if (command) lastProgress.center = {...verified,latest:m.id};
+      return command;
+    }
     if (turn) return checkedMotion(0, steering / speedRatio);
     if (exit) {
       exitWaitSince = null;

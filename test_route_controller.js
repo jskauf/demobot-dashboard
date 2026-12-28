@@ -15,13 +15,13 @@ function fixture(goal = [1, 0], home = null, initialPose = [0, 0, 0]) {
     requestPlan: next => { request = next; },
     now: () => time, wallClock: () => time,
   });
-  function observe({pose = [0, 0, 0], stamp = time, received = time, hit, estop = false, mapId = revision, odom, sample} = {}) {
+  function observe({pose = [0, 0, 0], stamp = time, received = time, hit, estop = false, mapId = revision, odom, sample, rpm, rpmStamp = time, scanId} = {}) {
     const points = Array.from({length: 32}, (_, i) => [i - 16, 4]);
     if (hit) points.push(hit);
     controller.update({
-      clock_ms: time, drive: {armed: true, online: true, level: 0, estop}, ros: {online: true},
+      clock_ms: time, drive: {armed: true, online: true, level: 0, estop, rpm, rpm_stamp_ms: rpmStamp}, ros: {online: true},
       mapping: {id: mapId, pose, odom_pose: odom, odom_stamp_ms: stamp, wheel_sample_id: sample, pose_stamp_ms: stamp, pose_received_ms: received, wheels_online: true},
-      lidar: {id: ++scan, stamp: time / 1000, points},
+      lidar: {id: scanId ?? ++scan, stamp: time / 1000, points},
     }, layout);
   }
   function grid(block, origin = [-2, -2, 0]) {
@@ -200,6 +200,8 @@ test('recorded final approach travels through the acceptance disk and then align
     f.controller.command(); assert(f.controller.status().running);
   }
   f.advance(250); f.observe({pose:[.046,-.044,-1.36], rpm:[0,0]}); f.answerIfRequested();
+  assert.deepEqual(f.controller.command(), [0,0]);
+  f.advance(210); f.observe({pose:[.046,-.044,-1.36], rpm:[0,0]}); f.answerIfRequested();
   assert.equal(f.controller.command(), null);
   assert.equal(f.controller.status().reason, 'Returned to start');
 });
@@ -534,4 +536,158 @@ test('losing a verified exit stops instead of turning on expired side readings',
   }
   assert.equal(f.controller.status().running,false);
   assert.match(f.controller.status().reason,/no verified straight exit/);
+});
+
+// The controller consumes new samples at 40 Hz while the sensor clocks
+// advance independently. Keep all synthetic positions in the same map frame.
+function arrivalFixture({side=0, heading=2.83, from=.056}={}) {
+  const home = [0,0,heading];
+  const f = fixture([1,1],home,[-from,side,0]);
+  function tick(x, yaw, extra={}) {
+    const {ms=25, ...data}=extra;
+    f.advance(ms);
+    const pose=[x,side,yaw];
+    f.observe({pose,odom:pose,rpm:[4,4],mapId:1,...data});
+    f.answerIfRequested();
+    return f.controller.command();
+  }
+  return {...f,tick,heading};
+}
+
+test('use the inner target on the verified final straight, with braking allowance and no extra distance command',()=>{
+  for(const side of [0,.012,-.012,.025]) {
+    const f=arrivalFixture({side});
+    assert.ok(f.tick(-.056,0)[0]>0);
+    let x=-.056, cmd;
+    while (x<0) {
+      x+=.001;
+      cmd=f.tick(x,0);
+      if (cmd[0]===0) break;
+      assert.ok(cmd[0]>0);
+      if(Math.hypot(x,side)<=.05) assert.equal(cmd[1],0);
+    }
+    assert.ok(cmd[1]<0);
+    const afterCoast=Math.hypot(x+.006,side);
+    // On an oblique approach the planner can run out of straight corridor
+    // just before 3 cm. The predicted stop must still be in the inner disk.
+    assert.ok((Math.hypot(x,side)<=.03001 || -x<=.02) && x<-.006);
+    assert.ok(afterCoast<.03 && afterCoast>=.022,JSON.stringify({side,x,afterCoast}));
+  }
+});
+
+test('do not extend a return past its closest point, on a lateral miss, from rest or with unusable feedback',()=>{
+  for(const [side,x,extra] of [[0,.049,{}],[.033,-.035,{}],[0,-.049,{rpm:[0,0]}],
+      [0,-.049,{rpmStamp:9000}],[0,-.049,{odom:null}],[0,-.049,{mapId:2}]]) {
+    const f=arrivalFixture({side});
+    f.tick(-.056,0);
+    assert.equal(f.tick(x,0,extra)[0],0);
+  }
+  const f=arrivalFixture({heading:.04});
+  f.tick(-.056,0);
+  assert.deepEqual(f.tick(-.049,0),[0,0]);
+});
+
+test('a live hit, a changed grid, stale localization and E-stop override the inner approach',()=>{
+  for (const issue of [{hit:[0,.28]},{stamp:9320},{estop:true},{grid:true}]) {
+    const f=arrivalFixture();
+    f.tick(-.056,0);
+    assert.ok(f.tick(-.049,0)[0]>0);
+    if (issue.grid) f.grid([.24,0]);
+    const cmd=f.tick(-.048,0,{...issue,mapId:issue.grid ? 2 : 1});
+    assert.ok(!cmd || !cmd.some(Boolean));
+  }
+});
+
+function nearlyAligned() {
+  const f=arrivalFixture({heading:.19,from:.029});
+  assert.ok(f.tick(-.029,0,{rpm:[0,0]})[1]<0);
+  return f;
+}
+test('a temporary 6 cm estimate while aligning does not request a second turn',()=>{
+  const f=nearlyAligned();
+  for(const x of [-.061,-.062,-.049,-.039]) {
+    assert.deepEqual(f.tick(x,.15,{rpm:[0,0],ms:100}),[0,0]);
+  }
+  assert.equal(f.tick(-.038,.15,{rpm:[0,0],ms:110}),null);
+  assert.equal(f.controller.status().reason,'Returned to start');
+});
+test('a real miss requires a new plan and never succeeds on the 7 cm recheck band',()=>{
+  const f=nearlyAligned();
+  assert.deepEqual(f.tick(-.061,.15,{rpm:[-2,2]}),[0,0]);
+  for(let n=0;n<3;n++) {
+    assert.deepEqual(f.tick(-.061,.15,{rpm:[0,0],ms:108}),[0,0]);
+  }
+  assert.equal(f.controller.status().legs.length,0);
+  assert.ok(f.controller.status().running);
+  assert.ok(f.tick(-.061,.15,{rpm:[0,0]}).some(Boolean));
+});
+test('a repeated scan, pose or wheel stamp cannot confirm arrival and unstable evidence times out',()=>{
+  for (const freeze of ['scanId','stamp','rpmStamp']) {
+    const f=nearlyAligned(), prior=f.clock()+25;
+    const obs={rpm:[0,0],[freeze]:freeze==='scanId'?111:prior};
+    assert.deepEqual(f.tick(-.035,.15,obs),[0,0]);
+    assert.deepEqual(f.tick(-.035,.15,{...obs,ms:210}),[0,0]);
+    assert.equal(f.tick(-.035,.15,{rpm:[0,0],scanId:114}),null);
+    assert.equal(f.controller.status().reason,'Returned to start');
+  }
+  const f=nearlyAligned();
+  for(let i=0;i<14 && f.controller.status().running;i++)
+    f.tick(i%2?-.049:-.051,.15,{rpm:[0,0],ms:100});
+  assert.match(f.controller.status().reason,/could not confirm/);
+});
+test('a short map handoff cannot trigger a second pivot or renew an expired crawl',()=>{
+  const f=arrivalFixture();
+  f.tick(-.056,0);
+  assert.ok(f.tick(-.048,0)[0]>0);
+  assert.ok(f.tick(-.047,0,{mapId:2})[0]>0);
+  assert.ok(f.tick(-.046,0,{mapId:2})[0]>0);
+  assert.equal(f.tick(-.045,0,{mapId:2,ms:120})[0],0);
+  const g=arrivalFixture();
+  g.tick(-.056,0);
+  g.tick(-.048,0);
+  assert.deepEqual(g.tick(-.047,0,{mapId:2,hit:[0,.28]}),[0,0]);
+});
+
+test('recorded final turns finish once across 100–200 ms wheel delays',()=>{
+  // Local coordinates. Apply recorded map corrections at their measured
+  // turn angles, integrating fresh wheel responses after the new decision.
+  const cases = [
+    {entry:[.030546,.039125,-2.27038], heading:.56320, updates:[
+      [.30,-.00901,.00423,-.001], [2.00,-.00350,.00360,-.01236],
+      [2.15,-.00174,.01885,.00223], [2.732,-.00284,-.00128,.00213]]},
+    {entry:[.043530,.024457,-3.09419],heading:-2.02321,updates:[
+      [.38,-.00015,.00234,-.00661],[.84,-.01252,.00308,-.01738]]}
+  ];
+  for (const {entry,heading,updates} of cases) for (const delay of [4,6,8]) {
+    const home=[0,0,heading], h=entry[2];
+    let pose=[entry[0]-.006*Math.cos(h),entry[1]-.006*Math.sin(h),h];
+    let odom=pose.slice();
+    const f=fixture([1,1],home,pose);
+    const queue=Array.from({length:delay},()=>[4,4]);
+    let change=0,pivot=false,rpm=[4,4];
+    for(let step=0;step<600;step++){
+      f.advance(25);
+      f.observe({pose,odom,rpm,mapId:1,scanId:2+Math.floor(step/4)});
+      f.answerIfRequested();
+      const cmd=f.controller.command();
+      if(!cmd)break;
+      const [v,w]=cmd;
+      if(v===0 && w!==0) pivot=true;
+      if(pivot) assert.ok(v===0 && w<=0,'no reverse pivot or second approach');
+      queue.push([v+.6*w,v-.6*w].map(n=>Math.round(n*20)));
+      rpm=queue.shift();
+      const k=.025*Math.PI*layout.wheel_radius_m/60;
+      const ds=(rpm[0]+rpm[1])*k,dh=2*(rpm[1]-rpm[0])*k/layout.wheel_track_m;
+      const move=([x,y,a])=>[x+ds*Math.cos(a+dh/2),y+ds*Math.sin(a+dh/2),a+dh];
+      pose=move(pose);
+      odom=move(odom);
+      while(change<updates.length && odom[2]-h>=updates[change][0]) {
+        const correction=updates[change++];
+        pose=pose.map((n,i)=>n+correction[i+1]);
+      }
+    }
+    assert.equal(change,updates.length);
+    assert.equal(f.controller.status().reason,'Returned to start');
+    assert.ok(pivot && Math.hypot(...pose.slice(0,2))<=.05 && Math.abs(heading-pose[2])<=Math.PI/36);
+  }
 });
