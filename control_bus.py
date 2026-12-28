@@ -116,8 +116,15 @@ class Channel(socketserver.BaseRequestHandler):
         try:
             while True:
                 meta, body = read_packet(sock, time.monotonic()+120, 2_000_000)
+                trace = meta.get('profile') is True and meta.get('op') in ('snapshot', 'command')
+                if trace:
+                    received = time.monotonic_ns()
                 response, data = self.server.dispatch(meta, body)
                 sock.settimeout(1.5)
+                if trace:
+                    # Local timestamps only. No user- or client-supplied
+                    # timing data participates in authorization or expiry.
+                    response = dict(response, received_us=received//1000, ready_us=time.monotonic_ns()//1000)
                 send_packet(sock, response, data)
         except (OSError, EOFError, ValueError, TypeError, KeyError, struct.error):
             return

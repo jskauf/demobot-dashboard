@@ -9,7 +9,7 @@ const runtimeInitMs = Math.round(process.uptime()*1000);
 
 // In production all transfers are local IPC. Separate sockets keep grid
 // delivery off the control channel. No HTTP retry if a local request fails.
-const {RouteLink} = require('./route_link.js');
+const {RouteLink,monoUs} = require('./route_link.js');
 const controlPath = process.env.BOTBOX_CONTROL_SOCKET;
 const link = controlPath && new RouteLink(controlPath);
 const auxiliary = controlPath && new RouteLink(controlPath);
@@ -19,10 +19,10 @@ if (dashboard.protocol !== 'http:' || dashboard.hostname !== '127.0.0.1') {
   throw new Error('Waypoint executor requires the loopback dashboard');
 }
 
-async function readJSON(path, timeout = 500) {
+async function readJSON(path, timeout = 500, stamps) {
   if (link) {
     if (path === '/api/layout') return new RouteLink(controlPath).call('layout', {}, timeout);
-    if (path === '/api/telemetry') return link.call('snapshot', {}, timeout);
+    if (path === '/api/telemetry') return link.call('snapshot', {}, timeout, stamps);
     throw Error('Unknown control operation');
   }
   // The local server writes HTTP/1.1 headers and body separately. Closing
@@ -230,6 +230,8 @@ function run() {
   let occupancyKey;
   let inFlight = Promise.resolve();
   let previousTick = null, gridLoadMs = null;
+  let lastOutput, planSent, planTiming;
+  const gridTiming = {};
   const trace = createRouteTrace();
 
   function publish(state) {
@@ -256,11 +258,11 @@ function run() {
     }), running, reason};
   }
 
-  async function send(v, w) {
+  async function send(v, w, stamps) {
     let result;
     if (link) {
       result = await link.call('command', {token:route.routeToken, id:route.id, v, w,
-        time_ms:Date.now(), ticket:resetTicket, level:route.level}, 650);
+        time_ms:Date.now(), ticket:resetTicket, level:route.level}, 650, stamps);
     } else {
       const response = await fetch(new URL('/api/drive/cmd', dashboard), {
         method: 'POST',
@@ -317,6 +319,8 @@ function run() {
   function requestGrid() {
     if (loadingGrid || !latest?.mapping?.id || latest.mapping.id === gridId) return;
     loadingGrid = true;
+    gridTiming.gridRequestedId=latest.mapping.id;
+    gridTiming.gridRequestedUs=monoUs();
     if (gridMismatchAt === null) gridMismatchAt = performance.now();
     planner.postMessage({type:'grid', request:{id:latest.mapping.id, ticket:resetTicket, instance:route.instance}});
   }
@@ -338,6 +342,7 @@ function run() {
       timing.gridCacheHit = message.gridCacheHit;
       timing.gridBuildMs = message.gridBuildMs;
       gridId = message.id;
+      gridTiming.gridAcceptedUs=monoUs();
       gridMismatchAt = null;
       controller.setGridId(gridId, message.grid);
     } else {
@@ -346,7 +351,9 @@ function run() {
         void finish(issue);
         return;
       }
-      controller.acceptPlan(message.result);
+      if (controller.acceptPlan(message.result)) {
+        planTiming={planRequestedUs:planSent,planAcceptedUs:monoUs(),planGridId:message.result.mapId};
+      }
     }
   });
   planner.on('error', error => void finish('Planner unavailable · ' + error.message));
@@ -359,10 +366,12 @@ function run() {
     const tickMs = previousTick === null ? null : Math.round(started-previousTick);
     previousTick = started;
     let readMs = null;
+    const stamps = {tickStartUs:monoUs(),...lastOutput};
     try {
       let issue = '';
       try {
-        latest = await readJSON('/api/telemetry', 260);
+        latest = await readJSON('/api/telemetry', 260, stamps);
+        stamps.snapshotResumeUs=monoUs();
         readMs = Math.round(performance.now()-started);
         if (finishing !== null) return;
         if (!latest.drive?.online || !latest.drive.armed || latest.drive.estop || latest.drive.fault ||
@@ -409,22 +418,27 @@ function run() {
         return;
       }
       const decided = performance.now();
-      const cycle = {tickMs, readMs, decisionMs:Math.round(decided-started), gridId, gridLoadMs,
+      const cycle = {...stamps,...gridTiming,...planTiming,tickMs, readMs, decisionMs:Math.round(decided-started), gridId, gridLoadMs,
         gridWaitMs:gridMismatchAt === null ? 0 : Math.round(decided-gridMismatchAt)};
       if (command.some(Boolean) || lastDrive?.some(Boolean)) {
         if (route.voiceMove && command.some(Boolean)) lastVoiceMotion = Date.now();
         lastDrive = command;
-        inFlight = send(...command);
+        inFlight = send(...command,cycle);
         const reply = await inFlight;
+        cycle.commandResumeUs=monoUs();
         if (link && reply.timing) Object.assign(cycle, reply.timing);
         if (command.some(Boolean)) timing.startToMotionMs ??= Date.now()-route.startedMs;
       }
       if (finishing === null) {
         const motion = command[0] ? 'driving' : command[1] ? 'turning' : 'holding';
         const reason = issue ? 'Holding · ' + issue : state.reason;
+        const beforeTrace=monoUs();
         trace.sample(latest, state, {...timing, ...cycle, sendMs:Math.round(performance.now()-decided),
           motion, reason, velocity:command});
+        const beforePublish=monoUs();
         publish({...state, reason, motion, velocity: command, rpm: latest?.drive?.rpm || null});
+        const done=monoUs();
+        lastOutput={previousTraceUs:beforePublish-beforeTrace,previousPublishUs:done-beforePublish,previousEndUs:done};
       }
     } catch (error) {
       void finish('Route stopped · ' + error.message);
@@ -449,7 +463,10 @@ function run() {
           !Number.isSafeInteger(resetTicket) || resetTicket < 0) throw new Error('Map pose unavailable');
       controller = createRouteController({
         now: () => performance.now(), wallClock: () => Date.now(),
-        requestPlan: request => planner.postMessage({type: 'plan', request}),
+        requestPlan: request => {
+          planSent=monoUs();
+          planner.postMessage({type: 'plan', request});
+        },
       });
       controller.update(latest, geometry);
       controller.start({...route,priorHits:previousReturns(latest)});

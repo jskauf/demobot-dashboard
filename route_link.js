@@ -3,6 +3,9 @@
 // One ordered exchange on each private channel. A timeout discards the socket,
 // never resend a command whose acceptance is unknown.
 const net = require('node:net');
+// Microseconds avoid loss of integer precision in long-running traces.
+// Subtract durations only. The two processes may use different epochs.
+const monoUs = () => Number(process.hrtime.bigint()/1000n);
 
 class RouteLink {
   constructor(path) {
@@ -11,9 +14,10 @@ class RouteLink {
     this.pending = false;
   }
 
-  call(op, params, timeout) {
+  call(op, params, timeout, stamps) {
     if (this.pending) return Promise.reject(Error('Concurrent control request'));
-    const packet = Buffer.from(JSON.stringify({op, ...params}));
+    if (stamps) stamps[op+'EnqueuedUs']=monoUs();
+    const packet = Buffer.from(JSON.stringify({op, ...params, profile:stamps ? true : undefined}));
     const request = Buffer.alloc(8 + packet.length);
     request.writeUInt32BE(packet.length);
     packet.copy(request, 8);
@@ -52,11 +56,20 @@ class RouteLink {
         if (size < expected) return;
         if (size !== expected) return fail(Error('Unexpected control data'));
         try {
+          if (stamps) stamps[op+'ReplyUs']=monoUs();
           const data = parts.length === 1 ? parts[0] : Buffer.concat(parts);
           const header = JSON.parse(data.subarray(8, 8+headerSize));
           const body = data.subarray(8+headerSize);
           if (header.status !== 200) throw Error(header.error || 'Controller rejected request');
           const value = op === 'grid' ? body : JSON.parse(body);
+          if (stamps) {
+            stamps[op+'ReceivedUs']=header.received_us;
+            stamps[op+'ReadyUs']=header.ready_us;
+            if (Number.isSafeInteger(header.received_us) && Number.isSafeInteger(header.ready_us)) {
+              const service=header.ready_us-header.received_us;
+              stamps[op+'OutsideUs']=stamps[op+'ReplyUs']-stamps[op+'WriteUs']-service;
+            }
+          }
           finish();
           resolve(value);
         } catch (error) { fail(error); }
@@ -64,8 +77,9 @@ class RouteLink {
       if (!socket) conn.on('error', () => conn.destroy());
       conn.once('close', fail);
       conn.on('data', read);
+      if (stamps) stamps[op+'WriteUs']=monoUs();
       conn.write(request);
     });
   }
 }
-module.exports = {RouteLink};
+module.exports = {RouteLink,monoUs};

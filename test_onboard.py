@@ -66,6 +66,37 @@ class LocalRunner(fixture.Startup):
         self.commands.append((command['v'],command['w']))
         return 200,dict(self.drive(),mine=True)
 
+    def test_route_trace_separates_supervisor_delay_from_motor_timing(self):
+        # Exercise the real Node runner, private socket and Python dispatcher.
+        forward=self.forward
+        def delayed(command,token):
+            time.sleep(.012)
+            return forward(command,token)
+        self.d.forward_motion=delayed
+        self.start()
+        self.wait_for(lambda:len(self.commands)>=3)
+        self.shutdown()
+        path=Path.home()/'.cache'/'demobot-routes'/'route-0.jsonl'
+        raw=path.read_text()
+        self.assertNotIn('sim-',raw)
+        rows=[json.loads(s)[0] for s in raw.splitlines()]
+        r=next(row for row in rows if row.get('motion')=='driving' and 'previousEndUs' in row)
+        for fields in ('tickStartUs snapshotEnqueuedUs snapshotWriteUs snapshotReplyUs snapshotResumeUs '
+                       'commandEnqueuedUs commandWriteUs commandReplyUs commandResumeUs',
+                       'snapshotReceivedUs snapshotReadyUs commandReceivedUs commandQueuedUs '
+                       'commandLockedUs commandValidatedUs commandAckUs commandReadyUs'):
+            stamps=[r[k] for k in fields.split()]
+            self.assertEqual(stamps,sorted(stamps))
+        for op in ('snapshot','command'):
+            self.assertEqual(r[op+'OutsideUs']+r[op+'ReadyUs']-r[op+'ReceivedUs'],
+                             r[op+'ReplyUs']-r[op+'WriteUs'])
+            self.assertGreaterEqual(r[op+'OutsideUs'],0)
+        self.assertGreaterEqual(r['commandAckUs']-r['commandValidatedUs'],11000)
+        self.assertLessEqual(r['planRequestedUs'],r['planAcceptedUs'])
+        self.assertLessEqual(r['gridRequestedUs'],r['gridAcceptedUs'])
+        self.assertEqual(r['planGridId'],r['requestedMapId'])
+        self.assertLessEqual(r['previousEndUs'],r['tickStartUs'])
+
     def test_stop_during_delayed_reply(self):
         entered=threading.Event()
         release=threading.Event()

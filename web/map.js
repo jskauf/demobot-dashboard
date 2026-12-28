@@ -1415,6 +1415,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     planMessage = planError || (loopToStart && nextGoal === goals.length ? 'Returning to start' : 'Navigating to waypoint ' + (nextGoal + 1) + ' of ' + goals.length);
     if (data.adjusted?.length) planMessage += ' · ' + data.adjusted.join(' · ');
     if (data.pendingReturn) planMessage += ' · ' + data.pendingReturn;
+    return true;
   }
   function sensingIssue() {
     const age = now() - updatedAt;

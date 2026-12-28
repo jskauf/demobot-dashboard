@@ -28,7 +28,8 @@ def command(d, request):
     moving = bool(v or w)
     queued = time.monotonic_ns()
     with d.drive_lock:
-        wait = round((time.monotonic_ns()-queued)/1e6,3)
+        locked = time.monotonic_ns()
+        wait = round((locked-queued)/1e6,3)
         if not d.routes.valid_command(token,source,moving):
             return reject('The onboard route has ended')
         if moving:
@@ -43,11 +44,16 @@ def command(d, request):
                     or request.get('level') != d.routes.state.get('level')
                     or drive.get('web_arm_session') != d.routes.arm_session):
                 return reject('Drive authorization changed')
+        validated = time.monotonic_ns()
         code,reply = d.forward_motion(dict(id=source,pin=d.routes.pin,v=v,w=w),token)
+        acknowledged = time.monotonic_ns()
         if code != 200:
             return reject(reply.get('error','Drive command rejected'),code)
         state = {k:reply.get(k) for k in ('armed','online','mine','fault','estop')}
         state['timing'] = dict(d.motor_link.timing,lockWaitMs=wait)
+        if request.get('profile') is True:
+            state['timing'].update(commandQueuedUs=queued//1000,commandLockedUs=locked//1000,
+                                   commandValidatedUs=validated//1000,commandAckUs=acknowledged//1000)
     return result(200,state)
 
 def dispatcher(d, options):
