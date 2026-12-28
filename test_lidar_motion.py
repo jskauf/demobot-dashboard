@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
-from lidar_motion import deskew, motion_window
+from lidar_motion import deskew, motion_window, midpoint_odom
 from lidar_rates import MappingSweeps
 from test_control_timing import method
 
@@ -82,6 +82,16 @@ class Motion(unittest.TestCase):
         history[3]=(4,dict(saved[1],wheels_online=False))
         self.assertIsNone(result())
 
+    def test_midpoint_requires_continuous_bracketing_odometry(self):
+        a,b=(-20,0,0,math.pi-.01),(20,.004,0,-math.pi+.01)
+        x,y,yaw=midpoint_odom([a,b])
+        self.assertAlmostEqual(x,.002)
+        self.assertAlmostEqual(y,0)
+        self.assertAlmostEqual(yaw,math.pi)
+        for rows in ([],[a],[b],[b,a],[a,(85,0,0,math.pi)],
+                     [a,(20,.2,0,math.pi)],[a,(20,0,0,0)],[a,(20,math.nan,0,0)]):
+            self.assertIsNone(midpoint_odom(rows))
+
     def test_only_ros_bridge_receives_motion_window(self):
         import dashboard as d
         s=scan()
@@ -90,10 +100,15 @@ class Motion(unittest.TestCase):
         with patch.object(d,'pose_history',history),patch.object(d,'samples',{}), \
                 patch.object(d,'map_reset',dict(ticket=4,pending=False,error=None)):
             d.record('lidar',s)
-            self.assertNotIn('slots',d.telemetry()['lidar'])
+            d.record('map_pose',history[-1][1])
+            packet=d.telemetry()['lidar']
+            self.assertNotIn('slots',packet)
+            self.assertEqual(packet['scan_ticket'],4)
+            self.assertAlmostEqual(abs(packet['scan_odom'][2]),math.pi)
             self.assertNotIn('motion',d.telemetry(compact=True)['lidar'])
             self.assertIsNotNone(deskew(d.telemetry(sensor_bridge=True)['lidar'],MOUNT))
             d.map_reset['pending']=True
+            self.assertNotIn('scan_odom',d.telemetry()['lidar'])
             self.assertNotIn('motion',d.telemetry(sensor_bridge=True)['lidar'])
 
     def publish(self, packet, now=1.08, **kw):

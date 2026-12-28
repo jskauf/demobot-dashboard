@@ -1,7 +1,7 @@
 """Express one rotating LiDAR sweep in the scanner frame at its midpoint.
 
-Only the ROS mapping input uses these points. The sensor and collision paths
-always retain the measured bearings, distances and acquisition timestamp.
+Only the ROS mapping input changes individual rays. Navigation and display
+share the acquisition midpoint. Collision checks retain the raw returns.
 """
 from bisect import bisect_right
 import math
@@ -34,6 +34,21 @@ def _at(rows, times, t):
     u = (t-a[0])/(b[0]-a[0])
     return (a[1]+u*(b[1]-a[1]), a[2]+u*(b[2]-a[2]),
             a[3]+u*math.remainder(b[3]-a[3],math.tau))
+
+
+def midpoint_odom(rows):
+    """Bracket the sweep in one continuous wheel history. Never extrapolate."""
+    for a,b in zip(rows,rows[1:]):
+        if not a[0] <= 0 <= b[0]:
+            continue
+        dt = b[0]-a[0]
+        if (not 0 < dt <= 60 or any(len(r) != 4 or
+                not all(math.isfinite(x) for x in r) for r in (a,b))
+                or math.hypot(b[1]-a[1],b[2]-a[2]) > .001*dt
+                or abs(math.remainder(b[3]-a[3],math.tau)) > .004*dt):
+            return None
+        return _at((a,b),(a[0],b[0]),0.)
+    return None
 
 
 def deskew(scan, mount):

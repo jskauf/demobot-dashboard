@@ -778,10 +778,31 @@ function navigationView(data, current) {
   return {obstacles:current,remembered:[]};
 }
 
+// Hold measured rays fixed in odometry across controller ticks, including
+// during a turn. A real change of map transform still moves the whole scan.
+function scanOdom(data) {
+  const l=data.lidar, m=data.mapping, at=l?.scan_odom, current=m?.odom_pose;
+  const dt=m?.odom_stamp_ms-l?.stamp*1000;
+  if (!at || l.timed!==true || !m?.wheels_online || m.reset?.pending ||
+      !Number.isSafeInteger(l.scan_ticket) || l.scan_ticket!==m.reset?.ticket ||
+      !Array.isArray(at) || at.length!==3 || !at.every(Number.isFinite) ||
+      !Array.isArray(current) || current.length!==3 || !current.every(Number.isFinite) ||
+      m.pose_stamp_ms!==m.odom_stamp_ms || !(dt>=0 && dt<=300) ||
+      distance(at,current)>.001*dt+.005 || Math.abs(angleDiff(at[2],current[2]))>.004*dt+.01)
+    return null;
+  return at;
+}
+function scanMapPose(data,pose) {
+  const at=pose && scanOdom(data);
+  if (!at) return pose;
+  const [x,y,h]=data.mapping.odom_pose, rot=pose[2]-h, c=Math.cos(rot), s=Math.sin(rot);
+  return [pose[0]+c*(at[0]-x)-s*(at[1]-y),pose[1]+s*(at[0]-x)+c*(at[1]-y),rot+at[2]];
+}
 function projectScan(data, layout, pose) {
   const scan = [], bodyHits = [], obstacles = [];
   const polar = [];
   const lidar = layout.lidar;
+  const measured = scanMapPose(data,pose);
   for (const [angle, range] of data.lidar?.points || []) {
     if (range < 0.12 || lidar.wheel_masks_deg.some(([a, b]) => angle >= a && angle <= b))
       continue;
@@ -798,7 +819,7 @@ function projectScan(data, layout, pose) {
     scan.push([x, y]);
     polar.push([angle, range]);
     if (range <= 6) bodyHits.push([x, y]);
-    if (pose && range < 2.5) obstacles.push([...robotPoint(x, y, pose), 0, 'LiDAR']);
+    if (measured && range < 2.5) obstacles.push([...robotPoint(x, y, measured), 0, 'LiDAR']);
   }
   floorObstacles(data,pose,obstacles);
   return {scan, polar, bodyHits, obstacles};
@@ -1139,7 +1160,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const memory=[];
     for (const hit of detourHits.values()) if (hit.expires>tick) memory.push(hit.point);
     verifier.prepare(grid,true);
-    if (!verifier.arcClear(pose,target,radius,bodyHits.map(([x,y])=>robotPoint(x,y,pose)),memory)) return null;
+    const raw=bodyHits.map(([x,y])=>robotPoint(x,y,pose));
+    if (!verifier.arcClear(pose,target,radius,raw.concat(obstacles),memory)) return null;
     const verified=matched ? {at:tick,pose:pose.slice(),odom:m.odom_pose.slice()} : arc.verified;
     return {v,w,anchor,verified,latest:m.id,grid:mapId,returnLine};
   }
@@ -2221,7 +2243,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       // Retain close returns briefly as the robot turns through the LiDAR's blind sectors.
       if (!turn) {
         for (const hit of near) {
-          const point = robotPoint(...hit, pose);
+          const point = robotPoint(...hit, scanMapPose(sensorData,pose));
           const key = point.map(value => Math.round(value / 0.08)).join(',');
           const inflated = [...point, Math.max(forwardLimit, Math.hypot(...hit) + 0.03)];
           if (!voiceMove) inflated.push('LiDAR');
@@ -2503,7 +2525,7 @@ function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
     const id = data.lidar?.id;
     if (points.length && stamp > lastScan && clock - stamp <= 250 &&
         (id == null || lastId == null || id > lastId)) {
-      const at = scanPose(stamp);
+      const at = scanOdom(data) ?? scanPose(stamp);
       if (at) {
         addScan(points, mount, at, stamp);
         lastId = id;

@@ -15,6 +15,36 @@ function frame(id,distance=4,position=zero){
       odom_stamp_ms:ms,pose_received_ms:ms+12,pose:position,odom_pose:position}};
 }
 const read=d=>projectScan(d,layout,d.mapping.pose).obstacles;
+test('one timed sweep stays fixed across turn ticks and follows real map corrections',()=>{
+  const d=frame(10,1), at=d.mapping.pose_stamp_ms;
+  Object.assign(d.lidar,{timed:true,scan_odom:[0,0,0],scan_ticket:5});
+  const before=projectScan(d,layout,d.mapping.pose);
+  for(const sign of [-1,1]){
+    const o=[.005,.002,sign*.04];
+    Object.assign(d.mapping,{pose:o,odom_pose:o,pose_stamp_ms:at+80,odom_stamp_ms:at+80});
+    const after=projectScan(d,layout,o);
+    assert.deepEqual(after.bodyHits,before.bodyHits);
+    assert.deepEqual(after.scan,before.scan);
+    assert.deepEqual(after.obstacles,before.obstacles);
+    const rot=.11, c=Math.cos(rot),s=Math.sin(rot);
+    d.mapping.pose=[.02+c*o[0]-s*o[1],.01+s*o[0]+c*o[1],rot+o[2]];
+    const [x,y]=before.obstacles[0], [u,v]=read(d)[0];
+    assert.ok(Math.hypot(u-(.02+c*x-s*y),v-(.01+s*x+c*y))<1e-9);
+  }
+});
+test('a different reset, impossible motion or missing history falls back to raw returns',()=>{
+  const d=frame(10,1,[.006,0,.04]);
+  d.mapping.pose_stamp_ms+=80;
+  d.mapping.odom_stamp_ms+=80;
+  const raw=read(d);
+  for(const bad of [{scan_odom:null},{scan_odom:[2,0,0]},{scan_ticket:6},{timed:false}]){
+    Object.assign(d.lidar,{timed:true,scan_odom:[0,0,0],scan_ticket:5},bad);
+    assert.deepEqual(read(d),raw);
+  }
+  d.lidar.timed=true;
+  d.mapping.reset.pending=true;
+  assert.deepEqual(read(d),raw);
+});
 const point=(hits,x)=>hits.some(([px,py])=>Math.abs(px-x)<.001 && Math.abs(py+.009)<.001);
 
 test('stationary and moving returns become one shared occupancy set and clear after two real passes',()=>{

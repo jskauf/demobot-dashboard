@@ -37,7 +37,7 @@ from drive_stream import PORT as DRIVE_STREAM_PORT, run_drive_stream
 from sonar_schedule import MAX_AGE as SONAR_MAX_AGE, SonarSchedule
 from map_library import MapLibrary
 from lidar_rates import ScanRate, stable_pose
-from lidar_motion import motion_window
+from lidar_motion import motion_window, midpoint_odom
 from map_sweep import MapSweep, NeedsSeed
 from route_service import RouteService
 from voice_service import VoiceService
@@ -974,13 +974,18 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False):
         # Every planner and map preview must see the same nearby returns.
         'points': points,
     }
-    # The private ROS bridge alone needs ray timing. Keep this out of every
-    # dashboard response, drive packet and planner observation.
-    if sensor_bridge and sweep and sweep.get('slot_count') and not reset['pending']:
+    # One small odometry anchor per scan for planning and display. Only
+    # the private ROS bridge needs the full wheel history and ray timings.
+    if lidar_data['timed'] and not reset['pending']:
         with lock:
             history = tuple(pose_history)
-        lidar_data.update(slots=sweep['slots'], slot_count=sweep['slot_count'],
-                          motion=motion_window(history, reset['ticket'], sweep['stamp']*1000, sweep['period']))
+        window = motion_window(history, reset['ticket'], sweep['stamp']*1000, sweep['period'])
+        if sensor_bridge:
+            lidar_data.update(slots=sweep['slots'], slot_count=sweep['slot_count'], motion=window)
+        elif pose:
+            anchor = midpoint_odom(window)
+            if anchor is not None:
+                lidar_data.update(scan_odom=anchor, scan_ticket=reset['ticket'])
     clock_ms = round(time.time() * 1000)
     floor = None if not pose else live_floor.read(reset['ticket'], lidar_id, clock_ms)
     # Active route and Follow workers export their actual decision inputs.
