@@ -45,13 +45,25 @@ The route trace records monotonic lockWaitMs and motorRoundTripMs durations, cmd
 
 For timing analysis pair an interval with the preceding cycle's decisionMs and sendMs. readMs is already included in decisionMs. The nominal waypoint interval is 25 ms. Track the 95th percentile and the fraction exceeding 90 ms against the previous 20 Hz runs. Faster decisions still use the original sensor timestamps. These metrics do not alter safety deadlines.
 
+The private runner also records microsecond timestamps. For each snapshot and command, compare EnqueuedUs, WriteUs, ReplyUs and ResumeUs on the runner clock. ReceivedUs and ReadyUs bracket handling on the supervisor clock. OutsideUs subtracts the supervisor duration from the runner's write-to-reply duration. It includes socket handling and process scheduling. Use differences on the same clock, since monotonic origins can differ between runtimes.
+
+For commands, QueuedUs, LockedUs, ValidatedUs and AckUs split the supervisor interval. The last interval includes drive arbitration and the motor exchange. Compare it with motorRoundTripMs after converting units. The next row reports previousTraceUs and previousPublishUs as durations, and previousEndUs as a runner timestamp. Compare previousEndUs with tickStartUs to see the remaining gap. Never correlate across a missing sequence number.
+
+For map handoffs compare requestedMapId with gridId. Grid request and acceptance timestamps are independent. Check gridRequestedId against gridId before subtracting them. Plan timestamps refer to the last accepted plan and identify its planGridId.
+
 Run python3 -B -m unittest test_onboard test_map_display test_trail_decoder test_route_startup and node --test test_route_schedule.js for focused regressions. The optional BOTBOX_WAYPOINT_INTERVALS input enables replay of the recorded interval CSV. All transport tests use simulated targets.
 
 ## Waypoint loop return and LiDAR timing
 
 A returning loop can now continue a clear, already moving straight approach toward the inner 3 cm before pivoting. A completed loop still requires the original 5 cm radius and 5° heading tolerance. A small miss during final alignment brakes first and checks new wheel, scan and pose observations. A persistent miss requires a new plan. A stopped robot with unstable observations times out. The extra approach does not apply to ordinary waypoints, voice moves or Follow.
 
+On a direct Slow return, a small projected sideways miss can use a checked arc before the parking zone. The controller checks the current grid, raw returns, projected points, remembered obstacles, wheel state and braking margin. Near the goal it checks the straight capture line before entering the arrival circle. If the map is loading without an existing valid crawl approval it holds still until a fresh plan is available.
+
+Arrival needs stable wheel odometry and a complete sweep starting after the first stopped wheel report. Heading fluctuations share a bounded settling deadline. Four seconds after a successful loop the supervisor can log a read-only `Waypoint settled` sample. The check skips stale, moving or reset sessions. The reported odometry changes are net differences. The check cannot restart a route.
+
 The sensor bridge uses original SDK sample indices, the measured sweep period and a short window of wheel and gyro odometry to express moving returns at the sweep midpoint. It uses the original sweep if timing or motion is unreliable. Live obstacle detection and the raw ROS scan retain the measured points. The motion window and indices are only included on the private sensor bridge. Each 100-scan summary includes a deskew count.
+
+For planning and display, `lidar.scan_odom` is the interpolated chassis pose at acquisition midpoint in the current reset epoch. The same scan can be used across multiple controller ticks without moving it with the wheels. Map corrections still apply to the whole measurement. When timing or odometry is unavailable, the consumer retains the measured returns and falls back to the current pose.
 
 Route traces include the latest map-to-odometry transform in `mapping.map_odom` with its TF timestamp. This stamp may be in the future. The mapping logs associate map pose messages with the original scan ID and acquisition time only on an exact timestamp match. Absence of a matching pose message cannot establish that a scan was rejected.
 
