@@ -21,6 +21,10 @@ class AlignmentInvalidated(NeedsSeed):
     """A new motion must not be started on a stale or changed reference."""
 
 
+class FloorRestoreMismatch(RuntimeError):
+    """The independent floor match held but the restored transform did not."""
+
+
 class SweepUnmatched(NeedsSeed):
     """All views acquired and drive stopped, but the panorama was inconclusive."""
     def __init__(self, reason, odometry, finished, views=None):
@@ -941,6 +945,7 @@ class MapLibrary:
         high_res = []
         supported = []
         best_streak = best_support = 0
+        anchor_streak = 0
         seen = set()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -957,7 +962,7 @@ class MapLibrary:
                 supported.clear()
                 resume_checks.clear()
                 high_res.clear()
-                supported.clear()
+                anchor_streak = 0
                 continue
             if before is not None and not nearby(before, pose.get('odom_pose'), .03, .04):
                 raise AlignmentInvalidated('Robot moved during map restoration')
@@ -967,8 +972,9 @@ class MapLibrary:
                 if (time.monotonic()-sweep_match.finished > 30 or
                         not nearby(sweep_match.odometry,pose.get('odom_pose'),.03,.04)):
                     raise AlignmentInvalidated('Surrounding wall evidence expired')
-                if (sweep_match.verify_transform(prepared,scan,geometry,reported) and
-                        sweep_match.corroborates(prepared,scan,geometry,candidate)):
+                anchored = sweep_match.corroborates(prepared,scan,geometry,candidate)
+                anchor_streak = anchor_streak + 1 if anchored else 0
+                if anchored and sweep_match.verify_transform(prepared,scan,geometry,reported):
                     if supported and not nearby(supported[0],reported,.01,.01):
                         supported.clear()
                     supported.append(list(reported))
@@ -1087,7 +1093,32 @@ class MapLibrary:
                 supported.clear()
         print('Restored pose timeout, globals', global_checks, 'best dense', best_streak,
               'best paired', best_support, 'reported', reported, 'candidate', candidate, flush=True)
+        if consensus and anchor_streak >= 6 and nearby(candidate, reported, .10, .08):
+            raise FloorRestoreMismatch('Saved walls agree but the restored position is unverified')
         raise RuntimeError('Restored pose could not be verified with fresh LiDAR and map transforms')
+
+    def retry_parked_floor(self, target, current, evidence):
+        # Do not align the newly loaded graph against itself. This is the same
+        # unseeded, raw-scan path as a stationary load on the pinned reference.
+        # Keep the original rollback graph until the second load is verified.
+        self.operation_update(message='Rechecking position while parked…')
+        def check():
+            _, packet, _, _ = self.fresh_scan(after=time.time()*1000)
+            if (self.instance != evidence.instance or self.selected_id != target.name or
+                    not packet.get('wheels_online') or
+                    not nearby(evidence.odometry, packet.get('odom_pose'), .03, .04) or
+                    not nearby(evidence.pose, packet.get('pose'), .10, .08)):
+                raise AlignmentInvalidated('Position changed during stationary retry')
+            return packet['pose']
+        check()
+        candidate, dense = self.reference_fix(evidence.reference, current, evidence.instance)
+        reported = check()
+        if (not nearby(candidate, evidence.pose, .10, .08) or
+                not nearby(candidate, reported, .10, .08) or
+                not nearby(evidence.odometry, dense.odometry, .03, .04)):
+            raise NeedsSeed('Independent scans disagree on the saved position')
+        print('Retrying stationary restore from independent LiDAR', candidate, flush=True)
+        self.restore(target, evidence.reference, candidate, sweep_match=dense, active_grid=current)
 
     def run(self, action, identity, name, seed, auto_scan=False, search=None, automatic=False, *, correction=None, extension=None):
         try:
@@ -1190,7 +1221,12 @@ class MapLibrary:
             try:
                 self.operation_update(message='Verifying saved map…')
                 if active_grid is None:
-                    self.restore(target, saved, candidate, sweep_match=sweep_match)
+                    try:
+                        self.restore(target, saved, candidate, sweep_match=sweep_match)
+                    except FloorRestoreMismatch:
+                        if search or correction is not None or seed is not None or previous_id is not None:
+                            raise
+                        self.retry_parked_floor(target, saved, sweep_match)
                 else:
                     self.restore(target, saved, candidate, sweep_match=sweep_match,active_grid=active_grid)
             except Exception as error:
