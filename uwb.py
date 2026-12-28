@@ -2,6 +2,8 @@
 from collections import deque
 from itertools import islice
 import re
+import os
+import select
 import secrets
 import threading
 import time
@@ -59,6 +61,25 @@ class Frames:
                 else:
                     status = 'INVALID'
             yield int(seq[1]), int(block[1]), value, status
+
+
+def read_frames(port, stop):
+    """Drain one bounded chunk per USB burst, independent of frame boundaries."""
+    frames = Frames()
+    while not stop.is_set():
+        if not select.select([port], [], [], .25)[0]:
+            continue
+        # These USB serial links can wake the Pi for every single byte.
+        # Coalesce for 1 ms after readiness, never wait for a whole packet.
+        if stop.wait(.001):
+            break
+        try:
+            data = os.read(port.fileno(), 4096)
+        except BlockingIOError:
+            continue
+        if not data:
+            raise OSError('UWB port disconnected')
+        yield from frames.feed(data)
 
 
 class Ranges:
@@ -142,12 +163,8 @@ class Ranges:
                 with serial.Serial(path, 115200, timeout=.25, exclusive=True) as port:
                     port.reset_input_buffer()
                     self.link(anchor, True)
-                    frames = Frames()
-                    while not stop.is_set():
-                        data = port.read(min(4096, port.in_waiting or 1))
-                        if data:
-                            for frame in frames.feed(data):
-                                self.record(anchor, frame)
+                    for frame in read_frames(port, stop):
+                        self.record(anchor, frame)
             except (OSError, serial.SerialException):
                 pass  # A missing or replugged board must not affect other sensors.
             finally:

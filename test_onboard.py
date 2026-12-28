@@ -138,6 +138,25 @@ class LocalRunner(fixture.Startup):
         self.assertFalse(service.state['running'])
         self.assertFalse(self.commands)
 
+    def test_final_zero_can_pass_a_pending_sensor_read(self):
+        entered, release = threading.Event(), threading.Event()
+        def read():
+            if any(v or w for v,w in self.commands):
+                entered.set()
+                release.wait(.55)
+            return self.telemetry()
+        self.d.telemetry=read
+        self.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            self.service.stop('Simulation ended')
+            self.wait_for(lambda:self.commands[-1]==(0,0), seconds=.4)
+        finally:
+            release.set()
+        self.wait_for(lambda:self.service.proc is None)
+        self.assertEqual(self.commands.count((0,0)),1)
+        self.assertEqual(self.commands[-1],(0,0))
+
     def test_stop_during_delayed_reply(self):
         entered=threading.Event()
         release=threading.Event()

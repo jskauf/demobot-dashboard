@@ -215,11 +215,30 @@ function createDriveScheduler(tick, {
   };
 }
 
+// Count exact, consecutive decision starts even when local trace writes drop.
+// This is independent of timer debt, reporting rate and motor refresh slots.
+function waypointIntervals() {
+  let previous, intervals = 0, maximum = 0, misses = 0;
+  return (at, timing) => {
+    if (previous !== undefined) {
+      const us = at - previous;
+      intervals++;
+      if (us >= 50000) misses++;
+      maximum = Math.max(maximum, us);
+      timing.controlIntervals = intervals;
+      timing.controlMaxUs = maximum;
+      timing.controlMisses50ms = misses;
+    }
+    previous = at;
+  };
+}
+
 function run() {
   const input = readline.createInterface({input: process.stdin, terminal: false});
   const workerStarted = performance.now();
   const planner = new Worker(__filename);
   const timing = {runtimeInitMs};
+  const countInterval = waypointIntervals();
   planner.once('online', () => { timing.workerInitMs = Math.round(performance.now()-workerStarted); });
   if (process.argv.includes('--standby')) {
     planner.postMessage({type:'warm'});
@@ -275,7 +294,12 @@ function run() {
   async function send(v, w, stamps) {
     let result;
     if (link) {
-      result = await link.call('command', {token:route.routeToken, id:route.id, v, w,
+      // finish() has already awaited the last command. A sensor read can
+      // still own this connection. Send the final zero on its own channel
+      // in that case, with the same supervisor ownership checks, once.
+      const channel = finishing !== null && !v && !w && link.pending ?
+        new RouteLink(controlPath) : link;
+      result = await channel.call('command', {token:route.routeToken, id:route.id, v, w,
         time_ms:Date.now(), ticket:resetTicket, level:route.level}, 650, stamps);
     } else {
       const response = await fetch(new URL('/api/drive/cmd', dashboard), {
@@ -382,6 +406,7 @@ function run() {
     previousTick = started;
     let readMs = null;
     const stamps = {tickStartUs:monoUs(),...schedulerTiming,...lastOutput};
+    if (!route.voiceMove) countInterval(stamps.tickStartUs, timing);
     try {
       let issue = '';
       try {
@@ -509,4 +534,4 @@ function run() {
 
 if (!isMainThread) void plannerThread();
 else if (require.main === module) run();
-else module.exports = {voicePlanIssue, voiceMoveIssue, createDriveScheduler};
+else module.exports = {voicePlanIssue, voiceMoveIssue, createDriveScheduler, waypointIntervals};

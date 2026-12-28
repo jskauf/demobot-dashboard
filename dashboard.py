@@ -43,7 +43,8 @@ from route_service import RouteService
 from home_scan import parked_view
 from voice_service import VoiceService
 from person_detector import People
-from uwb import ANCHORS, Ranges
+from uwb import Ranges
+from perception import Inputs
 from follow_service import FollowService, BearingFeed
 from follow_grid import crop_grid
 from floor_occupancy import LiveFloor
@@ -91,6 +92,7 @@ voice = VoiceService(
 )
 people = People()
 uwb = Ranges()
+inputs = Inputs()
 stop_event = threading.Event()
 ros_token = ''
 ros_channels = []
@@ -806,7 +808,7 @@ def follow_snapshot(previous):
              math.dist(pose[:2],window[1]) >= window[2])):
         grid = crop_grid(raw,pose)
         _follow_window.last = (revision,grid['crop_center'],grid['crop_radius'])
-    radio = uwb.latest_for_follow()
+    radio = inputs.radio()
     # No operator credentials go into the planner or its diagnostic events.
     drive = sensors['drive']
     if drive:
@@ -839,7 +841,7 @@ def send_follow(command, revision, ticket):
     return forward_motion(command, following=True)
 
 bearings = BearingFeed(camera_source, people)
-follow = FollowService(ROOT, drive_lock, botdrive, send_follow, follow_snapshot, follow_interlock, bearings,
+follow = FollowService(ROOT, drive_lock, botdrive, send_follow, follow_snapshot, follow_interlock, inputs,
                        latest_grid=latest_follow_grid)
 
 def forward_motion(data, route_token=None, *, voice_ack=False, spin=False, following=False):
@@ -956,7 +958,7 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
     if viewer or compact:
         trajectory_until = time.monotonic()+4.
     if not decision:
-        camera_id, _ = sample('camera')
+        camera_id = inputs.camera_id()
         cpu_id, cpu = sample('cpu')
         imu_id, imu = sample('imu', 6)
     # Take one coherent set of references before interpolating or encoding.
@@ -1677,15 +1679,13 @@ def main():
                   networks=[str(n) for n in args.network])
     # Start the control socket before ROS and the presentation process.
     # No route, motor, sensor or planner thread waits on a browser connection.
-    with Service(dispatcher(sys.modules[__name__],args)) as service, ThreadPoolExecutor(max_workers=12+len(ANCHORS)) as pool:
+    with Service(dispatcher(sys.modules[__name__],args)) as service, ThreadPoolExecutor(max_workers=12) as pool:
         pool.submit(service.serve_forever)
         gateway = subprocess.Popen([sys.executable,'-B','-u',str(ROOT/'web_gateway.py'),json.dumps(config)])
         pool.submit(revise_floor, sys.modules[__name__])
         pool.submit(live_floor.run, ROOT, floor_snapshot, stop_event)
-        pool.submit(bearings.run, stop_event)
-        for anchor in ANCHORS:
-            pool.submit(uwb.run, anchor, stop_event)
-        for collector in (camera, lidar, measure_ranges, measure_temperatures, measure_imu):
+        pool.submit(inputs.run, stop_event, sample)
+        for collector in (lidar, measure_ranges, measure_temperatures, measure_imu):
             pool.submit(repeat, collector)
         pool.submit(watch_hardware)
         pool.submit(watch_drive)

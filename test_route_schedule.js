@@ -186,3 +186,19 @@ if (process.env.BOTBOX_WAYPOINT_INTERVALS) {
     }
   });
 }
+
+test('the 50 ms limit is strict, includes every gap, and resets per waypoint run', () => {
+  const {waypointIntervals} = require('./route_runner.js');
+  const count = waypointIntervals(), totals = {};
+  count(100000000, totals);
+  assert.deepEqual(totals, {});
+  count(100049999, totals);
+  assert.deepEqual(totals, {controlIntervals:1, controlMaxUs:49999, controlMisses50ms:0});
+  count(100099999, totals);
+  count(100251682, totals);
+  count(100276682, totals);
+  assert.deepEqual(totals, {controlIntervals:4, controlMaxUs:151683, controlMisses50ms:2});
+  const next = {};
+  waypointIntervals()(100300000, next);
+  assert.deepEqual(next, {});
+});

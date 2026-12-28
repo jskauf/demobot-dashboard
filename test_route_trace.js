@@ -129,3 +129,14 @@ for (const unsafe of ['cache link', 'directory link', 'file link', 'public direc
     await assert.rejects(fs.stat(file(1)), {code: 'ENOENT'});
   });
 }
+
+test('a final waypoint summary retains exact timing through the end of a route', async t => {
+  const {cacheDir, logs} = await fixture(t);
+  const trace = createRouteTrace({cacheDir});
+  const timing = {controlIntervals:3810, controlMaxUs:151683, controlMisses50ms:14,
+    snapshotWriteReturnUs:100003, commandWriteReturnUs:100505};
+  trace.sample({}, {running:false}, timing);
+  await trace.close();
+  const [[state]] = await logs();
+  for (const key of Object.keys(timing)) assert.equal(state[key], timing[key]);
+});

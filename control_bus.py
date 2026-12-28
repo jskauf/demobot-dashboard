@@ -12,11 +12,12 @@ import stat
 import struct
 import threading
 import time
-from compute_pool import prefer_control_core
+from compute_pool import prefer_control_core, shorten_control_slice
 from io import BytesIO
 from urllib.request import Request
 
 ADDRESS = Path(__file__).resolve().parent / '.onboard' / 'control.sock'
+PERCEPTION_ADDRESS = ADDRESS.with_name('perception.sock')
 HEADER = struct.Struct('!II')
 MAX_META = 128 * 1024
 MAX_DATA = 16 * 1024 * 1024
@@ -185,6 +186,7 @@ class Channel(socketserver.BaseRequestHandler):
                 # and Stop channels retain the entire allowed CPU set.
                 if trace and not control_reader:
                     prefer_control_core()
+                    shorten_control_slice()
                     control_reader = True
                 if trace:
                     received = time.monotonic_ns()
@@ -210,13 +212,15 @@ class Channel(socketserver.BaseRequestHandler):
             return
 
 bridge = Peer()
+camera_bridge = Peer(PERCEPTION_ADDRESS)
 
 def open_bridge(request, timeout=1.):
     """ROS uses a persistent local connection, with the original bearer checks."""
     req = request if isinstance(request, Request) else Request(request)
     data = req.data or b''
     path = req.selector
-    meta, body = bridge.call(dict(op='ros', method=req.get_method(), path=path,
+    link = camera_bridge if path.partition('?')[0] == '/api/camera.jpg' else bridge
+    meta, body = link.call(dict(op='ros', method=req.get_method(), path=path,
                                   headers=req.header_items()), data, timeout)
     if meta['status'] not in (200, 204):
         raise OSError('Sensor request rejected')

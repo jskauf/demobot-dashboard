@@ -6,11 +6,12 @@ import signal
 import sys
 import threading
 from PIL import Image
-from control_bus import Peer
+from control_bus import Peer, PERCEPTION_ADDRESS
 import dashboard as app
 from map_display import render_map
 
 link = Peer()
+perception = Peer(PERCEPTION_ADDRESS)
 image_lock = threading.Lock()
 last_map = None
 
@@ -23,7 +24,9 @@ class Gateway(app.Handler):
         selected = ('Host','Origin','Content-Type','X-DemoBot-Drive','X-DemoBot-Map',
                     'X-DemoBot-Route','X-BotBox-Grid','X-BotBox-People','X-BotBox-Bearing')
         fields = ([(k,self.headers[k]) for k in selected if k in self.headers] if headers is None else headers)
-        return link.call(dict(op='web',method=self.command,path=path,headers=fields,
+        source = perception if self.command == 'GET' and path.partition('?')[0] in (
+            '/api/camera.jpg', '/api/camera-preview.jpg', '/api/uwb') else link
+        return source.call(dict(op='web',method=self.command,path=path,headers=fields,
                               peer=self.client_address[0],local=self.request.getsockname()[0]),
                          body,timeout=8.)
 
@@ -108,6 +111,7 @@ class Gateway(app.Handler):
             super().finish()
         finally:
             link.close()
+            perception.close()
 
 def run(config):
     servers=[app.DashboardServer((address,config['port']),Gateway) for address in config['listen']]

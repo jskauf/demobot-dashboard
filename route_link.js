@@ -112,6 +112,9 @@ class RouteLink {
       conn.on('data', read);
       if (stamps) stamps[op+'WriteUs']=monoUs();
       conn.write(request);
+      // Time in the caller vs waiting for dispatch. Returning from write
+      // only means queued locally, never delivery or motor acceptance.
+      if (stamps) stamps[op+'WriteReturnUs']=monoUs();
     });
   }
 }

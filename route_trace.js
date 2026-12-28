@@ -29,6 +29,7 @@ function record(data, state, meta, seq, dropped) {
     ...numbers(state, 'running nextGoal level loopToStart scanId mapId scanAgeMs planAgeMs poseAgeMs poseStampMs poseReceiptAgeMs poseEmittedMs mapOdomStampMs odomStampMs odomWheelSampleId odomWheelStampMs rpmSampleId rpmStampMs rpmAgeMs'),
     ...numbers(state, 'correctionAngle'),
     requestedMapId: Number.isSafeInteger(m?.id) ? m.id : null,
+    ...numbers(meta, 'controlIntervals controlMaxUs controlMisses50ms snapshotWriteReturnUs commandWriteReturnUs'),
     ...numbers(meta, 'schedulerDueUs schedulerStartUs previousWorkUs skippedSlots'),
     ...numbers(meta, 'snapshotSampleLockUs commandSampleLockUs snapshotFirstUs snapshotHandlerCpuUs snapshotPriorWriteUs commandFirstUs commandHandlerCpuUs commandPriorWriteUs'),
     ...numbers(meta, 'motorSendUs motorReadyUs motorReplyUs motorDecodedUs driveTicks driveSkippedSlots'),

@@ -128,3 +128,27 @@ On Linux with at least four allowed CPUs, SLAM, the floor revision worker, posit
 The supervisor passes the latest scan and its synchronized pose to a private position worker. That process runs the same wall checks, travel calibration, extension learning and drift search. Its socket carries one request at a time. The supervisor checks the map session, scan ID, timestamp and age before publishing a result. Unavailable results cannot verify a correction. Frozen extension cells are combined with the matching prior preview on the parked save thread. Navigation and proximity checks continue to use the live sensor stream independently of the worker.
 
 The route trace includes snapshotSampleLockUs and commandSampleLockUs. These sum the measured sensor lock acquisition intervals during the corresponding exchange. channelRunqueueUs is the Linux cumulative runnable delay of the latest profiled channel thread, sampled off the control path about once per second. Compare consecutive samples only for the same channelTid, once per cpuSampleMs. These counters cannot assign a particular per-second delay to an individual request.
+
+### Waypoint timing budget
+
+The 40 Hz waypoint loop targets 25 ms. Count any start-to-start gap of 50,000 microseconds or more as a miss. Use the monotonic controlIntervals, controlMaxUs and controlMisses50ms counters in the final runner summary. This includes the decision that ends the run. Individual trace rows can be dropped under storage pressure, so only subtract tickStartUs across adjacent sequence numbers. Voice moves use a separate 20 Hz scheduler. Neither counter measures skipped motor refresh slots.
+
+The optional Linux scheduling hint requests a 300 µs fair scheduling slice for the main runner thread and the profiled supervisor channel. This preserves priority, policy and allowed CPUs. The existing supervisor channel CPU preference still applies. Unsupported configurations keep their original slice. This is a latency hint, with no hard bound on scheduling or interpreter contention.
+
+Compare snapshotWriteUs and commandWriteUs to their corresponding WriteReturnUs fields to measure time inside the socket write call. A receiver can already be running before write returns. For elapsed-time attribution, compare WriteUs directly to FirstUs without adding the duration of the write again. In a long cycle compare handler CPU time, lock wait, time between motorSendUs and motorReadyUs, and the remaining time to commandResumeUs. The next record also carries previousTraceUs, previousPublishUs and previousEndUs. No diagnostic changes drive authorization, motor refresh, Stop, command expiry or obstacle checks.
+
+### Camera and range isolation
+
+The supervisor starts perception.py as a separate interpreter. It owns camera acquisition, exposure warm-up, detection requests, both UWB serial readers and range history. The worker inherits the background CPU mask on supported hosts. The gateway sends camera and UWB GET requests to the private perception.sock directly. The ROS bridge sends JPEG reads there too. The socket serves only those reads. Drive authorization, Stop, wheel feedback, LiDAR and proximity checks stay in the supervisor.
+
+A dedicated thread exchanges one request at a time with the child on an inherited socketpair. It sends the minimum drive status for the parked camera check. With Follow disabled the reply is a frame ID and generation. With Follow enabled the reply also includes the latest camera observations and small range window. The waypoint loop never reads that socket. Follow reads a replace-only local cache and retains the sensor timestamps. An outstanding response cannot cross a Follow session change. A stalled or unavailable worker expires its observations after 150 ms or sooner if a sensor's own deadline expires.
+
+On restart verify camera delivery, both serial links, the mapping pose, fresh ROS samples and disarmed motor state. Do not infer successful positioning from the map image alone. An online USB link can report radio timeouts if the handheld tag is absent.
+
+### Full-floor mapping and control scheduling
+
+The SLAM launcher defaults to a single OpenMP thread and passive waiting. It respects explicit environment settings and scopes these defaults to the map process. Ceres and ROS can also create their own threads. The entire saved graph and the existing solver, scan rates, obstacle checks and grid publication settings remain in use. A 128 MiB stack limit lets the mapper deserialize large saved graphs that exceeded the 8 MiB default.
+
+On Linux with at least four eligible CPUs, the route runner's main thread and its dedicated supervisor channel use the CPU excluded from the bulk workers. The runner is adjusted after its planner has started. Both control threads stay under normal scheduling. Compare the interval counters and the motor history independently. A late planner decision does not imply a missed motor output slot.
+
+While armed, the drive service schedules the battery voltage read halfway between the 2 Hz fault reads. A missed battery window waits for the next available feedback slot and never delays the next fault poll. While disarmed and when confirming Stop the driver still polls both together. The public drive status reports last_feedback_overrun after a feedback overrun. Its microsecond fields include time waiting for CPU as well as time on the CAN bus.

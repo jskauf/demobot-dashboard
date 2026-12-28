@@ -21,13 +21,44 @@ if __name__ == '__main__':
     os.execvp(sys.argv[1], sys.argv[1:])
 
 
-def prefer_control_core():
-    """Apply to the dedicated route socket reader only, until the thread exits."""
+def prefer_control_core(tid=0):
+    """Bind only the specified control thread, never the planner or its process group."""
     try:
-        cpus = set(os.sched_getaffinity(0))
+        cpus = set(os.sched_getaffinity(tid))
         if len(cpus) >= 4:
-            os.sched_setaffinity(0, {max(cpus)})
+            os.sched_setaffinity(tid, {max(cpus)})
             return True
     except (AttributeError, OSError):
         pass
     return False
+
+
+def shorten_control_slice(tid=0):
+    """Request a shorter normal Linux scheduling slice for one control thread.
+
+    The two endpoints alternate short bursts with blocking I/O. On kernels
+    with custom fair-class slices this makes a woken endpoint eligible for
+    an earlier virtual deadline. Never enter a real-time policy, change
+    priority, change CPU masks or lengthen an existing shorter slice.
+    """
+    if sys.platform != 'linux' or type(tid) is not int or not 0 <= tid < 2**31:
+        return False
+    try:
+        import ctypes
+        import struct
+        libc = ctypes.CDLL(None)
+        # Linux sched_attr v1. Use the exported libc interface, no hard-coded
+        # syscall numbers. Leave other versions and custom policies alone.
+        layout = struct.Struct('=IIQiIQQQII')
+        attrs = ctypes.create_string_buffer(layout.size)
+        if libc.sched_getattr(tid, attrs, layout.size, 0):
+            return False
+        size, policy, flags, nice, priority, runtime, *rest = layout.unpack(attrs)
+        target = 300_000  # ns, measured with two local handoffs per 25 ms cycle
+        if (size != layout.size or policy != os.SCHED_OTHER or flags or priority
+                or runtime <= target):
+            return False
+        layout.pack_into(attrs, 0, size, policy, flags, nice, priority, target, *rest)
+        return libc.sched_setattr(tid, attrs, 0) == 0
+    except (AttributeError, ImportError, OSError):
+        return False

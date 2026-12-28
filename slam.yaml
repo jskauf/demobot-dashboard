@@ -2,6 +2,8 @@ slam_toolbox:
   ros__parameters:
     solver_plugin: solver_plugins::CeresSolver
     mode: mapping
+    # Large pose graphs exceed the default 8 MiB stack during deserialization.
+    stack_size_to_use: 134217728
     map_frame: map
     odom_frame: odom
     base_frame: base_link

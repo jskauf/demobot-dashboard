@@ -36,9 +36,46 @@ class BackgroundTests(TestCase):
              patch.object(pool.os,'sched_setaffinity',create=True) as setter:
             self.assertTrue(pool.prefer_control_core())
             setter.assert_called_once_with(0,{7})
+            setter.reset_mock()
+            self.assertTrue(pool.prefer_control_core(112))
+            setter.assert_called_once_with(112,{7})
             setter.side_effect = OSError()
             self.assertFalse(pool.prefer_control_core())
         with patch.object(pool.os,'sched_getaffinity',create=True,return_value={1,2,3}), \
              patch.object(pool.os,'sched_setaffinity',create=True) as setter:
             self.assertFalse(pool.prefer_control_core())
             setter.assert_not_called()
+
+
+class ControlSliceTests(TestCase):
+    def fake(self, runtime=2100000, policy=0, flags=0, denied=False):
+        import struct
+        from unittest.mock import Mock
+        fields = struct.Struct('=IIQiIQQQII')
+        lib = Mock()
+        def read(tid, attrs, size, opts):
+            fields.pack_into(attrs,0,size,policy,flags,4,0,runtime,0,0,0,0)
+            return 0
+        lib.sched_getattr.side_effect = read
+        lib.sched_setattr.return_value = int(denied)
+        with patch.object(pool.sys,'platform','linux'), patch.object(pool.os,'SCHED_OTHER',0,create=True), \
+                patch('ctypes.CDLL',return_value=lib):
+            result = pool.shorten_control_slice(42)
+        return result,lib
+
+    def test_only_fair_slice_changes(self):
+        import struct
+        result,lib = self.fake()
+        self.assertTrue(result)
+        tid,buf,flags = lib.sched_setattr.call_args.args
+        self.assertEqual((tid,flags), (42,0))
+        self.assertEqual(struct.unpack('=IIQiIQQQII',buf),(56,0,0,4,0,300000,0,0,0,0))
+
+    def test_unsupported_or_custom_schedule_preserved(self):
+        for kw in (dict(runtime=0),dict(runtime=200000),dict(policy=1),dict(flags=1)):
+            ok,lib = self.fake(**kw)
+            self.assertFalse(ok)
+            lib.sched_setattr.assert_not_called()
+        self.assertFalse(self.fake(denied=True)[0])
+        with patch.object(pool.sys,'platform','linux'), patch('ctypes.CDLL',return_value=object()):
+            self.assertFalse(pool.shorten_control_slice())

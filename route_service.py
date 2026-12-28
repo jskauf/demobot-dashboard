@@ -15,6 +15,7 @@ import time
 import zlib
 
 from home_scan import compare_home
+from compute_pool import prefer_control_core, shorten_control_slice
 
 
 # Only publish route measurements. The worker also receives a private drive lease and PIN.
@@ -25,6 +26,7 @@ DIAGNOSTIC_FIELDS = (
     'rpmSampleId', 'rpmStampMs', 'rpmAgeMs',
     'standby', 'runtimeInitMs', 'workerInitMs', 'startToRunnerMs', 'startToGridMs',
     'startToMotionMs', 'gridCacheHit', 'gridBuildMs',
+    'controlIntervals', 'controlMaxUs', 'controlMisses50ms',
 )
 
 
@@ -299,11 +301,22 @@ class RouteService:
         print('Waypoint settled ' + json.dumps(values),flush=True)
 
     def monitor(self, proc):
+        # The first report follows creation of the planner thread. Adjust
+        # only the child main thread, outside the drive lock. It remains
+        # our unreaped child until this monitor exits or Stop takes over.
+        first_report = True
         try:
             for line in proc.stdout:
                 data = json.loads(line)
                 if not isinstance(data, dict) or type(data.get('running')) is not bool:
                     raise ValueError('Invalid waypoint runtime status')
+                if first_report and self.control_path and data['running']:
+                    first_report = False
+                    if proc is self.proc and not self.cancelled and proc.poll() is None:
+                        # Both control endpoints alternate work and local I/O.
+                        # Pin only this already-started child main thread.
+                        prefer_control_core(proc.pid)
+                        shorten_control_slice(proc.pid)
                 with self.lock:
                     if proc is not self.proc or self.cancelled:
                         continue
