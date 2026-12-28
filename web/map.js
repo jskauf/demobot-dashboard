@@ -641,7 +641,14 @@ function createWaypointPlanner() {
       const continuingExit = request.exitRequired && Math.abs(
         (point[1]-segmentStart[1])*Math.cos(segmentStart[2]) -
         (point[0]-segmentStart[0])*Math.sin(segmentStart[2])) <= .15;
-      if (n === 0 && !pivotOrigin && !goal.reason && (!aligned || request.exitRequired) &&
+      // A distant obstruction can invalidate the full leg while a side hit
+      // rules out pivoting here. A verified forward exit provides a new planning
+      // position. It never grants permission to follow the obstructed leg.
+      const localExit = n===0 && request.allowPartial && !pivotOrigin &&
+        (aligned || continuingExit) && (request.exitRequired || goal.reason ||
+          !straightCorridor(segmentStart,point));
+      if (n === 0 && !pivotOrigin &&
+          (localExit || (!goal.reason && (!aligned || request.exitRequired))) &&
           (exitBearing <= .30 || continuingExit) &&
           request.footprint && Number.isFinite(segmentStart[2])) {
         const ux = Math.cos(segmentStart[2]), uy = Math.sin(segmentStart[2]);
@@ -653,7 +660,12 @@ function createWaypointPlanner() {
           const center = [segmentStart[0]+ux*d, segmentStart[1]+uy*d];
           if (blocker(center, .03) || rememberedAt(center)) continue;
           if (!straightCorridor(segmentStart, center, true)) break;
-          if (!straightCorridor(center, point, true)) continue;
+          if (localExit && !usedDetail) {
+            const stop = [center[0]+.05*ux, center[1]+.05*uy];
+            if (!straightCorridor(segmentStart,stop,true)) break;
+            return {legs:[[center]], straight:[true], exitOnly:true, pivotOrigin:null, adjusted, usedDetail};
+          }
+          if (goal.reason || !straightCorridor(center, point, true)) continue;
           exit = center;
           break;
         }
@@ -1003,7 +1015,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let usedDetail = false, voiceMove = false, axial = null, side = null;
   let followStep = null;
   let plannedBlocker=null, guardBlocker=null, lastMotionWall=null, brakeWall=null;
-  let exitRequired = false, exitWaitSince = null;
+  let exitRequired = false, exitOnly = false, exitWaitSince = null;
   let correction = false, check = '', correctionAngle = null;
   let straightLeg = false, pivotOrigin = null, planMessage = '', planError = '', guardMessage = '';
   let lastHealthyAt = 0, updatedAt = -Infinity, lastProgress = null, pausedProgress = null;
@@ -1236,7 +1248,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     return verifier.checkExit({pose,goals:[target],footprint:layout.footprint,radius,obstacles,remembered});
   }
   function recheckStraight(candidate, target = legs[0]?.[0]) {
-    if (directOnly || !straightLeg || legs[0]?.length !== 1 || !candidate?.free || !pose ||
+    if (directOnly || exitOnly || !straightLeg || legs[0]?.length !== 1 || !candidate?.free || !pose ||
         usedDetail || candidate.step < .0099 || !Number.isFinite(candidate.step) ||
         candidate.width * candidate.height > 640 * 640 ||
         candidate.free.length !== candidate.width * candidate.height) return false;
@@ -1310,7 +1322,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     awaitingReplan = false;
     followStep = null;
     plannedBlocker = guardBlocker = null;
-    correction = false;
+    correction = exitOnly = false;
     partial = null;
     legs = [];
     planError = '';
@@ -1354,6 +1366,19 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       rays.push([a,good?r:0]);
     }
     rays.sort((a,b)=>a[0]-b[0]);
+    // A registered sweep can use a metric bound at close range. A fixed
+    // angular threshold alone can require millimetre spacing near the axle.
+    // Require repeated, independent sweeps and keep the legacy criterion
+    // for untimed input, Follow, and any sweep without matched odometry.
+    const registered = !directOnly && !voiceMove && lidar.timed===true &&
+      Number.isFinite(lidar.period) && lidar.period>=.055 && lidar.period<=.18 &&
+      lidar.scan_ticket===resetTicket && scanOdom(sensorData) &&
+      distance(prev.pose,pose)<.005 && Math.abs(angleDiff(prev.pose[2],pose[2]))<.01;
+    // Accumulate only while the complete scan window is stationary.
+    // A gap in time, a moving wheel or a registration change resets it.
+    const previous = registered ? prev.fans || [] : [];
+    const fans = registered ? [...previous.slice(-2),{origin,heading:measured[2],rays}] : [];
+    lastMemoryScan.fans = fans;
     return point=>{
       // Cover the entire quantized cell, plus registration uncertainty.
       const pad=memoryCell/Math.SQRT2+.025;
@@ -1363,17 +1388,40 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       if (!(d>.12+pad)) return false;
       const angle=wrap(laser.yaw_deg+(measured[2]-Math.atan2(dy,dx))*180/Math.PI);
       const half=Math.asin(pad/d)*180/Math.PI;
-      // Require continuous coverage on both flanks. With the C1's nominal
-      // ~0.7° spacing, two missing adjacent rays cannot certify a cell.
-      let i=0;
-      while (i+1<rays.length && rays[i+1][0]<angle-half) i++;
-      if (!rays.length || rays[i][0]>angle-half) return false;
-      for (;i<rays.length;i++) {
-        if (rays[i][1]<=d+pad) return false;
-        if (rays[i][0]>=angle+half) return true;
-        if (!rays[i+1] || rays[i+1][0]-rays[i][0]>1.25) return false;
+      // Dense coverage from this scan needs no history.
+      function bracket(samples, center, limit, collect) {
+        let i=0;
+        while (i+1<samples.length && samples[i+1][0]<center-half) i++;
+        if (!samples.length || samples[i][0]>center-half) return false;
+        for (;i<samples.length;i++) {
+          const [a,r]=samples[i];
+          if (r<=d+pad+(collect ? .005 : 0)) return false;
+          if (collect) collect.push(a-center);
+          if (a>=center+half) return true;
+          if (!samples[i+1] || samples[i+1][0]-a>limit) return false;
+        }
+        return false;
       }
-      return false;
+      if (bracket(rays,angle,1.25)) return true;
+      if (fans.length!==3) return false;
+      const coverage=[];
+      // Require additional angular coverage from independent scan phases.
+      // Repeating the same incomplete fan cannot fill its own holes.
+      let widest=0;
+      for (const fan of fans) {
+        if (distance(origin,fan.origin)>.003 || Math.abs(angleDiff(measured[2],fan.heading))>.005) return false;
+        const center = wrap(angle+(fan.heading-measured[2])*180/Math.PI);
+        const begin=coverage.length;
+        if (!bracket(fan.rays,center,5,coverage)) return false;
+        for (let j=begin+1;j<coverage.length;j++) widest=Math.max(widest,coverage[j]-coverage[j-1]);
+      }
+      coverage.sort((a,b)=>a-b);
+      const gap = Math.min(widest-.1,3,180/Math.PI*Math.atan((memoryCell/4)/(d+pad)));
+      for(let i=1;i<coverage.length;i++) {
+        if (coverage[i-1]>=half || coverage[i]<=-half) continue;
+        if (coverage[i]-coverage[i-1]>gap) return false;
+      }
+      return true;
     };
   }
   function transientHit(point, at) {
@@ -1450,7 +1498,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // Don't latch an exit from an obsolete grid while its replacement is
     // loading. Already committed straight exits remain locked to zero yaw.
     if (!directOnly && !exitRequired && sensorData?.mapping?.id !== mapId &&
-        (data.correction || (data.straight?.[0] && data.legs?.[0]?.length === 2))) {
+        (data.correction || data.exitOnly || (data.straight?.[0] && data.legs?.[0]?.length === 2))) {
       invalidateRoute();
       return;
     }
@@ -1460,13 +1508,14 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     straightLeg = data.straight?.[0] === true;
     pivotOrigin = data.pivotOrigin;
     correction = data.correction === true;
+    exitOnly = data.exitOnly === true;
     // A pose correction can make the goal appear aligned during a constrained
     // exit. Only a fresh clear pivot disk releases the zero-steering limit.
     if (pivotOrigin) {
       exitRequired = false;
       exitWaitSince = null;
     }
-    else if (!directOnly && straightLeg && legs[0]?.length === 2) exitRequired = true;
+    else if (!directOnly && straightLeg && (exitOnly || legs[0]?.length === 2)) exitRequired = true;
     followStep = data.followStep || null;
     plannedBlocker = data.blocker ?? null;
     approvedObservation = requestedObservation;
@@ -2140,7 +2189,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       aligningStart = true;
       recapturingStart = false;
     }
-    const destination = legs[0]?.at(-1);
+    const destination = exitOnly ? null : legs[0]?.at(-1);
     const nearMiss = aligningStart && !atStart && homeDistance <= returnGoal.recheck;
     const finalZone = !partial && returning && (atStart || nearMiss);
     if (finalZone && arrival && now()-arrival.since >= 1200) {
@@ -2191,9 +2240,9 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return pauseForExitCheck();
     }
     if (axial) return axialCommand();
-    // Only the first straight section of a two-part exit is authorized.
+    // Only the first straight section of an exit is authorized.
     // Replan before the bend. Never jump to the next segment on a stale plan.
-    const exit = straightLeg && !pivotOrigin && legs[0]?.length === 2;
+    const exit = straightLeg && !pivotOrigin && (exitOnly || legs[0]?.length === 2);
     if (exit) {
       check = distance(pose, legs[0][0]) <= .065 ? 'approaching bend' :
         now()-plannedAt > 450 ? 'exit plan expired' :

@@ -207,11 +207,20 @@ class Evidence:
         # Allow one skipped angular sample, with strict angular and metric
         # caps. At least one beam must intersect the live cell's half-diagonal.
         size = self.policy.surface_m
-        eligible = visible & (
+        # A temporary endpoint on known-free floor may be very close to
+        # the sensor. There, the angular limit can be tighter than one
+        # native pixel. Allow measured flanks within one pixel, provided
+        # one passes through the pixel itself. Keep the mask, range veto,
+        # neighbouring-hit veto and full time window on both paths.
+        narrow = ((span[dynamic] <= 1.5 * self.policy.max_spacing_deg)
+                  & (gap[dynamic] <= 4.5 * step)
+                  & (distance[dynamic] * gap[dynamic] <= min(res, size / 4))
+                  & (distance[dynamic] * near[dynamic] <= min(res, size / 4) / 2))
+        eligible = visible & (narrow | (
             (span[dynamic] <= self.policy.max_spacing_deg)
             & (gap[dynamic] <= 2.25 * step)
             & (distance[dynamic] * gap[dynamic] <= 2 * size)
-            & (distance[dynamic] * near[dynamic] <= size / math.sqrt(2))
+            & (distance[dynamic] * near[dynamic] <= size / math.sqrt(2)))
         )
         return ix[ok].tolist(), ix[dynamic[eligible]].tolist()
 

@@ -100,3 +100,50 @@ test('a persistently blocked target ends explicitly short after stationary repla
   assert.equal(ctrl.status().nextGoal,0);
   assert.match(ctrl.status().reason,/blocked · stopped .* short/);
 });
+
+test('a side mark and a distant obstacle allow a verified straight section, not a pivot or arrival',()=>{
+  const {planner,q}=setup([[.08,-.41],[.12,-.42]]);
+  const request={...q,obstacles:[[1.12,.02]],remembered:[[.22,-.34]]};
+  const p=planner.plan(request);
+  assert.equal(p.exitOnly,true);
+  assert.equal(p.pivotOrigin,null);
+  assert.equal(p.legs[0].length,1);
+  const [end]=p.legs[0];
+  assert.ok(end[0]>.4 && end[0]<.7);
+  assert.equal(end[1],0);
+  assert.ok(planner.checkExit({...request,goals:[end]}));
+  assert.equal(planner.plan({...request,allowPartial:false}).exitOnly,undefined);
+  for(const hit of [[.24,.1],[.53,0]]) {
+    assert.ok(planner.plan({...request,obstacles:[hit]}).error);
+    assert.equal(planner.checkExit({...request,obstacles:[hit],goals:[end]}),false);
+    assert.ok(planner.plan({...request,remembered:[hit]}).error);
+  }
+  assert.deepEqual(q.goals,[goal]);
+});
+
+test('a short straight exit cannot finish a waypoint and brakes for a new crossing',()=>{
+  let t=10000, seq=0, req;
+  const c=createRouteController({now:()=>t,wallClock:()=>t,requestPlan:q=>req=q});
+  const {planner,grid}=setup([[.08,-.41],[.12,-.42]]);
+  grid.id=1;
+  function observe(x,range) {
+    t+=100;
+    const pose=[x,0,0];
+    c.update({clock_ms:t,ros:{online:true}, drive:{level:0,armed:true,online:true,rpm:[0,0],rpm_stamp_ms:t},
+      mapping:{id:1,wheels_online:true,pose,pose_stamp_ms:t-20,pose_received_ms:t-10},
+      lidar:{id:++seq,stamp:(t-50)/1000,points:Array.from({length:41},(_,i)=>[(340+i)%360,i===20?range:3,40])}},layout);
+  }
+  observe(0,1.12);
+  c.start({level:0,goals:[goal],first:0});
+  c.setGridId(1,grid);
+  const result=planner.plan(req);
+  assert.equal(result.exitOnly,true);
+  c.acceptPlan({...result,mapId:1,generation:req.generation});
+  const [v,w]=c.command();
+  assert.ok(v>0 && v<=.4,JSON.stringify(c.status()));
+  assert.equal(w,0);
+  observe(result.legs[0][0][0]-.1,.19);
+  assert.deepEqual(c.command(),[0,0]);
+  assert.equal(c.status().nextGoal,0);
+  assert.ok(c.status().running);
+});

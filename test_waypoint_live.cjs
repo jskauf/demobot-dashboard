@@ -113,3 +113,29 @@ test('retire distant cells after leaving the rolling window and the original res
   f.tick(fan(3,60),{pose:[-1.2,0,0],ms:5900});
   assert.deepEqual(f.request().remembered,[]);
 });
+
+test('only complementary fresh, stationary, registered sweeps close small sampling gaps',()=>{
+  for (const kind of ['complementary','fixed','wide','invalid','near','moving','ticket','untimed']) {
+    let t=10000,id=0;
+    const c=createRouteController({now:()=>t,wallClock:()=>t,requestPlan:()=>{}});
+    function scan(points) {
+      t+=100;
+      const pose=[0,0,0];
+      c.update({clock_ms:t,ros:{online:true},drive:{level:0,armed:true,online:true,rpm:kind==='moving'?[1,1]:[0,0],rpm_stamp_ms:t-10},
+        mapping:{id:1,reset:{ticket:1},wheels_online:true,pose,odom_pose:pose,odom_stamp_ms:t-30,pose_stamp_ms:t-30,pose_received_ms:t-10},
+        lidar:{id:++id,stamp:(t-50)/1000,points,period:.1,timed:kind!=='untimed',scan_odom:pose,scan_ticket:kind==='ticket'?2:1}},layout);
+    }
+    scan(fan());
+    c.start({goals:[[1,0]],level:0,first:0});
+    scan(fan(.31));
+    for (let i=0;i<8;i++) {
+      const gap=kind==='fixed'?0:i%3-1;
+      const points=fan().filter(([a])=>Math.abs((a+180)%360-180-gap)>(kind==='wide'?3:0));
+      if(kind==='invalid')points.push([4,3,0]);
+      if(kind==='near')points.push([3,.2,40]);
+      scan(points);
+      if(i<2)assert.ok(isNear(c.nearbyReturns()));
+    }
+    assert.equal(isNear(c.nearbyReturns()),kind!=='complementary',kind);
+  }
+});

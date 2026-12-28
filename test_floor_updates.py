@@ -158,6 +158,23 @@ class Changes(unittest.TestCase):
                 self.assertIn((1., 0.), self.e.hit)
                 self.assertFalse(self.e.clear)
 
+    def test_close_crossing_requires_pixel_coverage_and_clear_original_floor(self):
+        point = (.24, 0.)
+        for source, half, flank, clear in [
+                (0, 1.08, 9., True), (0, 1.30, 9., False),
+                (0, 1.08, .28, False), (100, 1.08, 9., False),
+                (255, 1.08, 9., False)]:
+            with self.subTest(source=source, half=half, flank=flank):
+                raw = bytearray(400**2)
+                raw[200 * 400 + 224] = source
+                self.g = dict(grid(), raw_cells=bytes(raw))
+                self.e = Evidence(Edits(hit=[point]))
+                self.sparse(half=half, distance=flank, count=9)
+                self.assertIn(point, self.e.hit)
+                self.sparse(half=half, distance=flank, count=6)
+                self.assertEqual(point not in self.e.hit, clear)
+                self.assertFalse(self.e.clear)
+
     def test_gaps_and_blocked_flanks_cannot_clear_transient_hits(self):
         masked = dict(geometry, lidar=dict(geometry['lidar'], wheel_masks_deg=[[0, .2]]))
         for opts in (dict(half=2.),dict(distance=.65),dict(distance=1.04),
