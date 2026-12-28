@@ -106,3 +106,36 @@ class DriveSnapshots:
         else:
             result.update(rpm=[],rpm_stamp_ms=None,rpm_sample_id=None,rpm_mono_ms=None)
         return result
+
+
+class CpuLoad:
+    """One-second deltas from Linux. Never read /proc from a control tick."""
+    def __init__(self):
+        self.last = None
+
+    def update(self, lines, now, process, wall_ms):
+        samples = {}
+        for row in lines:
+            parts = row.split()
+            if not parts or not parts[0].startswith('cpu'):
+                break
+            # Guest time is included in user time. Idle and I/O wait are not busy.
+            counters = list(map(int, parts[1:9]))
+            if len(counters) != 8:
+                return None
+            samples[parts[0]] = (sum(counters), counters[3]+counters[4])
+        prev, self.last = self.last, (samples, now, process)
+        if (not prev or samples.keys()!=prev[0].keys() or len(samples)<2 or
+                'cpu' not in samples or now<=prev[1] or process<prev[2]):
+            return None
+        pct = {}
+        for name, (total, idle) in samples.items():
+            elapsed = total-prev[0][name][0]
+            rest = idle-prev[0][name][1]
+            if elapsed<=0 or not 0<=rest<=elapsed:
+                return None
+            pct[name] = round(100*(elapsed-rest)/elapsed, 1)
+        overall = pct.pop('cpu')
+        return dict(cpuBusyPct=overall, cpuPeakCorePct=max(pct.values()),
+                    cpuSupervisorPct=round(100*(process-prev[2])/(now-prev[1]),1),
+                    cpuSampleMs=wall_ms,cpuWindowMs=round((now-prev[1])*1000))

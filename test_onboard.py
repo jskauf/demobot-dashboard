@@ -87,7 +87,13 @@ class LocalRunner(fixture.Startup):
                        'commandLockedUs commandValidatedUs commandAckUs commandReadyUs'):
             stamps=[r[k] for k in fields.split()]
             self.assertEqual(stamps,sorted(stamps))
+        self.assertLessEqual(r['schedulerDueUs'],r['schedulerStartUs'])
+        self.assertLessEqual(r['schedulerStartUs'],r['tickStartUs'])
+        self.assertGreaterEqual(r['previousWorkUs'],0)
+        self.assertGreaterEqual(r['skippedSlots'],0)
         for op in ('snapshot','command'):
+            self.assertLessEqual(r[op+'FirstUs'],r[op+'ReceivedUs'])
+            self.assertGreaterEqual(r[op+'HandlerCpuUs'],0)
             self.assertEqual(r[op+'OutsideUs']+r[op+'ReadyUs']-r[op+'ReceivedUs'],
                              r[op+'ReplyUs']-r[op+'WriteUs'])
             self.assertGreaterEqual(r[op+'OutsideUs'],0)

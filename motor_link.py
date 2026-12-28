@@ -32,6 +32,7 @@ class MotorLink(threading.local):
                 self.connection.settimeout(.3)
                 self.connection.connect(self.address)
             self.connection.settimeout(.3)
+            sent = time.monotonic_ns()
             self.connection.sendall(payload)
             packet = bytearray()
             while not packet.endswith(b'\n'):
@@ -43,13 +44,20 @@ class MotorLink(threading.local):
                 if not part or len(packet)+len(part) > 32768:
                     raise OSError('Invalid motor response')
                 packet.extend(part)
+            replied = time.monotonic_ns()
             response = json.loads(packet)
             code, body = response['code'], response['body']
             if type(code) is not int or not isinstance(body,dict):
                 raise ValueError('Invalid motor reply')
             if code == 200 and path == '/cmd':
-                self.timing = {'motorRoundTripMs':round((time.monotonic_ns()-start)/1e6,3)}
-                for field, alias in (('cmd_seq','cmdSeq'),('cmd_accepted_ns','acceptedMonoMs'),
+                decoded = time.monotonic_ns()
+                self.timing = dict(motorRoundTripMs=round((decoded-start)/1e6,3),
+                                   motorSendUs=sent//1000, motorReplyUs=replied//1000,
+                                   motorDecodedUs=decoded//1000)
+                if type(body.get('motor_ready_ns')) is int:
+                    self.timing['motorReadyUs'] = body['motor_ready_ns']//1000
+                for field, alias in (('drive_ticks','driveTicks'),('drive_skipped_slots','driveSkippedSlots'),
+                                     ('cmd_seq','cmdSeq'),('cmd_accepted_ns','acceptedMonoMs'),
                                      ('motor_received_ns','motorReceivedMs'),('motor_lock_ns','motorLockMs'),
                                      ('output_cmd_seq','outputCmdSeq'),('output_tick_ns','outputTickMs'),
                                      ('output_write_ns','outputWriteMs')):

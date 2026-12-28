@@ -39,6 +39,14 @@ ROS uses the same local channel through the existing read-only /app directory mo
 
 Install the matching botbox-pi drive service and dashboard together while parked and disarmed. The two services and ROS user must share the same user ID. Each service owns its private .onboard directory with mode 0700 and socket with mode 0600. The ROS mount must include the directory. Keep these runtime files out of version control. After startup verify drive state, consecutive scan and wheel sample IDs, a valid pose, the loaded map and the live view before any supervised testing.
 
+### Scheduling and background work
+
+Waypoint and Home decisions use a monotonic 25 ms schedule. The next interval can recover up to 2 ms of timer delay. A decision that takes a full period, or an entire missed slot, resets the schedule. Each decision still waits for the previous acknowledgment. Voice distance moves keep their start-relative timing.
+
+The floor_revision.py process computes proposed occupancy updates. Only the supervisor can publish them. A pending sweep can be replaced by a newer one. Publication requires a fresh scan, verified localization, an unchanged map session, reset ticket, source grid, existing edits and current grid. After a worker failure the next worker starts from committed edits. Live obstacle checks stay independent of that worker.
+
+The detector has a single reader, one active request and one replaceable pending frame. Its 85 ms caller deadline is separate from the worker health timeout. The reader drains delayed replies and verifies generation, source frame and request number. Private identity features stay scoped to their caller. Check the periodic Detector timing logs for late frames, queue delays and restarts separately.
+
 ### Timing measurements
 
 The route trace records monotonic lockWaitMs and motorRoundTripMs durations, cmdSeq and acceptedMonoMs, motorReceivedMs and motorLockMs, plus outputCmdSeq, outputTickMs and outputWriteMs. Motor receipt, lock, acceptance and output timestamps are absolute same-host monotonic milliseconds. Match outputCmdSeq to cmdSeq across replies, since a response can describe the previous target's output. An unchanged RPM can require no new CAN write. A missing match does not demonstrate a stop. The wall clock time_ms field is separate.
@@ -48,6 +56,10 @@ For timing analysis pair an interval with the preceding cycle's decisionMs and s
 The private runner also records microsecond timestamps. For each snapshot and command, compare EnqueuedUs, WriteUs, ReplyUs and ResumeUs on the runner clock. ReceivedUs and ReadyUs bracket handling on the supervisor clock. OutsideUs subtracts the supervisor duration from the runner's write-to-reply duration. It includes socket handling and process scheduling. Use differences on the same clock, since monotonic origins can differ between runtimes.
 
 For commands, QueuedUs, LockedUs, ValidatedUs and AckUs split the supervisor interval. The last interval includes drive arbitration and the motor exchange. Compare it with motorRoundTripMs after converting units. The next row reports previousTraceUs and previousPublishUs as durations, and previousEndUs as a runner timestamp. Compare previousEndUs with tickStartUs to see the remaining gap. Never correlate across a missing sequence number.
+
+Subtract schedulerDueUs from schedulerStartUs to measure timer delay. Compare previousWorkUs and skippedSlots with the nominal period. Snapshot and command HandlerCpuUs are thread CPU durations. FirstUs marks the server's first read, and PriorWriteUs can refer to the preceding profiled reply on that socket. The motor exchange adds motorSendUs, motorReadyUs, motorReplyUs and motorDecodedUs. Compare changes in driveTicks and driveSkippedSlots within the same drive generation.
+
+CPU statistics are sampled once per second. Count each cpuSampleMs once. cpuBusyPct spans the whole Pi, cpuPeakCorePct reports the busiest individual core and cpuSupervisorPct measures the supervisor process relative to one core. A value above 100 for the process is possible.
 
 For map handoffs compare requestedMapId with gridId. Grid request and acceptance timestamps are independent. Check gridRequestedId against gridId before subtracting them. Plan timestamps refer to the last accepted plan and identify its planGridId.
 

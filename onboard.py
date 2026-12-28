@@ -32,6 +32,28 @@ def route_snapshot(packet, cached):
     del compact['points']
     return dict(packet,lidar=compact)
 
+def snapshot_reply(d, cached):
+    if not hasattr(d, 'prepared_points'):
+        return result(200,route_snapshot(d.telemetry(),cached))
+    packet = route_snapshot(d.telemetry(decision=True),cached)
+    scan = packet['lidar']
+    prepared = d.prepared_points
+    if prepared is None or scan.get('points') is not prepared[0]:
+        # Either reuse_points is set, or a new sweep raced this read. In the
+        # latter case encode the original snapshot, never a newer set of rays.
+        return result(200,packet)
+    # Both objects are freshly built. Reuse only the JSON array created from
+    # this exact immutable sweep. Keep ordinary JSON and the same wire format.
+    fields = dict(packet)
+    fields.pop('lidar')
+    dynamic = dict(scan)
+    dynamic.pop('points')
+    def encode(obj):
+        return json.dumps(obj,separators=(',',':'),allow_nan=False).encode()
+    body = encode(fields)[:-1]+b',"lidar":'+encode(dynamic)[:-1]+b',"points":'+prepared[1]+b'}}'
+    return result(200,body)
+
+
 def command(d, request):
     """Route requests are a subset of ordinary drive commands. The runner
     cannot arm, select a speed, supply a PIN or mint an operator lease.
@@ -102,7 +124,7 @@ def dispatcher(d, options):
     def dispatch(meta,body):
         op=meta['op']
         if op=='snapshot':
-            return result(200,route_snapshot(d.telemetry(),meta.get('cachedScan')))
+            return snapshot_reply(d,meta.get('cachedScan'))
         if op=='layout':
             return result(200,d.robot_geometry)
         if op=='command':

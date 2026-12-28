@@ -47,8 +47,9 @@ from uwb import ANCHORS, Ranges
 from follow_service import FollowService, BearingFeed
 from follow_grid import crop_grid
 from floor_occupancy import LiveFloor
-from floor_updates import Edits, Evidence
-from control_timing import DriveSnapshots, POSE_PERIOD, next_slot
+from floor_updates import Edits
+from floor_revision import revise_floor, enqueue_frame
+from control_timing import CpuLoad, DriveSnapshots, POSE_PERIOD, next_slot
 
 ROOT = Path(__file__).resolve().parent
 CAMERA = '/dev/v4l/by-id/usb-Arducam_Technology_Co.__Ltd._Arducam_1080P_Low_Light_UC684-video-index0'
@@ -98,6 +99,7 @@ map_reset = {'ticket': 0, 'pending': False, 'error': None, 'started': 0.0}
 bulk_revision = 0
 samples = {}
 camera_times = {}
+prepared_points = None
 
 def frame_people(frame_id, jpeg, *, bearing_only=False):
     cached = bearings.for_video(frame_id)
@@ -113,7 +115,14 @@ commands = {}
 sequence = 0
 
 def record(key, value, *, odom_gap=()):
-    global sequence, sensor_revision
+    global sequence, sensor_revision, prepared_points
+    # Published sweeps are immutable. Pre-encode each sweep once, outside
+    # the sample lock. The live anchor, safety state and ages stay uncached.
+    if key=='lidar' and value and value.get('points'):
+        pts = value['points']
+        prepared = (pts, json.dumps(pts,separators=(',',':'),allow_nan=False).encode())
+    else:
+        prepared = None
     with lock:
         sequence += 1
         samples[key] = (sequence, time.monotonic(), value)
@@ -121,6 +130,7 @@ def record(key, value, *, odom_gap=()):
             sensor_revision = sequence
             sensor_update.notify_all()
         if key == 'lidar':
+            prepared_points = prepared
             scan_received.set()
             if map_reset['pending']:
                 home_history.clear()
@@ -271,10 +281,7 @@ def floor_snapshot(last_scan):
         return None
     # The durable grid has its own consumer. Never block the live obstacle
     # reader, and never classify the same revolution as two observations.
-    try:
-        floor_frames.put_nowait((ticket, sweep, aligned['pose']))
-    except queue.Full:
-        pass
+    enqueue_frame(sys.modules[__name__], ticket, sweep, aligned['pose'])
     return dict(clock_ms=round(time.time()*1000), lidar=dict(id=sid, stamp=stamp, points=sweep['points']),
                 mapping=dict(reset=dict(ticket=ticket, pending=False), wheels_online=True,
                              pose_stamp_ms=target, odom_stamp_ms=target, odom_pose=aligned['odom_pose']))
@@ -695,7 +702,15 @@ def repeat(collector):
         stop_event.wait(2)
 
 def watch_hardware():
+    meter = CpuLoad()
     while not stop_event.wait(1):
+        try:
+            with open('/proc/stat') as counters:
+                load = meter.update(counters,time.monotonic(),time.process_time(),time.time_ns()//1_000_000)
+            if load is not None:
+                record('route_load',load)
+        except (OSError,ValueError):
+            pass
         now = time.monotonic()
         with lock:
             stale = [
@@ -730,7 +745,7 @@ def botdrive(path, data=None):
             with urlopen(request, timeout=.3) as result:
                 status,code = json.load(result),result.status
         reply = {key: status[key] for key in (
-            'drive_generation', 'drive_seq', 'drive_skipped_slots', 'rpm_mono_ms', 'odom_rpm',
+            'drive_generation', 'drive_seq', 'drive_skipped_slots', 'drive_ticks', 'rpm_mono_ms', 'odom_rpm',
             'armed', 'online', 'estop', 'fault', 'volts', 'level', 'levels',
             'message', 'web_arm_session', 'driver', 'rpm', 'rpm_stamp_ms', 'rpm_sample_id', 'remote', 'pin', 'mine', 'follow_active', 'follow_capable',
         ) if key in status}
@@ -924,74 +939,36 @@ def floor_trusted():
     return (not map_library.blocked and not status.get('drift') and
             status.get('state') not in ('disagree','unavailable') and not status.get('ambiguous'))
 
-def revise_floor():
-    global floor_edits
-    epoch = evidence = None
-    due = 0
-    while not stop_event.is_set():
-        try:
-            ticket,scan,pose = floor_frames.get(timeout=.25)
-        except queue.Empty:
-            continue
-        try:
-            if not floor_trusted() or not 0 <= time.time()-scan['stamp'] <= .25:
-                evidence = epoch = None
-                continue
-            with lock:
-                base = sample('source_grid',math.inf)[1]
-                if base is None or ticket != map_reset['ticket'] or map_reset['pending']:
-                    continue
-                seed = floor_edits
-            if ticket != epoch:
-                evidence,epoch = Evidence(seed),ticket
-            evidence.observe(base,scan,pose,robot_geometry)
-            if not evidence.dirty or time.monotonic()<due:
-                continue
-            next_edits = evidence.freeze()
-            pair = working_grid(base,next_edits)
-            if not floor_trusted():
-                evidence = epoch = None
-                continue
-            with lock:
-                if (ticket != map_reset['ticket'] or map_reset['pending'] or
-                        base is not sample('source_grid',math.inf)[1]):
-                    continue
-                floor_edits = next_edits
-                if pair[1]['raw_cells'] != sample('follow_grid',math.inf)[1]['raw_cells']:
-                    publish_grid(pair)
-                evidence.dirty=False
-            due = time.monotonic()+.5
-        except Exception as error:
-            print('Floor revision skipped',str(error)[:160],flush=True)
-            evidence = epoch = None
-            stop_event.wait(.5)
-
-def telemetry(compact=False, *, viewer=False, sensor_bridge=False):
+def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=False):
     global trajectory_until
     if viewer or compact:
         trajectory_until = time.monotonic()+4.
-    camera_id, _ = sample('camera')
-    lidar_id, sweep = sample('lidar')
-    cpu_id, cpu = sample('cpu')
-    imu_id, imu = sample('imu', 6)
-    _, ros = sample('ros', 8)
-    map_id, _ = sample('map', math.inf)
-    trajectory_id, _ = sample('trajectory', math.inf)
-    _, pose = sample('map_pose', 4)
-    _, drive_status = sample('drive_status', 1.1)
+    if not decision:
+        camera_id, _ = sample('camera')
+        cpu_id, cpu = sample('cpu')
+        imu_id, imu = sample('imu', 6)
+    # Take one coherent set of references before interpolating or encoding.
     with lock:
+        lidar_id, sweep = sample('lidar')
+        _, ros = sample('ros', 8)
+        map_id, _ = sample('map', math.inf)
+        trajectory_id, _ = sample('trajectory', math.inf)
+        _, pose = sample('map_pose', 4)
+        _, drive_status = sample('drive_status', 1.1)
         reset = {key: map_reset[key] for key in ('ticket', 'pending', 'error')}
+        history = tuple(pose_history) if sweep and sweep.get('slot_count') else ()
+        readings = [sample(f'ultrasonic_{ch}', SONAR_MAX_AGE) for ch in channels]
+        sonar = sample('ultrasonic_stop',math.inf)[1] or ''
     if reset['pending']:
         map_id = 0
         pose = None
-    if ros and pose:
+    if ros and pose and not decision:
         topics = [*ros['topics'], '/demobot/odom']
         if map_id:
             topics.append('/map')
         ros = {**ros, 'topics': topics}
     ultrasonic = {}
-    for channel in channels:
-        sample_id, reading = sample(f'ultrasonic_{channel}', SONAR_MAX_AGE)
+    for channel, (sample_id, reading) in zip(channels, readings):
         ultrasonic[str(channel)] = {
             'id': sample_id,
             **(reading or {'state': 'unavailable', 'meters': None}),
@@ -1015,8 +992,6 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False):
     # One small odometry anchor per scan for planning and display. Only
     # the private ROS bridge needs the full wheel history and ray timings.
     if lidar_data['timed'] and not reset['pending']:
-        with lock:
-            history = tuple(pose_history)
         window = motion_window(history, reset['ticket'], sweep['stamp']*1000, sweep['period'])
         if sensor_bridge:
             lidar_data.update(slots=sweep['slots'], slot_count=sweep['slot_count'], motion=window)
@@ -1026,6 +1001,12 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False):
                 lidar_data.update(scan_odom=anchor, scan_ticket=reset['ticket'])
     clock_ms = round(time.time() * 1000)
     floor = None if not pose else live_floor.read(reset['ticket'], lidar_id, clock_ms)
+    if decision:
+        return dict(clock_ms=clock_ms, lidar=lidar_data, ultrasonic=ultrasonic,
+                    ultrasonic_stop=sonar, drive=drive_status, ros={'online':bool(ros and ros.get('online'))},
+                    load=sample('route_load',3)[1],
+                    mapping=dict(id=map_id, trajectory_id=0 if reset['pending'] else trajectory_id,
+                                 reset=reset, floor=floor, **(pose or {'pose':None,'wheels_online':False})))
     # Active route and Follow workers export their actual decision inputs.
     # Do not feed a previous decision back to the worker as a new observation.
     navigation = None
@@ -1041,7 +1022,7 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False):
         'lidar': lidar_data,
         'slam_wall_restore': map_library.wall_restore,
         'ultrasonic': ultrasonic,
-        'ultrasonic_stop': sample('ultrasonic_stop', math.inf)[1] or '',
+        'ultrasonic_stop': sonar,
         'thermal': {'cpu_id': cpu_id, 'cpu_c': cpu, 'imu_id': imu_id, 'imu_c': imu},
         'ros': ros or {'online': False, 'topics': []},
         'drive': drive_status,
@@ -1646,6 +1627,9 @@ class DashboardServer(ThreadingHTTPServer):
         return not self.networks or any(peer in network and local in network for network in self.networks)
 
 def main():
+    # Only the Pi supervisor shares one interpreter among sensor and control
+    # threads. Limit how long Python work can defer a ready socket reader.
+    sys.setswitchinterval(min(sys.getswitchinterval(),.001))
     global ros_token, ros_channels, robot_geometry, drive_turn_gain
     parser = argparse.ArgumentParser()
     parser.add_argument('--listen', action='append', default=[])
@@ -1675,7 +1659,7 @@ def main():
     with Service(dispatcher(sys.modules[__name__],args)) as service, ThreadPoolExecutor(max_workers=12+len(ANCHORS)) as pool:
         pool.submit(service.serve_forever)
         gateway = subprocess.Popen([sys.executable,'-B','-u',str(ROOT/'web_gateway.py'),json.dumps(config)])
-        pool.submit(revise_floor)
+        pool.submit(revise_floor, sys.modules[__name__])
         pool.submit(live_floor.run, ROOT, floor_snapshot, stop_event)
         pool.submit(bearings.run, stop_event)
         for anchor in ANCHORS:

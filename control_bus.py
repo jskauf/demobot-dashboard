@@ -110,22 +110,64 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             self.path.unlink(missing_ok=True)
             self.path = None
 
+class FramedReader:
+    """One recv for the usual small request. Keep fragmented and pipelined frames distinct."""
+    def __init__(self):
+        self.pending = b''
+        self.first_us = 0
+
+    def read(self, sock, deadline, ceiling):
+        packet = self.pending
+        self.pending = b''
+        if not packet:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError('IPC deadline exceeded')
+            sock.settimeout(left)
+            packet = sock.recv(16384)
+            if not packet:
+                raise EOFError
+        self.first_us = time.monotonic_ns() // 1000
+        if len(packet) < HEADER.size:
+            packet += receive(sock, HEADER.size-len(packet), deadline)
+        size, n = HEADER.unpack_from(packet)
+        if not 1 <= size <= MAX_META or n > ceiling:
+            raise ValueError('Invalid local message size')
+        split = HEADER.size + size
+        end = split + n
+        if len(packet) < end:
+            packet += receive(sock, end-len(packet), deadline)
+        header = json.loads(packet[HEADER.size:split])
+        if not isinstance(header, dict):
+            raise ValueError('Invalid local header')
+        self.pending = packet[end:]
+        return header, packet[split:end]
+
+
 class Channel(socketserver.BaseRequestHandler):
     def handle(self):
         sock = self.request
+        reader = FramedReader()
+        previous_write = None
         try:
             while True:
-                meta, body = read_packet(sock, time.monotonic()+120, 2_000_000)
+                meta, body = reader.read(sock, time.monotonic()+120, 2_000_000)
                 trace = meta.get('profile') is True and meta.get('op') in ('snapshot', 'command')
                 if trace:
                     received = time.monotonic_ns()
+                    start_cpu = time.thread_time_ns()
                 response, data = self.server.dispatch(meta, body)
                 sock.settimeout(1.5)
                 if trace:
                     # Local timestamps only. No user- or client-supplied
                     # timing data participates in authorization or expiry.
-                    response = dict(response, received_us=received//1000, ready_us=time.monotonic_ns()//1000)
+                    response = dict(response, first_us=reader.first_us, received_us=received//1000,
+                                    handler_cpu_us=(time.thread_time_ns()-start_cpu)//1000,
+                                    ready_us=time.monotonic_ns()//1000)
+                    if previous_write:
+                        response['previous_write_us'] = previous_write
                 send_packet(sock, response, data)
+                previous_write = time.monotonic_ns()//1000 if trace else None
         except (OSError, EOFError, ValueError, TypeError, KeyError, struct.error):
             return
 

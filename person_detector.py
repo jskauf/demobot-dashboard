@@ -12,7 +12,8 @@ import math
 import os
 from pathlib import Path
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
 MODEL = Path(__file__).resolve().parent / 'models' / 'yolov8s_h8.hef'
@@ -306,13 +307,23 @@ def _infer(completed, detect, *args):
     completed.append(detect(*args))
 
 
-def _serve(link, stream, detect):
-    # The camera subprocess has an 85ms response deadline. Drop late pose
-    # results within this process so a single slow frame cannot reset Hailo.
+FRAME_TIMEOUT = .085
+INFERENCE_WAIT = .068
+WORKER_TIMEOUT = .8
+MAX_FRAME_AGE_MS = 220
+# A tagged worker echoes the generation, source frame and unique request number.
+# The latter distinguishes unstamped images and separate requests for one image.
+_TAG = struct.Struct('!QQQ')
+_MEASURE = struct.Struct('!IB')  # inference wait in microseconds, outcome flags
+_PARTIAL, _BUSY, _PROGRESS = 1, 2, 4
+
+
+def _serve(link, stream, detect, *, tagged=False):
+    # Return partial boxes from this frame while optional native work completes.
     # Only the worker uses the accelerator, and no work ever queues behind it.
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = None
-        link.sendall(b'R')
+        link.sendall(b'T' if tagged else b'R')
         while True:
             header = stream.read(4)
             if not header:
@@ -323,13 +334,20 @@ def _serve(link, stream, detect):
             length &= ~(BEARING_ONLY | WITH_REID)
             if not 0 < length <= 1_000_000:
                 break
+            tag = stream.read(_TAG.size) if tagged else b''
+            if tagged and len(tag) != _TAG.size:
+                break
             jpeg = stream.read(length)
             if len(jpeg) != length:
                 break
             rows = None
+            flags = _BUSY
+            started = time.monotonic_ns()
             if pending is None or pending.done():
+                flags = 0
                 if pending is not None:
                     pending.result()  # propagate any delayed native failure
+                    flags |= _PROGRESS  # prior frame finished, its result stays discarded
                 partial, completed = [], []
                 if bearing_only and with_reid:
                     pending = pool.submit(_infer, completed, detect, jpeg, partial, True, True)
@@ -338,13 +356,18 @@ def _serve(link, stream, detect):
                 else:
                     pending = pool.submit(_infer, completed, detect, jpeg, partial)
                 try:
-                    pending.result(timeout=.068)
+                    pending.result(timeout=INFERENCE_WAIT)
                     rows = completed[0]
                     pending = None
+                    flags |= _PROGRESS
                 except FutureTimeout:
                     rows = partial.copy() or None
+                    if rows is not None:
+                        flags |= _PARTIAL
+            wait_us = (time.monotonic_ns()-started)//1000
+            timing = _MEASURE.pack(wait_us, flags) if tagged else b''
             result = json.dumps(rows, separators=(',', ':'), allow_nan=False).encode()
-            link.sendall(struct.pack('!H', len(result)) + result)
+            link.sendall(struct.pack('!H', len(result)) + tag + timing + result)
             # Don't retain the last frame or its descriptors when Follow ends.
             del rows, result, jpeg
             partial = completed = None
@@ -352,18 +375,45 @@ def _serve(link, stream, detect):
 
 def _run(link):
     with link, link.makefile('rb') as stream, detector() as detect:
-        _serve(link, stream, detect)
+        _serve(link, stream, detect, tagged=True)
+
+
+@dataclass
+class _Frame:
+    jpeg: bytes
+    key: tuple
+    bearing_only: bool
+    private: bool
+    queued: float
+    done: threading.Event = field(default_factory=threading.Event)
+    answer: bytes = b'null'
+    reason: str = 'busy'
+    vectors: tuple = ()
+
+    def current(self):
+        stamp = self.key[1]
+        return (time.monotonic() - self.queued < FRAME_TIMEOUT and
+                (stamp is None or 0 <= time.time()*1000 - stamp < MAX_FRAME_AGE_MS))
 
 
 class People:
+    """One detector socket owner. Callers can expire without abandoning a reply."""
     def __init__(self):
         self.lock = threading.Lock()
+        self.io = ThreadPoolExecutor(max_workers=1, thread_name_prefix='detector-io')
+        self.active = self.latest = None
+        self.closed = False
         self.process = self.link = None
+        self.generation = self.sequence = 0
+        self.tagged = False
         self.retry_at = 0
         self.results = {}
         self.reason = 'idle'
         self.null_since = None
         self.failures = 0
+        self.stage = 'idle'
+        self.stats = {}
+        self.log_at = time.monotonic()+30
 
     def _open(self):
         self.link, peer = socket.socketpair()
@@ -371,110 +421,233 @@ class People:
             self.process = subprocess.Popen(
                 [sys.executable, '-B', str(Path(__file__).resolve()), str(peer.fileno())],
                 pass_fds=(peer.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-        self.link.settimeout(.085)
+        self.generation += 1
         self.ready = False
         self.started = time.monotonic()
 
     def _close(self):
         if self.link:
-            self.link.close()
+            with suppress(OSError):
+                self.link.close()
             self.link = None
         if self.process:
             if self.process.poll() is None:
-                self.process.terminate()
+                with suppress(ProcessLookupError):
+                    self.process.terminate()
             try:
                 self.process.wait(.15)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+                with suppress(ProcessLookupError):
+                    self.process.kill()
+                try:
+                    self.process.wait(.15)
+                except subprocess.TimeoutExpired:
+                    # A stuck driver must not block shutdown or spawn a second
+                    # accelerator owner. Recheck this child before reopening.
+                    return
             self.process = None
 
     def close(self):
         with self.lock:
-            self._close()
+            self.closed = True
+            self.results.clear()
+            if self.latest:
+                self.latest.done.set()
+                self.latest = None
+        self.io.shutdown(wait=True)
+        self._close()
 
-    def _read(self, n):
+    def _read(self, n, deadline):
         chunks = bytearray()
         while len(chunks) < n:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError('Detector reply stalled')
+            self.link.settimeout(left)
             part = self.link.recv(n - len(chunks))
             if not part:
                 raise ConnectionError('Detector exited')
             chunks.extend(part)
         return bytes(chunks)
 
-    def boxes(self, jpeg, *, frame_id=None, captured_ms=None, bearing_only=False, descriptors=None):
-        # Serialize only accelerator requests. Never hold the drive or camera
-        # capture locks while waiting. Same source frame shares one result.
-        if time.monotonic() < self.retry_at:
-            self.reason = 'restarting'
-            return b'null'
-        if not self.lock.acquire(timeout=.070):
-            self.reason = 'busy'
-            return b'null'
-        try:
-            if captured_ms is not None and not 0 <= time.time()*1000-captured_ms < 220:
-                self.reason = 'stale image'
-                return b'null'
-            key = (frame_id, captured_ms)
-            private = bearing_only and descriptors is not None
-            if not private and frame_id is not None and key in self.results:
-                return self.results[key]
-            if self.process is None:
-                self._open()
-            if not self.ready:
-                if not select.select([self.link], [], [], 0)[0]:
-                    if time.monotonic() - self.started > 6:
-                        raise TimeoutError('Detector startup timed out')
-                    self.reason = 'warming up'
-                    return b'null'
-                if self._read(1) != b'R':
-                    raise ConnectionError('Detector failed to start')
-                self.ready = True
-            length = len(jpeg) | (BEARING_ONLY if bearing_only else 0) | (WITH_REID if private else 0)
-            self.link.sendall(struct.pack('!I', length) + jpeg)
-            size, = struct.unpack('!H', self._read(2))
-            if not 2 <= size <= 6000:
-                raise ValueError('Invalid detection size')
-            result = self._read(size)
-            if result == b'null':
-                now = time.monotonic()
-                self.reason = 'inference delayed'
-                if self.null_since is None:
-                    self.null_since = now
-                elif now-self.null_since > .8:
-                    raise TimeoutError('No completed inference')
-                return result
-            # An empty but completed detection also proves worker progress.
+    def _count(self, metric):
+        self.stats[metric] = self.stats.get(metric,0)+1
+
+    def _peak(self, metric, seconds):
+        self.stats[metric] = max(self.stats.get(metric,0),round(seconds*1000,2))
+
+    def _exchange(self, frame):
+        self.stage = 'startup'
+        if self.process is not None and self.link is None:
+            if self.process.poll() is None:
+                frame.reason = 'restarting'
+                return
+            self.process = None
+        if self.process is None:
+            self._open()
+        if not self.ready:
+            if not select.select([self.link], [], [], 0)[0]:
+                if time.monotonic() - self.started > 6:
+                    raise TimeoutError('Detector startup timed out')
+                frame.reason = 'warming up'
+                return
+            hello = self._read(1, time.monotonic()+WORKER_TIMEOUT)
+            if hello not in (b'R',b'T'):
+                raise ConnectionError('Detector failed to start')
+            self.tagged = hello == b'T'
+            self.ready = True
+        if not frame.current():
+            frame.reason = 'stale image'
+            return
+        self.sequence += 1
+        tag = _TAG.pack(self.generation,frame.key[0] or 0,self.sequence) if self.tagged else b''
+        length = len(frame.jpeg) | (BEARING_ONLY if frame.bearing_only else 0) | (WITH_REID if frame.private else 0)
+        self.stage = 'send'
+        start = time.monotonic()
+        self._peak('queueMaxMs', start-frame.queued)
+        deadline = start+WORKER_TIMEOUT
+        self.link.settimeout(WORKER_TIMEOUT)
+        self.link.sendall(struct.pack('!I', length) + tag + frame.jpeg)
+        sent = time.monotonic()
+        self._peak('sendMaxMs', sent-start)
+        self.stage = 'header'
+        # A single header read also covers the identity and worker timings.
+        header = self._read(2+(_TAG.size+_MEASURE.size if self.tagged else 0), deadline)
+        size, = struct.unpack_from('!H',header)
+        if not 2 <= size <= 6000:
+            raise ValueError('Invalid detection size')
+        flags = 0
+        if self.tagged:
+            self.stage = 'frame tag'
+            if header[2:2+_TAG.size] != tag:
+                raise ValueError('Wrong detector reply')
+            wait_us,flags = _MEASURE.unpack_from(header,2+_TAG.size)
+            self._peak('inferenceWaitMaxMs',wait_us/1e6)
+            if flags & _PARTIAL:
+                self._count('partial')
+            if flags & _BUSY:
+                self._count('workerBusy')
+        self.stage = 'body'
+        result = self._read(size, deadline)
+        now = time.monotonic()
+        self._peak('receiveMaxMs', now-sent)
+        self._count('replies')
+        # The reader always consumes the complete reply, including after the
+        # caller left. An expired image may prove progress, never identity.
+        if flags & _PROGRESS or result != b'null':
             self.null_since = None
             self.failures = 0
-            self.reason = 'ready'
-            rows = json.loads(result)
-            if not isinstance(rows, list) or not rows or not isinstance(rows[-1],dict):
+        if result == b'null':
+            frame.reason = 'inference delayed'
+            if self.null_since is None:
+                self.null_since = now
+            elif now-self.null_since > WORKER_TIMEOUT:
+                self.stage = 'inference'
+                raise TimeoutError('No completed inference')
+            return
+        if not frame.current():
+            frame.reason = 'inference delayed'
+            self._count('lateReplies')
+            return
+        self.stage = 'decode'
+        rows = json.loads(result)
+        if not isinstance(rows,list) or not rows or not isinstance(rows[-1],dict):
+            raise ValueError('Invalid detection payload')
+        reid = rows[-1].pop('reid', None)
+        if frame.private and isinstance(reid,list) and len(reid)==len(rows)-1:
+            frame.vectors = tuple(_valid_descriptor(v) for v in reid)
+        if None not in frame.key:
+            rows[-1]['poseMs'] = frame.key[1]
+        frame.answer = json.dumps(rows, separators=(',',':'), allow_nan=False).encode()
+        frame.reason = 'ready'
+
+    def _process(self):
+        while True:
+            with self.lock:
+                frame = self.active
+            try:
+                if time.monotonic() < self.retry_at:
+                    frame.reason = 'restarting'
+                elif not self.closed:
+                    self._exchange(frame)
+            except Exception as error:
+                # This is the sole reader. A failure must release queued
+                # callers, and logs must never include private response data.
+                with suppress(OSError):
+                    print('Person detection unavailable:',self.stage,type(error).__name__,file=sys.stderr,flush=True)
+                self.null_since = None
+                frame.reason = 'detector restarted'
+                self.failures = min(5,self.failures+1)
+                self.retry_at = time.monotonic() + min(10,.5*2**(self.failures-1))
+                self._count('restarts')
+                with self.lock:
+                    self.results.clear()
+                self._close()
+            with self.lock:
+                if frame.current() and not self.closed and frame.answer != b'null' and None not in frame.key:
+                    self.results[frame.key] = frame.answer
+                    if len(self.results)>3:
+                        del self.results[next(iter(self.results))]
+                frame.done.set()
+                self.active,self.latest = self.latest,None
+                more = self.active is not None
+                now = time.monotonic()
+                report = None
+                if now >= self.log_at:
+                    report,self.stats = self.stats,{}
+                    self.log_at = now+30
+            if report:
+                with suppress(OSError):
+                    print('Detector timing',json.dumps(report),file=sys.stderr,flush=True)
+            if not more:
+                return
+
+    def boxes(self, jpeg, *, frame_id=None, captured_ms=None, bearing_only=False, descriptors=None):
+        key = (frame_id,captured_ms)
+        private = bearing_only and descriptors is not None
+        frame = _Frame(jpeg,key,bearing_only,private,time.monotonic())
+        with self.lock:
+            if self.closed or time.monotonic() < self.retry_at:
+                self.reason = 'restarting'
                 return b'null'
-            # Private descriptors must never enter video, HTTP headers or
-            # shared caches, even for unstamped or bearing-only public calls.
-            reid = rows[-1].pop('reid', None)
-            if private and isinstance(reid, list) and len(reid) == len(rows)-1:
-                descriptors.extend(_valid_descriptor(v) for v in reid)
-            if frame_id is None or captured_ms is None:
-                return json.dumps(rows, separators=(',',':'), allow_nan=False).encode()
-            # Stamp capture, never completion, cache lookup or HTTP response.
-            rows[-1]['poseMs'] = captured_ms
-            result = json.dumps(rows, separators=(',',':'), allow_nan=False).encode()
-            self.results[key] = result
-            if len(self.results)>3:
-                del self.results[next(iter(self.results))]
-            return result
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print('Person detection unavailable:', error, file=sys.stderr)
-            self.null_since = None
-            self.reason = 'detector restarted'
-            self.failures = min(5,self.failures+1)
-            self.retry_at = time.monotonic() + min(10, .5*2**(self.failures-1))
-            self._close()
+            if not frame.current():
+                self.reason = 'stale image'
+                return b'null'
+            if not private and frame_id is not None and key in self.results:
+                return self.results[key]
+            # Share only public, stamped requests. Private results belong to
+            # one Follow caller, including across rapid session changes.
+            match = next((q for q in (self.active,self.latest) if q and not q.private
+                          and not private and None not in key and key==q.key),None)
+            if match:
+                frame = match
+            elif self.active is None:
+                self.active = frame
+                self.io.submit(self._process)
+            else:
+                if self.latest:
+                    old = self.latest
+                    if ((old.private and not private) or
+                            (captured_ms is not None and old.key[1] is not None and captured_ms < old.key[1])):
+                        self.reason = 'busy'
+                        return b'null'
+                    self._count('replaced')
+                    old.done.set()
+                self.latest = frame
+        left = max(0.,frame.queued+FRAME_TIMEOUT-time.monotonic())
+        if not frame.done.wait(left) or not frame.current():
+            with self.lock:
+                self._count('frameTimeouts')
+                if self.latest is frame:
+                    self.latest = None
+            self.reason = 'inference delayed'
             return b'null'
-        finally:
-            self.lock.release()
+        if self.closed:
+            return b'null'
+        self.reason = frame.reason
+        if private and frame.answer != b'null':
+            descriptors.extend(frame.vectors)
+        return frame.answer
 
 
 if __name__ == '__main__':

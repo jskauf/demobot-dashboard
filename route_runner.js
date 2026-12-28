@@ -158,20 +158,25 @@ function previousReturns(latest) {
 // Waypoints and Home share the motor service's nominal cadence. Short
 // spoken distance moves retain their separately tested ramp timing.
 const WAYPOINT_HZ = 40, VOICE_MOVE_HZ = 20;
+const WAYPOINT_RECOVERY_US = 2000;
 
 // One observation and command at a time. Charge all work (including the
 // acknowledgement and publication) to this interval. A late cycle gets one
 // fresh read after yielding to I/O, never a queue of missed timer ticks.
 function createDriveScheduler(tick, {
-  now = () => performance.now(), delay = setTimeout, cancelDelay = clearTimeout,
+  now, delay = setTimeout, cancelDelay = clearTimeout,
   defer = setImmediate, cancelDefer = clearImmediate,
 } = {}) {
-  let periodMs = null, stopped = false, cancel = null;
+  // Use the same monotonic epoch as the socket and trace stamps. Test clocks
+  // and the first argument to tick are in milliseconds.
+  const clockUs = now ? () => Math.round(now()*1000) : monoUs;
+  let periodUs = null, recoveryUs, deadline, previousWorkUs;
+  let stopped = false, cancel = null;
   function schedule(due) {
     if (stopped) return;
-    const left = due - now();
+    const left = due - clockUs();
     if (left > 0) {
-      const timer = delay(() => runOnce(due), Math.ceil(left));
+      const timer = delay(() => runOnce(due), Math.ceil(left/1000));
       cancel = () => cancelDelay(timer);
     } else {
       const wake = defer(() => runOnce(due));
@@ -181,17 +186,26 @@ function createDriveScheduler(tick, {
   async function runOnce(due) {
     cancel = null;
     if (stopped) return;
-    const at = now();
+    const at = clockUs();
     // Node may wake a fractional millisecond early.
-    if (at < due) return schedule(due);
-    await tick(at);
-    schedule(at + periodMs);
+    if (due !== undefined && at < due) return schedule(due);
+    deadline ??= at;
+    const skippedSlots = Math.floor((at-deadline)/periodUs);
+    // Keep the waypoint clock anchored through ordinary timer jitter. After
+    // a slow reply or a missed slot, discard the debt and start fresh. Voice
+    // moves always keep their original start-relative ramp.
+    if (!recoveryUs || previousWorkUs >= periodUs || skippedSlots) deadline = at;
+    await tick(at/1000, {schedulerDueUs:due ?? at, schedulerStartUs:at, previousWorkUs, skippedSlots});
+    previousWorkUs = clockUs()-at;
+    deadline += periodUs;
+    schedule(Math.max(deadline, at + periodUs - recoveryUs));
   }
   return {
     start({voiceMove = false} = {}) {
-      if (periodMs !== null || stopped) return;
-      periodMs = 1000 / (voiceMove ? VOICE_MOVE_HZ : WAYPOINT_HZ);
-      return runOnce(-Infinity);
+      if (periodUs !== null || stopped) return;
+      periodUs = 1e6 / (voiceMove ? VOICE_MOVE_HZ : WAYPOINT_HZ);
+      recoveryUs = voiceMove ? 0 : WAYPOINT_RECOVERY_US;
+      return runOnce();
     },
     stop() {
       stopped = true;
@@ -223,7 +237,7 @@ function run() {
   let lastHealthy = performance.now();
   let lastDrive = null;
   let lastVoiceMotion = null;
-  const scheduler = createDriveScheduler(driveTick);
+  const scheduler = createDriveScheduler((_, stamps) => driveTick(performance.now(), stamps));
   let finishing = null;
   let lastState = '';
   let lastReport = 0;
@@ -362,12 +376,12 @@ function run() {
     if (finishing === null) void finish('Planner exited');
   });
 
-  async function driveTick(started) {
+  async function driveTick(started, schedulerTiming) {
     if (finishing !== null) return;
     const tickMs = previousTick === null ? null : Math.round(started-previousTick);
     previousTick = started;
     let readMs = null;
-    const stamps = {tickStartUs:monoUs(),...lastOutput};
+    const stamps = {tickStartUs:monoUs(),...schedulerTiming,...lastOutput};
     try {
       let issue = '';
       try {

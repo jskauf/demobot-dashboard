@@ -59,7 +59,69 @@ test('waypoints run at 40 Hz while spoken distance moves keep their 20 Hz ramp',
   assert.deepEqual(await replay([5,10,26], {voiceMove:true}), [50,50,50]);
 });
 
-test('early timers recheck the clock, late timers rebase on the actual start', async () => {
+test('ordinary wake delay stays on the 25 ms clock, with at most 2 ms recovery per interval', async () => {
+  const timer = clock(), starts = [], trace = [];
+  const scheduler = createDriveScheduler((at, stamps) => {
+    starts.push(at);
+    trace.push(stamps);
+  }, timer);
+  await scheduler.start();
+  for (const late of [1,1,5,0,0,0]) await timer.fire(late);
+  assert.deepEqual(starts, [0,26,51,80,103,126,150]);
+  assert.deepEqual(trace.map(r => r.schedulerDueUs), [0,25000,50000,75000,103000,126000,150000]);
+  assert.deepEqual(trace.map(r => r.schedulerStartUs), starts.map(t => t*1000));
+  assert.ok(trace.every(r => r.skippedSlots === 0));
+  scheduler.stop();
+});
+
+test('trace keeps fractional work and wake delay separate', async () => {
+  const timer = clock(), trace = [];
+  const scheduler = createDriveScheduler((at, stamps) => {
+    trace.push(stamps);
+    timer.advance(12.345);
+  }, timer);
+  await scheduler.start();
+  await timer.fire();
+  assert.equal(trace[0].previousWorkUs, undefined);
+  assert.deepEqual(trace[1], {schedulerDueUs:25000, schedulerStartUs:25345,
+                              previousWorkUs:12345, skippedSlots:0});
+  scheduler.stop();
+});
+
+test('a delayed acknowledgement discards missed slots and resets the clock without catch-up', async () => {
+  const timer = clock(), starts = [], trace = [];
+  let ack;
+  const scheduler = createDriveScheduler((at, stamps) => {
+    starts.push(at);
+    trace.push(stamps);
+    if (starts.length === 2) return new Promise(resolve => { ack = resolve; });
+  }, timer);
+  await scheduler.start();
+  const waiting = timer.fire(4);
+  timer.advance(115);
+  assert.equal(timer.pending(), null);
+  ack();
+  await waiting;
+  await timer.fire();
+  await timer.fire();
+  assert.deepEqual(starts, [0,29,144,169]);
+  assert.equal(trace[2].previousWorkUs, 115000);
+  assert.equal(trace[2].skippedSlots, 3);
+  assert.equal(trace[3].skippedSlots, 0);
+  scheduler.stop();
+});
+
+test('voice timing remains start-relative after a late wake', async () => {
+  const timer = clock(), starts = [];
+  const scheduler = createDriveScheduler(at => starts.push(at), timer);
+  await scheduler.start({voiceMove:true});
+  await timer.fire(4);
+  await timer.fire();
+  assert.deepEqual(starts, [0,54,104]);
+  scheduler.stop();
+});
+
+test('early timers recheck the clock, a missed slot rebases on the actual start', async () => {
   const timer = clock(), starts = [];
   const scheduler = createDriveScheduler(at => starts.push(at), timer);
   await scheduler.start();
