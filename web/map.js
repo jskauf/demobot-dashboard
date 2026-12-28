@@ -2655,7 +2655,17 @@ if (typeof module !== 'undefined' && module.exports) {
     const status = find('mapStatus');
     const detail = find('mapDetail');
     const follow = find('mapFollow');
+    const heading = find('mapHeading');
+    const headingUp = () => heading?.getAttribute('aria-pressed') === 'true';
     const center = { x: 0, y: 0 };
+    // One camera transform per frame. All inputs and planner coordinates stay
+    // in the original SLAM frame, including when the heading crosses +/- pi.
+    let viewYaw = 0, viewCos = 1, viewSin = 0;
+    function orient(yaw) {
+      viewYaw = yaw;
+      viewCos = Math.cos(yaw);
+      viewSin = Math.sin(yaw);
+    }
     let scale = 76;
     let pose = null;
     let tracked = false;
@@ -3298,25 +3308,32 @@ if (typeof module !== 'undefined' && module.exports) {
     }
 
     function screen(x, y, width, height) {
-      return [width / 2 - (y - center.y) * scale, height / 2 - (x - center.x) * scale];
+      const dx = x - center.x, dy = y - center.y;
+      return [width / 2 + (viewSin*dx - viewCos*dy)*scale,
+              height / 2 - (viewCos*dx + viewSin*dy)*scale];
     }
 
     function drawGrid(width, height) {
       const interval = scale < 42 ? 2 : 1;
       const grid = interval * scale;
-      const [ox, oy] = screen(0, 0, width, height);
+      const ox = center.y * scale, oy = center.x * scale;
+      const radius = Math.hypot(width, height) / 2;
+      ctx.save();
+      ctx.translate(width / 2, height / 2);
+      ctx.rotate(viewYaw);
       ctx.strokeStyle = '#23343b';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let x = ((ox % grid) + grid) % grid; x <= width; x += grid) {
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, height);
+      for (let x = ox - Math.ceil((radius + ox) / grid)*grid; x <= radius; x += grid) {
+        ctx.moveTo(x, -radius);
+        ctx.lineTo(x, radius);
       }
-      for (let y = ((oy % grid) + grid) % grid; y <= height; y += grid) {
-        ctx.moveTo(0, y);
-        ctx.lineTo(width, y);
+      for (let y = oy - Math.ceil((radius + oy) / grid)*grid; y <= radius; y += grid) {
+        ctx.moveTo(-radius, y);
+        ctx.lineTo(radius, y);
       }
       ctx.stroke();
+      ctx.restore();
     }
 
     function drawTile(width, height) {
@@ -3327,7 +3344,7 @@ if (typeof module !== 'undefined' && module.exports) {
       const h = image.height * resolution * scale;
       ctx.save();
       ctx.translate(x, y);
-      ctx.rotate(-origin[2] - Math.PI / 2);
+      ctx.rotate(viewYaw - origin[2] - Math.PI / 2);
       const pitch = resolution * scale;
       ctx.imageSmoothingEnabled = pitch * (window.devicePixelRatio || 1) < 1;
       ctx.drawImage(image, 0, -h, w, h);
@@ -3588,7 +3605,7 @@ if (typeof module !== 'undefined' && module.exports) {
         const start = screen(...robotPoint(sensor.x, sensor.y, robot), width, height);
         const reading = readings[sensor.channel];
         const live = reading?.state === 'live';
-        const angle = -robot[2] - (sensor.yaw_deg * Math.PI) / 180 - Math.PI / 2;
+        const angle = viewYaw - robot[2] - (sensor.yaw_deg * Math.PI) / 180 - Math.PI / 2;
         const ray = (live ? reading.meters : 0.28) * scale;
         const fan = Math.min(ray, 0.85 * scale);
         const cos = Math.cos(angle);
@@ -3649,7 +3666,7 @@ if (typeof module !== 'undefined' && module.exports) {
       const [x, y] = screen(robot[0], robot[1], width, height);
       ctx.save();
       ctx.translate(x, y);
-      ctx.rotate(-robot[2] - Math.PI / 2);
+      ctx.rotate(viewYaw - robot[2] - Math.PI / 2);
       const bodyScale = Math.max(52, scale);
       ctx.fillStyle = '#10292c';
       ctx.strokeStyle = '#69f1cc';
@@ -3690,7 +3707,10 @@ if (typeof module !== 'undefined' && module.exports) {
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.clearRect(0, 0, width, height);
       const robot = displayedPose() || [0, 0, 0];
-      if (tracked && follow.getAttribute('aria-pressed') === 'true') [center.x, center.y] = robot;
+      if (tracked && follow.getAttribute('aria-pressed') === 'true') {
+        [center.x, center.y] = robot;
+        if (headingUp() && Number.isFinite(robot[2])) orient(robot[2]);
+      }
       drawGrid(width, height);
       drawTile(width, height);
       drawObservedFloor(width, height);
@@ -3720,22 +3740,26 @@ if (typeof module !== 'undefined' && module.exports) {
       ctx.fillText(ruler + ' m', 17, height - 20);
     }
 
-    function setFollow(on) {
+    function setFollow(on, rotate = false) {
       follow.setAttribute('aria-pressed', String(on));
+      heading?.setAttribute('aria-pressed', String(on && rotate));
+      // A drag freezes the current view so it won't jump under the pointer.
+      // Explicitly returning to the ordinary follow view restores map axes.
+      if (!rotate && (on || !manualView)) orient(0);
       if (on) {
         manualView = false;
-        frameMap();
+        const target = displayedPose();
+        if (tracked && target) [center.x,center.y] = target;
       }
       redraw();
     }
 
-    // Screen axes are swapped on the LiDAR canvas. Preserve the point under the
-    // pointer or pinch midpoint while changing scale and applying translation.
+    // Inverse of screen() using the orientation of the last painted frame.
     function mapPoint(bounds, x, y) {
-      return [
-        center.x + (bounds.top + bounds.height / 2 - y) / scale,
-        center.y + (bounds.left + bounds.width / 2 - x) / scale,
-      ];
+      const px = (x - bounds.left - bounds.width / 2) / scale;
+      const py = (y - bounds.top - bounds.height / 2) / scale;
+      return [center.x + viewSin*px - viewCos*py,
+              center.y - viewCos*px - viewSin*py];
     }
     function zoom(factor) {
       const min = Math.max(0.1, Math.min(260, fitScale * 0.3));
@@ -3745,6 +3769,8 @@ if (typeof module !== 'undefined' && module.exports) {
       redraw();
     }
     function moveView(from, to, factor = 1) {
+      // While heading up, zoom around the robot. A deliberate pan unlocks it.
+      if (headingUp() && (from === to || from.span)) return zoom(factor);
       const bounds = canvas.getBoundingClientRect();
       const anchor = mapPoint(bounds, from.x, from.y);
       manualView = true;
@@ -3758,6 +3784,7 @@ if (typeof module !== 'undefined' && module.exports) {
     find('mapZoomOut').onclick = () => zoom(1 / 1.3);
     find('mapZoomIn').onclick = () => zoom(1.3);
     follow.onclick = () => setFollow(follow.getAttribute('aria-pressed') !== 'true');
+    if (heading) heading.onclick = () => setFollow(true, !headingUp());
 
     // Keep the decision stable through the inertial tail of a trackpad swipe.
     let wheelAt = -Infinity, horizontal = false;
@@ -3837,6 +3864,7 @@ if (typeof module !== 'undefined' && module.exports) {
       remembered = [];
       pendingSince = null;
       overlay.reset();
+      orient(0);
       clearTimeout(overlayExpiry);
       lastMapAttempt = -Infinity;
       if (people) showPeople('People · Waiting for position');

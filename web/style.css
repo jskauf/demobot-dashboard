@@ -110,6 +110,10 @@ h2 { font-size: 1.03rem; font-weight: 650; letter-spacing: -.012em; }
 .map-heading, .map-controls, .map-legend { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .map-controls :is(button, select, input) { min-height: 36px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: var(--panel); font-size: .85rem; }
 .map-controls button[aria-pressed="true"] { background: #203733; border-color: #548177; color: var(--mint); }
+.map-tracking { display: inline-flex; }
+.map-tracking #mapFollow { border-radius: 7px 0 0 7px; }
+.map-tracking #mapHeading { display: inline-flex; align-items: center; gap: 5px; border-radius: 0 7px 7px 0; margin-left: -1px; }
+.map-tracking button:focus-visible { position: relative; z-index: 1; }
 .map-select { display: grid; justify-items: center; gap: 2px; }
 #scanNote { font-size: .72rem; color: var(--amber); }
 #savedMapStop { padding: 7px 12px; background: #832c23; color: white; border: 1px solid #ed8e82; border-radius: 7px; font-weight: 600; margin: 0 5px 8px; }

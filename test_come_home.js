@@ -7,13 +7,17 @@ const layout = require('./geometry.json');
 
 async function fixture({blocked = false, armed = true, legacy = false, finishedMap = null} = {}) {
   const controls = {}, events = {}, starts = [], stopped = [];
+  let frame;
+  const rotations = [];
+  const drawing = new Proxy({rotate(a){rotations.push(a);},measureText(){return {width:40};}},
+    {get:(obj,key)=>obj[key] ?? (()=>{})});
   function element(id) {
     return controls[id] ??= {
       dataset: {}, setAttribute(name, value) { this[name] = value; }, getAttribute(name) { return this[name]; },
       querySelector() {}, setPointerCapture() {},
       addEventListener(name, action, options) { this[name] = action; this[name + 'Options'] = options; },
       getBoundingClientRect: () => ({width: 500, height: 500, left: 10, top: 30}),
-      getContext: () => ({drawImage() {}, getImageData: () => ({
+      getContext: () => id==='slamMap' ? drawing : ({drawImage() {}, getImageData: () => ({
         data: new Uint8Array(200 * 200 * 4).fill(blocked ? 18 : 220),
       })}),
     };
@@ -22,7 +26,7 @@ async function fixture({blocked = false, armed = true, legacy = false, finishedM
   const emit = (name, detail) => events['demobot-' + name]({detail});
   const context = {
     document: {getElementById: element, createElement: element, readyState: 'complete'},
-    performance: {now: () => 5000}, requestAnimationFrame() {}, ResizeObserver: class { observe() {} },
+    performance: {now: () => 5000}, requestAnimationFrame(fn) {frame=fn;}, Path2D:class {}, ResizeObserver: class { observe() {} },
     addEventListener(name, action) { events[name] = action; }, dispatchEvent() {}, CustomEvent: class {},
     Worker: class {
       constructor() {
@@ -59,7 +63,8 @@ async function fixture({blocked = false, armed = true, legacy = false, finishedM
   if (finishedMap) emit('route', finished);
   for (let i = 0; i < 3; i++) { tick(); await new Promise(setImmediate); }
   emit('route', finishedMap ? finished : {running: false, routeId: 'draft', goals: [[0,1]], loopToStart: true});
-  return {context, tick, emit, controls, starts, stopped, events};
+  return {context, tick, emit, controls, starts, stopped, events,
+    paint(){rotations.length=0;frame();return rotations;}};
 }
 
 test('home uses the mapping origin and preserves the loop draft and stop command', async () => {
@@ -109,7 +114,7 @@ test('running pre-upgrade dashboard uses the scoped starting location', async ()
 });
 
 async function gestureFixture() {
-  const {controls, context, events} = await fixture();
+  const {controls, context, events, tick, paint, starts} = await fixture();
   const map = controls.slamMap;
   await controls.waypointClear.onclick();
   controls.waypointEdit.onclick();
@@ -123,8 +128,30 @@ async function gestureFixture() {
     await controls.waypointClear.onclick();
     return goal;
   }
-  return {map, controls, events, point, selection, readPoint};
+  return {map, controls, events, point, selection, readPoint, tick, paint, starts};
 }
+
+test('heading up keeps robot forward, rotates tile and inverts taps throughout a turn', async () => {
+  const {controls, readPoint, tick, paint, starts, map} = await gestureFixture();
+  controls.mapHeading.onclick();
+  assert.equal(controls.mapFollow['aria-pressed'],'true');
+  for (const yaw of [0,.7,Math.PI/2,Math.PI-.001,-Math.PI+.001,-Math.PI/2]) {
+    tick({pose:[.2,-.1,yaw]});
+    const angles = paint();
+    assert.deepEqual(angles,[yaw,yaw-Math.PI/2,-Math.PI/2]);
+    const [x,y]=await readPoint(260,167);
+    assert(Math.hypot(x-.2-Math.cos(yaw),y+.1-Math.sin(yaw))<1e-7);
+    const [a,b]=await readPoint(373,280);
+    assert(Math.hypot(a-.2-Math.sin(yaw),b+.1+Math.cos(yaw))<1e-7);
+  }
+  map.wheel({clientX:355,clientY:255,deltaX:0,deltaY:-75,deltaMode:0,preventDefault(){}});
+  assert.equal(controls.mapHeading['aria-pressed'],'true');
+  assert.deepEqual(Array.from(await readPoint(260,280)),[.2,-.1]);
+  controls.mapHeading.onclick();
+  assert.equal(controls.mapFollow['aria-pressed'],'true');
+  assert.equal(paint()[0],0);
+  assert.equal(starts.length,0);
+});
 
 test('wheel zoom stays local to the canvas and preserves the point under the cursor', async () => {
   const {map, events, controls, readPoint} = await gestureFixture();

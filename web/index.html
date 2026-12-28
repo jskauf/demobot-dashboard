@@ -37,7 +37,13 @@
           <div class="map-select"><select id="savedMapChoice" aria-label="Saved maps" aria-describedby="scanNote" disabled><option value="">Saved maps</option></select><small id="scanNote">May turn 360° and search</small></div>
           <button type="button" id="savedMapNew" aria-expanded="false" aria-controls="savedMapSaveForm">Save map</button>
           <button type="button" id="mapReset" disabled>Reset map</button>
-          <button type="button" id="mapFollow" aria-pressed="false">Follow robot</button>
+          <div class="map-tracking" role="group" aria-label="Map view">
+            <button type="button" id="mapFollow" aria-pressed="false" aria-controls="slamMap" title="Keep BotBox centered on the map">Follow robot</button>
+            <button type="button" id="mapHeading" aria-pressed="false" aria-controls="slamMap" title="Follow BotBox with its front pointing up">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5 14 14 8 11 2 14Z"/></svg>
+              Heading up
+            </button>
+          </div>
           <button type="button" id="mapPeople" aria-pressed="false" aria-controls="slamMap" aria-describedby="mapPeopleStatus" title="Estimate the tag position from camera angle and UWB distance">Show people</button>
         </div>
       </div>
