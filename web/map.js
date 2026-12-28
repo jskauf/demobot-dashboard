@@ -940,7 +940,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let correction = false, check = '', correctionAngle = null;
   let straightLeg = false, pivotOrigin = null, planMessage = '', planError = '', guardMessage = '';
   let lastHealthyAt = 0, updatedAt = -Infinity, lastProgress = null, pausedProgress = null;
-  let aligningStart = false, recapturingStart = false, arrival = null;
+  let aligningStart = false, recapturingStart = false, arrival = null, centerWait = null;
   let partial = null, partialStop = null;
   const progress = {driving: {amount: 0, elapsed: 0}, turning: {amount: 0, elapsed: 0}};
   let observation = 0, requestedObservation = -1, approvedObservation = -1;
@@ -1001,6 +1001,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     exitRequired = false;
     exitWaitSince = null;
     aligningStart = recapturingStart = false;
+    centerWait = null;
     partialStop = null;
     arrival = null;
     if (!directOnly) for (const state of Object.values(progress)) resetProgress(state);
@@ -1856,7 +1857,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   function continueToCenter() {
     // Only extend a verified, moving approach. Never start from rest, cut a
     // corner or chase the center after passing the point of closest approach.
-    const prev = lastProgress, m = sensorData.mapping, drive = sensorData.drive;
+    const prev = lastProgress ?? centerWait?.prior, m = sensorData.mapping, drive = sensorData.drive;
     if (prev?.mode !== 'driving' || prev.linearSign !== 1 || prev.arc || now()-prev.at > 150 ||
         !straightLeg || !pivotOrigin || correction || exitRequired ||
         legs[0]?.length !== 1 || distance(legs[0][0],startPose) > returnGoal.aim + 1e-6 ||
@@ -1871,7 +1872,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // Recheck every live hit and the new grid as soon as it arrives.
     const approved = prev.center;
     if (m.id !== mapId || awaitingReplan) {
-      if (!approved || now()-approved.at > 150 || m.id < mapId || m.id < approved.latest ||
+      if (centerWait || !approved || now()-approved.at > 150 || m.id < mapId || m.id < approved.latest ||
           (m.id !== mapId && approved.grid !== mapId) ||
           distance(approved.odom,m.odom_pose) > .01) return false;
       const drift = frameShift(approved,m.odom_pose);
@@ -1896,27 +1897,37 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const {mapping:m,lidar,drive} = sensorData;
     const tick = now();
     arrival ??= {since:tick};
+    arrival.outsideAt = null;
+    const odom = m.odom_pose;
     const stopped = drive.rpm?.length === 2 && drive.rpm.every(v => Math.abs(v) <= 1) &&
-      Math.abs(wallClock()-drive.rpm_stamp_ms) <= 250;
-    // Count observations, not 40 Hz controller ticks. The first observation
-    // after braking must be followed by a distinct scan and pose on the
-    // same side of the boundary. A single fluctuation never orders a turn.
-    if (!stopped || arrival.inside !== inside) {
+      Math.abs(wallClock()-drive.rpm_stamp_ms) <= 250 && odom?.length === 3 &&
+      odom.every(Number.isFinite) && Math.abs(m.odom_stamp_ms-m.pose_stamp_ms) <= 50;
+    // A change in stopped status, distance classification or odometry resets
+    // the evidence window, but never the overall deadline.
+    if (!stopped || arrival.inside !== inside || distance(odom,arrival.odom) > .005 ||
+        Math.abs(angleDiff(odom[2],arrival.odom[2])) > .01) {
       arrival.inside = stopped ? inside : null;
+      arrival.odom = stopped ? odom.slice() : null;
+      arrival.odomStamp = m.odom_stamp_ms;
       arrival.pose = m.pose_stamp_ms;
       arrival.scan = lidar.id;
       arrival.stamp = lidar.stamp;
       arrival.wheel = drive.rpm_stamp_ms;
       arrival.at = tick;
     }
+    // The sensor timestamp denotes the middle of a revolution. A newer
+    // packet may have been acquired entirely before the first stopped RPM.
+    const period = lidar.period ?? .14; // conservative bound for older traces
+    const firstRay = lidar.stamp*1000 - period*500;
     if (tick-arrival.at >= 200 && stopped && m.pose_stamp_ms > arrival.pose &&
+        m.odom_stamp_ms > arrival.odomStamp && m.pose_stamp_ms > arrival.wheel &&
+        period >= .06 && period <= .14 && lidar.timed !== false && firstRay > arrival.wheel &&
         lidar.id > arrival.scan && lidar.stamp > arrival.stamp && drive.rpm_stamp_ms > arrival.wheel) {
       arrival = null;
       return true;
     }
     lastProgress = null;
     guardMessage = inside ? 'Settling at start' : 'Confirming distance to start';
-    if (tick-arrival.since >= 1200) stopRoute('Route stopped · could not confirm return position');
     return false;
   }
 
@@ -1941,7 +1952,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return null;
     }
     if (issue) {
-      arrival = null;
+      if (arrival) arrival.inside = null;
+      centerWait = null;
       if (!holdReason) {
         pausedProgress = !directOnly && issue === 'localization delayed' && lastProgress?.mode === 'driving' ?
           lastProgress : null;
@@ -1989,6 +2001,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (partial) {
       // Face the approach point, never the blocked target's final heading.
       aligningStart = recapturingStart = false;
+      centerWait = null;
       arrival = null;
       const stop = legs[0]?.at(-1);
       if (!stop || now()-plannedAt > 1200) {
@@ -2020,15 +2033,47 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const atStart = homeDistance <= returnGoal.radius;
     const headingError = returning ? angleDiff(startPose[2], pose[2]) : 0;
     const headingReady = Math.abs(headingError) <= returnGoal.heading;
-    const closing = !partial && atStart && !headingReady && !aligningStart && !recapturingStart &&
-      homeDistance > returnGoal.aim && continueToCenter();
+    const approachZone = !partial && !headingReady && !aligningStart && !recapturingStart &&
+      homeDistance > returnGoal.aim && homeDistance <= returnGoal.recheck;
+    // Check the remaining crawl before crossing the arrival boundary. A
+    // previously verified crawl can bridge only the short, bounded handoff
+    // checked in continueToCenter. Otherwise wait for a current plan.
+    const closing = approachZone && continueToCenter();
+    if (approachZone && atStart && !closing &&
+        (sensorData.mapping.id !== mapId || awaitingReplan || !legs.length)) {
+      centerWait ??= {since:now(),prior:lastProgress};
+      lastProgress = null;
+      guardMessage = 'Holding · rechecking final approach';
+      if (now()-centerWait.since >= 1200) {
+        stopRoute('Route stopped · final approach unavailable');
+        return null;
+      }
+      return [0,0];
+    }
+    centerWait = null;
     if (!partial && !closing && homeDistance <= (recapturingStart ? .035 : returnGoal.radius)) {
       aligningStart = true;
       recapturingStart = false;
     }
     const destination = legs[0]?.at(-1);
     const nearMiss = aligningStart && !atStart && homeDistance <= returnGoal.recheck;
-    if (!partial && returning && headingReady && (atStart || nearMiss)) {
+    const finalZone = !partial && returning && (atStart || nearMiss);
+    if (finalZone && arrival && now()-arrival.since >= 1200) {
+      stopRoute('Route stopped · could not confirm return position');
+      return null;
+    }
+    if (finalZone && arrival && !headingReady) {
+      // Don't kick the wheels on a single heading fluctuation. A persistent
+      // miss must still be corrected before we can report success.
+      arrival.inside = null;
+      arrival.outsideAt ??= now();
+      if (now()-arrival.outsideAt < 200) {
+        guardMessage = 'Settling at start';
+        lastProgress = null;
+        return [0,0];
+      }
+    }
+    if (finalZone && headingReady) {
       if (!settleReturn(atStart)) return running ? [0,0] : null;
       if (nearMiss) {
         // Confirmed outside. Drop the old pivot grant before approaching again.
@@ -2038,7 +2083,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         planRoute();
         return [0,0];
       }
-    } else {
+    } else if (!finalZone) {
       arrival = null;
     }
     if (aligningStart && homeDistance > returnGoal.recheck) {

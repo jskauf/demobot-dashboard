@@ -963,6 +963,7 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False):
         'id': lidar_id,
         'stamp': sweep['stamp'] if sweep else None,
         'period': sweep['period'] if sweep else None,
+        'timed': bool(sweep and sweep.get('slot_count')),
         'targetRpm': sweep.get('targetRpm') if sweep else None,
         'measuredRpm': sweep.get('measuredRpm') if sweep else None,
         'rateVerified': bool(sweep and sweep.get('rateVerified')),
