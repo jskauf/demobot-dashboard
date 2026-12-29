@@ -202,6 +202,45 @@ class Changes(unittest.TestCase):
             self.e.observe(self.g, sweep(10 + i // 10, 1.0), (0, 0, 0), geometry)
         self.assertEqual(self.cell(), 0)
 
+    def test_partial_clear_preserves_other_wall_in_same_bin(self):
+        g = grid(True)
+        cells = bytearray(g['raw_cells'])
+        cells[200 * 400 + 301] = 100
+        self.g = dict(g, raw_cells=bytes(cells))
+        self.e = Evidence(Edits(clear=[[1., 0.]]))
+        self.series(1.)
+        self.assertEqual(self.cell(), 0)
+        self.assertEqual(at(self.g, self.e.freeze().apply(self.g), (1.01, 0.)), 100)
+        # A new source can remove the other wall without changing geometry.
+        self.g = g
+        self.series(1.)
+        self.assertEqual(self.cell(), 100)
+
+    def test_incremental_edits_match_full_reprojection(self):
+        # Two different world hits share a pixel. Include edits outside
+        # the original tile, which become relevant when the floor grows.
+        seed = Edits(hit=[[1., 0.], [1.002, .001], [2.45, 0.]],
+                     clear=[[-1., 0.], [2.41, 0.]])
+        cached, rebuilt = Evidence(seed), Evidence(seed)
+        for i in range(96):
+            if i == 20:
+                self.g = grid(True)
+            if i == 46:
+                self.g = dict(grid(), origin=[2.995, -2.005, math.pi / 2])
+            if i == 70:
+                self.g = dict(grid(), resolution=.02, origin=[-4.01, -4.01, 0])
+            frame = sweep(10 + i * .1, 1.7 if (i // 16) % 2 == 0 else 1.)
+            rebuilt.grid = rebuilt.base = rebuilt.geometry = None
+            for engine in (cached, rebuilt):
+                engine.observe(self.g, frame, (0, 0, 0), geometry)
+            for attr in ('hit', 'clear', 'positive', 'negative', 'crossings'):
+                self.assertEqual(getattr(cached, attr), getattr(rebuilt, attr), (i, attr))
+            self.assertEqual(cached.freeze().apply(self.g), rebuilt.freeze().apply(self.g))
+            if i == 15:
+                self.assertIn((2.45, 0.), cached.hit)
+                self.assertNotIn((1., 0.), cached.hit)
+                self.assertNotIn((1.002, .001), cached.hit)
+
     def test_steady_travel_and_grid_shift(self):
         for i in range(26):
             self.e.observe(self.g, sweep(i * 0.1, 1 - i * 0.015), (i * 0.015, 0, 0), geometry)

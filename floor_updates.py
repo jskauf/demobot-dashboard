@@ -88,6 +88,7 @@ class Evidence:
         self.last = None
         self.grid = None
         self.base = None
+        self.geometry = None
         self.reset_votes()
         self.dirty = False
 
@@ -105,32 +106,54 @@ class Evidence:
         self.pitch = max(grid["resolution"], self.policy.surface_m)
         data = np.frombuffer(grid["raw_cells"], dtype=np.uint8)
         self.raw = data
-        self.added = {}
-        self.removed = {}
-        for points, table in ((self.hit, self.added), (self.clear, self.removed)):
-            if points:
-                xy = np.array(list(points))
-                idx, inside = pixels(grid, xy)
-                for i, p in zip(idx.tolist(), xy[inside].tolist()):
-                    table.setdefault(i, set()).add(tuple(p))
+        geometry = (grid["width"], grid["height"], grid["resolution"], tuple(grid["origin"]))
+        if self.geometry != geometry:
+            # The world-to-pixel mapping survives a fresh set of raw cells.
+            # Reproject accumulated edits only if the grid geometry changes.
+            self.added, self.removed, self.hit_bins = {}, {}, {}
+            for points, table in ((self.hit, self.added), (self.clear, self.removed)):
+                if points:
+                    ordered = list(points)
+                    xy = np.array(ordered)
+                    idx, inside = pixels(grid, xy)
+                    for i, j in zip(idx.tolist(), np.flatnonzero(inside).tolist()):
+                        table.setdefault(i, set()).add(ordered[j])
+                    if points is self.hit:
+                        self.hit_bins = dict(zip(ordered, self.bin_ids(xy).tolist()))
+            self.geometry = geometry
         if self.base is not grid:
             self.base = grid
             self.original = np.flatnonzero((data >= 66) & (data <= 100))
             self.original_xy = centers(grid, self.original)
-        # Sparse changes must not rebuild the full map or construct thousands
-        # of Python objects on the sensor thread.
+            # Sort the immutable base only once per revision. Keep each pixel's
+            # slot so removing one wall need not empty a shared bin.
+            keys = self.bin_ids(self.original_xy)
+            self.order = np.argsort(keys)
+            self.sorted_bins = keys[self.order]
         keep = np.ones(len(self.original), dtype=bool)
         if self.removed:
-            ix = np.searchsorted(self.original, list(self.removed))
-            ix = ix[ix < len(keep)]
-            keep[ix] = ~np.isin(self.original[ix], list(self.removed))
-        extra = np.array(list(self.added), dtype=int)
-        self.occupied = np.concatenate((self.original[keep], extra))
-        self.xy = np.vstack((self.original_xy[keep], centers(grid, extra)))
-        keys = self.bin_ids(self.xy)
-        if self.hit:
-            keys = np.r_[keys, self.bin_ids(np.array(list(self.hit)))]
-        self.present = np.sort(keys)
+            removed = np.fromiter(self.removed, dtype=np.int64)
+            ix = np.searchsorted(self.original, removed)
+            valid = ix < len(keep)
+            ix = ix[valid]
+            keep[ix[self.original[ix] == removed[valid]]] = False
+        extra = np.fromiter(self.added, dtype=np.int64)
+        extra_xy = centers(grid, extra)
+        self.occupied = np.concatenate((self.original, extra))
+        self.xy = np.vstack((self.original_xy, extra_xy))
+        self.active = np.concatenate((keep, np.ones(len(extra), dtype=bool)))
+        self.present = self.sorted_bins[keep[self.order]] if self.removed else self.sorted_bins
+        keys = self.bin_ids(extra_xy)
+        if self.hit_bins:
+            keys = np.concatenate((keys, np.fromiter(self.hit_bins.values(), dtype=np.int64)))
+        self.extra_bins = np.sort(keys)
+
+    @staticmethod
+    def contains(keys, ids):
+        idx = np.searchsorted(keys, ids)
+        valid = idx < len(keys)
+        valid[valid] = keys[idx[valid]] == ids[valid]
+        return valid
 
     def bin_ids(self, xy):
         bins = np.rint(xy / self.pitch).astype(np.int64)
@@ -159,9 +182,9 @@ class Evidence:
             self.crossings.clear()
             return [], []
         ranges = np.linalg.norm(rays, axis=1)
-        order = np.argsort(np.arctan2(rays[:, 1], rays[:, 0]))
-        ordered = rays[order]
-        a = np.arctan2(ordered[:, 1], ordered[:, 0])
+        angles = np.arctan2(rays[:, 1], rays[:, 0])
+        order = np.argsort(angles)
+        a = angles[order]
         r = ranges[order]
         step = np.median(np.diff(a))
         if not 0 < step <= math.radians(self.policy.max_spacing_deg):
@@ -169,16 +192,15 @@ class Evidence:
             return [], []
         a = np.r_[a[-1] - math.tau, a, a[0] + math.tau]
         r = np.r_[r[-1], r, r[0]]
-        dx, dy = (self.xy - origin).T
+        dx = self.xy[:, 0] - origin[0]
+        dy = self.xy[:, 1] - origin[1]
         radius = min(ranges.max(), self.policy.endpoint_m)
-        ix = np.flatnonzero((np.abs(dx) < radius) & (np.abs(dy) < radius))
+        ix = np.flatnonzero(self.active & (np.abs(dx) < radius) & (np.abs(dy) < radius))
         x, y = dx[ix], dy[ix]
         distance = np.hypot(x, y)
         azimuth = np.arctan2(y, x)
         hi = np.searchsorted(a, azimuth)
         lo = hi - 1
-        gap = a[hi] - a[lo]
-        near = np.minimum(azimuth - a[lo], a[hi] - azimuth)
         res = self.grid["resolution"]
         margin = max(self.policy.end_margin_m, 2 * res)
         # A measured wall beyond the mapping horizon can still bracket a
@@ -186,24 +208,32 @@ class Evidence:
         # a chassis mask. Missing / invalid ranges supply no ray.
         passed = ((distance > 0.12) &
                   (np.minimum(np.minimum(r[lo], r[hi]), self.policy.endpoint_m) > distance + margin))
-        flank = (np.degrees(heading - a[hi]) + mount["yaw_deg"]) % 360
-        span = np.degrees(gap)
+        # Only rays reaching beyond a cell need mask and spacing checks.
+        # Keep the full visibility mask until contradictory observations
+        # have revoked prior crossing votes, including failed range checks.
+        reached = np.flatnonzero(passed)
+        flank = (np.degrees(heading - a[hi[reached]]) + mount["yaw_deg"]) % 360
+        span = np.degrees(a[hi[reached]] - a[lo[reached]])
         for start, end in mount["wheel_masks_deg"]:
-            passed &= ~(((start - flank) % 360 <= span) | ((flank >= start) & (flank <= end)))
-        ok = passed & (gap <= 1.6 * step) & (span <= self.policy.max_spacing_deg) & (distance * near <= res * 0.7)
-        # Only an observation added over fully free floor may be withdrawn
-        # at the resolution at which it was confirmed. Keep static wall
-        # clearing at the native pixel scale, even under a duplicate edit.
-        dynamic = np.flatnonzero(self.raw[self.occupied[ix]] == 0)
-        if not len(dynamic):
+            passed[reached] &= ~(((start - flank) % 360 <= span) | ((flank >= start) & (flank <= end)))
+        # Only observations added over fully free floor can use the wider
+        # crossing test. Static wall clearing stays at native pixel scale.
+        dynamic = self.raw[self.occupied[ix]] == 0
+        if not dynamic.any():
             self.crossings.clear()
-            return ix[ok].tolist(), []
-        visible = passed[dynamic]
-        # A nearer return contradicts prior clearing votes immediately.
-        if self.crossings:
-            for point in self.xy[ix[dynamic[~visible]]].tolist():
+        elif self.crossings:
+            for point in self.xy[ix[dynamic & ~passed]].tolist():
                 self.crossings.pop(tuple(point), None)
-        ok[dynamic] &= visible
+        ix = ix[passed]
+        lo, hi = lo[passed], hi[passed]
+        distance, azimuth = distance[passed], azimuth[passed]
+        gap = a[hi] - a[lo]
+        near = np.minimum(azimuth - a[lo], a[hi] - azimuth)
+        span = np.degrees(gap)
+        ok = (gap <= 1.6 * step) & (span <= self.policy.max_spacing_deg) & (distance * near <= res * 0.7)
+        dynamic = np.flatnonzero(dynamic[passed])
+        if not len(dynamic):
+            return ix[ok].tolist(), []
         # Allow one skipped angular sample, with strict angular and metric
         # caps. At least one beam must intersect the live cell's half-diagonal.
         size = self.policy.surface_m
@@ -216,11 +246,11 @@ class Evidence:
                   & (gap[dynamic] <= 4.5 * step)
                   & (distance[dynamic] * gap[dynamic] <= min(res, size / 4))
                   & (distance[dynamic] * near[dynamic] <= min(res, size / 4) / 2))
-        eligible = visible & (narrow | (
+        eligible = narrow | (
             (span[dynamic] <= self.policy.max_spacing_deg)
             & (gap[dynamic] <= 2.25 * step)
             & (distance[dynamic] * gap[dynamic] <= 2 * size)
-            & (distance[dynamic] * near[dynamic] <= size / math.sqrt(2)))
+            & (distance[dynamic] * near[dynamic] <= size / math.sqrt(2))
         )
         return ix[ok].tolist(), ix[dynamic[eligible]].tolist()
 
@@ -278,9 +308,9 @@ class Evidence:
         # must not bias thin objects towards the last ray of a sweep.
         err = np.sum((endpoints - bins * self.pitch) ** 2, axis=1)
         hits = {tuple(bins[i].tolist()): endpoints[i] for i in np.argsort(err)[::-1]}
-        idx = np.searchsorted(self.present, ids)
-        valid = idx < len(self.present)
-        valid[valid] = self.present[idx[valid]] == ids[valid]
+        valid = self.contains(self.present, ids)
+        if len(self.extra_bins):
+            valid |= self.contains(self.extra_bins, ids)
         known = set(map(tuple, bins[valid].tolist()))
         free = {}
         strict, sparse = self.through(origin, rays, pose[2], mount)
@@ -303,13 +333,20 @@ class Evidence:
             i = free[point]
             self.crossings.pop(point, None)
             self.negative.pop(point, None)
-            self.hit.difference_update(self.added.get(i, ()))
+            for old in self.added.pop(i, ()):
+                self.hit.remove(old)
+                del self.hit_bins[old]
             if 66 <= self.raw[i] <= 100:
                 self.clear.add(point)
+                self.removed.setdefault(i, set()).add(point)
         if won:
-            idx, _ = pixels(grid, np.array([hits[k] for k in won]))
-            for i, p in zip(idx.tolist(), [hits[k].tolist() for k in won]):
-                self.clear.difference_update(self.removed.get(i, ()))
-                self.hit.add(tuple(p))
+            points = np.array([hits[k] for k in won])
+            idx, _ = pixels(grid, points)
+            for i, p, key in zip(idx.tolist(), points.tolist(), self.bin_ids(points).tolist()):
+                self.clear.difference_update(self.removed.pop(i, ()))
+                point = tuple(p)
+                self.hit.add(point)
+                self.hit_bins[point] = key
+                self.added.setdefault(i, set()).add(point)
         self.grid = None
         self.dirty = True
