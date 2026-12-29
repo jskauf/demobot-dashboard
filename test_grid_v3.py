@@ -37,6 +37,21 @@ def decoded(g):
 
 
 class CropTests(unittest.TestCase):
+    def test_native_pivot_includes_tangent_cells_and_unknowns(self):
+        for yaw in (0,1.13,-.72):
+            g=grid(200,190,yaw)
+            p=position(g,100,100)
+            self.assertFalse(module.clear_pivot(g,p,.48))
+            g.update(raw_cells=bytes(200*190))
+            self.assertTrue(module.clear_pivot(g,p,.48))
+            self.assertFalse(module.clear_pivot(g,position(g,48,90),.48))
+            for x,y,v,clear in [(51,100,255,False),(100,148,100,False),(100,99,17,False),
+                                (135,135,100,True),(134,133,255,False)]:
+                cells=bytearray(200*190)
+                cells[y*200+x]=v
+                g['raw_cells']=bytes(cells)
+                self.assertEqual(module.clear_pivot(g,p,.48),clear)
+
     def test_cached_bytes_are_not_serialized_or_inflated_again(self):
         g = grid(2048, 1600)
         pose = position(g, 891.4, 798.1)

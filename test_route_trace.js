@@ -22,7 +22,8 @@ test('full scan pairs with its decision, timing and geometry without credentials
   const privateData = {routeToken: 'private', driver: 'private', pin: 'private', web_arm_session: 'private'};
   const points = Array.from({length: 8192}, (_, i) => [i / 100, 0.41, 47]);
   const telemetry = {clock_ms: 1000, lidar: {id: 52, points, timed:true, scan_odom:[1,2,.3], scan_ticket:2, ...privateData}, ros: {online: true},
-    mapping: {id: 49, pose: [0, 1, 2], map_odom: [1, 2, .3], reset: {ticket: 2, ...privateData}},
+    mapping: {id: 49, pose: [0, 1, 2], map_odom: [1, 2, .3], reset: {ticket: 2, ...privateData},
+      pivot_clearance:{id:49,center:[0,1],ticket:2,radius:.48,poseMs:950,scanId:52,gridAgeMs:10,...privateData}},
     drive: {armed: true, rpm: [10, 11], ...privateData}, ultrasonic: {0: {state: 'live', meters: .4, ...privateData}}};
   const state = {running: true, mapId: 43, reason: 'Planning', scanId: 52, correctionAngle: 3.4,
     blocker:{source:'occupied',x:2,y:3,cell:[3,4],gridId:43,cellSizeM:.01,...privateData},
@@ -52,6 +53,7 @@ test('full scan pairs with its decision, timing and geometry without credentials
   assert.deepEqual(first.lidar.scan_odom,[1,2,.3]);
   assert.equal(first.lidar.timed,true);
   assert.equal(first.lidar.scan_ticket,2);
+  assert.deepEqual(first.mapping.pivot_clearance,{id:49,center:[0,1],ticket:2,radius:.48,poseMs:950,scanId:52,gridAgeMs:10});
   assert.equal(b.gridMismatch, false);
   assert.deepEqual(a.legs, [[[0, 1], [2, 3]]]);
   assert.deepEqual(a.plannedTarget, [0, 1]);

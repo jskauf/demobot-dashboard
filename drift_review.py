@@ -10,6 +10,7 @@ import statistics
 
 from map_library import nearby, valid_pose
 from map_matching import match_scan
+from lidar_motion import midpoint_odom, motion_window
 from wall_check import wall_check
 
 
@@ -182,7 +183,7 @@ class DriftReview:
             self.cancel_search()
 
 
-def at_scan_time(packet, history, stamp):
+def at_scan_time(packet, history, stamp, period=None):
     """Interpolate only within a continuous, same-session TF sample pair.
 
     Keep the newest status flags and receipt time. No extrapolation, and
@@ -212,7 +213,20 @@ def at_scan_time(packet, history, stamp):
         extra = {}
         if 'raw_odom_pose' in packet:
             extra['raw_odom_pose'] = blend(*raw) if all(valid_pose(v) for v in raw) and nearby(*raw,.10,.30) else None
-        return dict(packet,**extra,pose=blend(a['pose'],b['pose']),
-                    odom_pose=blend(a['odom_pose'],b['odom_pose']),
+        odom = blend(a['odom_pose'],b['odom_pose'])
+        if period is not None:
+            # Same bracket (including recovered wheel samples) as the route
+            # worker. The caller has already restricted history to one reset.
+            anchor = midpoint_odom(motion_window(((0,p) for p in history),0,target,period))
+            if anchor is None or not nearby(anchor,odom,.025,.06):
+                return packet
+            odom = list(anchor)
+        # Rewind measured travel in the current map frame. Interpolating
+        # map x/y across a TF update smears stationary walls. The separately
+        # reported latest map->odom transform can be future-dated.
+        pose = project(packet['pose'],packet['odom_pose'],odom)
+        if not nearby(pose,blend(a['pose'],b['pose']),.06,.06):
+            return packet
+        return dict(packet,**extra,pose=pose, odom_pose=odom,
                     pose_stamp_ms=round(target),odom_stamp_ms=round(target))
     return packet

@@ -102,6 +102,18 @@ class FloorTests(unittest.TestCase):
             self.assertGreater(verified['distance'][125,95],.12)
             self.assertEqual(verified['distance'][11,2],0)
 
+    def test_scan_rewinds_only_wheel_motion_during_map_correction(self):
+        a=dict(wheels_online=True,pose_stamp_ms=1000,odom_stamp_ms=1000,pose=[0,0,0],odom_pose=[0,0,0])
+        b=dict(a,pose_stamp_ms=1050,odom_stamp_ms=1050,pose=[.07,0,0],odom_pose=[.02,0,0],
+               map_odom_stamp_ms=1350,map_odom=[4,7,.5],
+               _missed_odometry=[dict(odom_stamp_ms=1025,wheels_online=True,odom_pose=[.012,0,0])])
+        aligned=at_scan_time(b,[a,b],1.025,.1)
+        self.assertAlmostEqual(aligned['odom_pose'][0],.012)
+        self.assertAlmostEqual(aligned['pose'][0],.062)
+        self.assertEqual(aligned['pose_stamp_ms'],1025)
+        b['_missed_odometry'][0]['wheels_online']=False
+        self.assertIs(at_scan_time(b,[a,b],1.025,.1),b)
+
     def test_pose_alignment_and_wrap(self):
         def pose(t,x,yaw):
             return dict(wheels_online=True,pose_stamp_ms=t,odom_stamp_ms=t,

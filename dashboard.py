@@ -48,7 +48,7 @@ from person_detector import People
 from uwb import Ranges
 from perception import Inputs
 from follow_service import FollowService, BearingFeed
-from follow_grid import crop_grid
+from follow_grid import crop_grid, clear_pivot
 from floor_occupancy import LiveFloor
 from floor_updates import Edits
 from floor_revision import revise_floor, enqueue_frame
@@ -286,7 +286,7 @@ def localization_snapshot():
         tile, packet, scan, geometry = map_snapshot()
         history = [p for ticket,p in pose_history if ticket == map_reset['ticket']]
     if scan.get('stamp'):
-        packet = at_scan_time(packet,history,scan['stamp'])
+        packet = at_scan_time(packet,history,scan['stamp'],scan.get('period') if scan.get('slot_count') else None)
     return tile,packet,scan,geometry
 
 
@@ -302,7 +302,7 @@ def floor_snapshot(last_scan):
         history = [p for epoch, p in pose_history if epoch == ticket]
     stamp = sweep['stamp']
     target = round(stamp*1000)
-    aligned = at_scan_time(pose, history, stamp)
+    aligned = at_scan_time(pose, history, stamp, sweep.get('period') if sweep.get('slot_count') else None)
     if (aligned.get('pose_stamp_ms') != target or aligned.get('odom_stamp_ms') != target
             or not aligned.get('wheels_online') or not aligned.get('odom_pose') or not aligned.get('pose')):
         return None
@@ -1081,12 +1081,27 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
     clock_ms = round(time.time() * 1000)
     floor = None if not pose else live_floor.read(reset['ticket'], lidar_id, clock_ms)
     if decision:
+        proof = {}
+        # A native disk is useful only during publication of a new grid.
+        # Check immutable bytes outside the sensor lock. No map decode here.
+        _, published, raw = view.get('follow_grid', (0,0,None))
+        status = map_library.position_status or {}
+        if (map_id and raw and raw.get('id') == map_id and 0 <= captured-published <= .35
+                and pose and pose.get('pose') and pose.get('wheels_online')
+                and pose.get('pose_stamp_ms') and pose['pose_stamp_ms'] == pose.get('odom_stamp_ms')
+                and status.get('state') == 'agree' and -.02 <= clock_ms/1000-(status.get('stamp') or 0) <= 1.25
+                and lidar_data.get('scan_odom') and robot_geometry.get('footprint') and floor_trusted()):
+            radius = max(math.hypot(*v) for v in robot_geometry['footprint']) + .055 + .03
+            if clear_pivot(raw, pose['pose'], radius):
+                proof['pivot_clearance'] = dict(id=map_id, ticket=reset['ticket'], center=pose['pose'][:2],
+                    radius=radius, poseMs=pose['pose_stamp_ms'], scanId=lidar_id,
+                    gridAgeMs=math.ceil((captured-published)*1000))
         return dict(clock_ms=clock_ms, lidar=lidar_data, ultrasonic=ultrasonic,
                     **({'_driveBlock':1} if split_drive else {}),
                     ultrasonic_stop=sonar, drive=drive_status, ros={'online':bool(ros and ros.get('online'))},
                     load=latest('route_load', diagnostic=True)[1],
                     mapping=dict(id=map_id, trajectory_id=0 if reset['pending'] else trajectory_id,
-                                 reset=reset, floor=floor, **(pose or {'pose':None,'wheels_online':False})))
+                                 reset=reset, floor=floor, **proof, **(pose or {'pose':None,'wheels_online':False})))
     # Active route and Follow workers export their actual decision inputs.
     # Do not feed a previous decision back to the worker as a new observation.
     navigation = None

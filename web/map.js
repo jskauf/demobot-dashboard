@@ -839,8 +839,33 @@ function scanOdom(data) {
 function scanMapPose(data,pose) {
   const at=pose && scanOdom(data);
   if (!at) return pose;
-  const [x,y,h]=data.mapping.odom_pose, rot=pose[2]-h, c=Math.cos(rot), s=Math.sin(rot);
+  return transportPose(pose,data.mapping.odom_pose,at);
+}
+function transportPose(pose,from,at) {
+  const [x,y,h]=from, rot=pose[2]-h, c=Math.cos(rot), s=Math.sin(rot);
   return [pose[0]+c*(at[0]-x)-s*(at[1]-y),pose[1]+s*(at[0]-x)+c*(at[1]-y),rot+at[2]];
+}
+// Steering only. Transport measured wheel motion without delay, then blend
+// the residual map correction over four nominal control intervals. Never
+// feed this estimate to obstacle checks, map writes, arrival or the watchdog.
+function turnEstimate(previous,m,clock) {
+  const stamp=m?.pose_stamp_ms, odom=m?.odom_pose, pose=m?.pose, ticket=m?.reset?.ticket;
+  if (!m?.wheels_online || m.reset?.pending || !Number.isSafeInteger(ticket) ||
+      !Number.isFinite(stamp) || stamp!==m.odom_stamp_ms || !(clock-stamp>=0 && clock-stamp<=200) ||
+      ![pose,odom].every(p=>Array.isArray(p) && p.length===3 && p.every(Number.isFinite))) return null;
+  const seed={stamp,odom,pose,ticket};
+  if (!previous || previous.ticket!==ticket) return seed;
+  const dt=stamp-previous.stamp;
+  if (dt<0 || dt>110 || distance(odom,previous.odom)>.001*dt+.005 ||
+      Math.abs(angleDiff(odom[2],previous.odom[2]))>.004*dt+.01) return seed;
+  const predicted=transportPose(previous.pose,previous.odom,odom);
+  const yaw=angleDiff(pose[2],predicted[2]);
+  if (distance(pose,predicted)>.06 || Math.abs(yaw)>.06) return seed;
+  if (!dt) return previous;
+  const alpha=-Math.expm1(-dt/100);
+  seed.pose=[predicted[0]+alpha*(pose[0]-predicted[0]),predicted[1]+alpha*(pose[1]-predicted[1]),
+    angleDiff(predicted[2]+alpha*yaw,0)];
+  return seed;
 }
 function projectScan(data, layout, pose) {
   const scan = [], bodyHits = [], obstacles = [];
@@ -1025,6 +1050,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let observation = 0, requestedObservation = -1, approvedObservation = -1;
   let holdReason = '', recoveryScan = null, recoveryPose = null, needsPoseRecovery = false;
   let grid = null, awaitingReplan = false;
+  let steeringEstimate = null, pivotWait = null;
   let voiceMotion = null;
   const detourHits = new Map();
   const memoryCell = .08;
@@ -1095,6 +1121,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       startPose = params.startPose.slice();
     }
     routeLevel = params.level;
+    steeringEstimate = pivotWait = null;
     running = true;
     holdReason = guardMessage = planMessage = '';
     lastHealthyAt = now();
@@ -1264,6 +1291,38 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     verifier.prepare(candidate, true);
     return verifier.checkStraight({pose, goals: [target], radius, footprint: layout.footprint, obstacles, remembered});
   }
+  // A new grid may take several ticks to decode. A native free disk on
+  // that exact revision can continue one Slow pivot only. Never renew the
+  // old center, start from rest or carry this check into forward travel.
+  function freshPivot(angle) {
+    const {mapping:m,drive,lidar}=sensorData, proof=m.pivot_clearance, t=wallClock();
+    const prev=lastProgress, tick=now();
+    if (directOnly || voiceMove || routeLevel!==0 || exitRequired || exitOnly || correction ||
+        !straightLeg || legs[0]?.length!==1 || partial || !pivotOrigin || !proof ||
+        prev?.mode!=='turning' || prev.direction!==Math.sign(angle) || prev.goal!==nextGoal ||
+        !(tick-prev.at>=0 && tick-prev.at<=100) || !(tick-plannedAt<=350) ||
+        !((m.id>mapId && !awaitingReplan) || (m.id===mapId && awaitingReplan)) ||
+        (pivotWait && (m.id!==pivotWait.id || tick-pivotWait.at>350)) ||
+        !Number.isSafeInteger(m.id) || proof.id!==m.id || proof.ticket!==resetTicket ||
+        proof.scanId!==lidar.id || proof.poseMs!==m.pose_stamp_ms ||
+        !Array.isArray(proof.center) || proof.center[0]!==pose[0] || proof.center[1]!==pose[1] ||
+        !(proof.gridAgeMs>=0 && proof.gridAgeMs+t-sensorData.clock_ms<=350) ||
+        !scanOdom(sensorData) || !prev.odom || !steeringEstimate || sensorData.ultrasonic_stop ||
+        ![sensorData.clock_ms,lidar.stamp*1000,m.pose_stamp_ms,m.wheel_stamp_ms,drive.rpm_stamp_ms]
+          .every(s=>Number.isFinite(s) && t-s>=0 && t-s<=200) ||
+        !Array.isArray(drive.rpm) || drive.rpm.length!==2 || !drive.rpm.every(Number.isFinite) ||
+        Math.abs(drive.rpm[0]+drive.rpm[1])>2 || (drive.rpm[1]-drive.rpm[0])*prev.direction<=0 ||
+        distance(prev.odom,m.odom_pose)>.01 || distance(pose,pivotWait?.origin || pivotOrigin)>.06)
+      return false;
+    const shift=frameShift(prev,m.odom_pose);
+    const radius=Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055+.03;
+    if (shift.meters>.06 || shift.radians>.06 || !(proof.radius>=radius-1e-9) ||
+        bodyHits.some(p=>Math.hypot(p[0],p[1])<=radius) ||
+        obstacles.some(p=>distance(p,pose)<=radius+(p[2]||0))) return false;
+    for (const {point,expires} of detourHits.values())
+      if (expires>tick && distance(point,pose)<=radius+(point[2]||0)) return false;
+    return true;
+  }
   function setGridId(id, nextGrid) {
     if (mapId === id) return;
     if (mapId !== null && id < mapId) stopRoute('Route stopped · map restarted');
@@ -1308,6 +1367,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     updatedAt = now();
     layout = geometry;
     pose = nextPose || null;
+    if (running && !directOnly && !voiceMove)
+      steeringEstimate=turnEstimate(steeringEstimate,data.mapping,wallClock());
     const hits = layout && data.lidar?.points ? projectScan(data, layout, pose) : {bodyHits: [], obstacles: []};
     bodyHits = hits.bodyHits;
     obstacles = hits.obstacles;
@@ -1348,7 +1409,9 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // poses, never extrapolate through unobserved motion.
     const f=Math.max(0,Math.min(1,(stamp-prev.time)/(m.pose_stamp_ms-prev.time)));
     if (Math.abs(stamp-(prev.time+f*(m.pose_stamp_ms-prev.time)))>50) return null;
-    const measured=[prev.pose[0]+f*(pose[0]-prev.pose[0]),prev.pose[1]+f*(pose[1]-prev.pose[1]),
+    const anchor=scanOdom(sensorData);
+    if (lidar.timed && lidar.scan_ticket!==undefined && !anchor) return null;
+    const measured=anchor ? scanMapPose(sensorData,pose) : [prev.pose[0]+f*(pose[0]-prev.pose[0]),prev.pose[1]+f*(pose[1]-prev.pose[1]),
       prev.pose[2]+f*angleDiff(pose[2],prev.pose[2])];
     const laser=layout.lidar, origin=robotPoint(laser.x,laser.y,measured);
     // Only beams that survived the chassis filter can establish free space.
@@ -1372,7 +1435,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // for untimed input, Follow, and any sweep without matched odometry.
     const registered = !directOnly && !voiceMove && lidar.timed===true &&
       Number.isFinite(lidar.period) && lidar.period>=.055 && lidar.period<=.18 &&
-      lidar.scan_ticket===resetTicket && scanOdom(sensorData) &&
+      lidar.scan_ticket===resetTicket && anchor &&
       distance(prev.pose,pose)<.005 && Math.abs(angleDiff(prev.pose[2],pose[2]))<.01;
     // Accumulate only while the complete scan window is stationary.
     // A gap in time, a moving wheel or a registration change resets it.
@@ -1503,6 +1566,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return;
     }
     legs = data.legs || [];
+    if (sensorData?.mapping?.id===mapId) pivotWait=null;
     partial = data.partial || null;
     if (!partial) partialStop = null;
     straightLeg = data.straight?.[0] === true;
@@ -1658,7 +1722,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     const waypoint = v>0 && !directOnly && !voiceMove && routeLevel===0 && !recapturingStart &&
       straightLeg && pivotOrigin && !correction && !exitRequired && legs[0]?.length===1 ? nextGoal : null;
-    lastProgress = {at: tick, pose: pose.slice(), ...motionMeasure(v,w),waypoint,arc,
+    lastProgress = {at: tick, pose: pose.slice(), ...motionMeasure(v,w),waypoint,arc,goal:nextGoal,
       rpmSample:sensorData.drive.rpm_sample_id, rpmStamp:sensorData.drive.rpm_stamp_ms,
       odom: m.odom_pose?.slice(), odomStamp: m.odom_stamp_ms, poseStamp: m.pose_stamp_ms,
       wheelSample: m.wheel_sample_id};
@@ -2257,6 +2321,11 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (!corner) { guardMessage = 'Holding · route has no next point'; return [0, 0]; }
     const angle = closing ? 0 : aligningStart ? headingError : angleDiff(Math.atan2(corner[1] - pose[1], corner[0] - pose[0]), pose[2]);
     const turn = aligningStart || Math.abs(angle) > (straightLeg ? 0.05 : 0.30);
+    if (pivotWait && (!turn || !freshPivot(angle))) {
+      guardMessage='Holding · waiting for verified turning space';
+      lastProgress=null;
+      return [0,0];
+    }
     if (correction) {
       // This is never an unrestricted pivot grant. Freshly validate the
       // sweep, live returns, obstacle memory and full lane on every tick.
@@ -2316,14 +2385,16 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       lastProgress = null;
       return [0,0];
     }
-    if (turn && (aligningStart || straightLeg || awaitingReplan) && (!pivotOrigin || distance(pose, pivotOrigin) > 0.03)) {
+    if (turn && !pivotWait && (aligningStart || straightLeg || awaitingReplan) && (!pivotOrigin || distance(pose, pivotOrigin) > 0.03)) {
       // A small SLAM correction during an active pivot can move the reported
       // center beyond the old disk. Verify a new full disk and straight leg
       // at the corrected pose. Never extend the old grant or chain corrections.
       const verified = pivotOrigin && !awaitingReplan && lastProgress?.mode === 'turning' &&
         sensorData.mapping.id === mapId && now() - plannedAt <= 350 &&
         distance(pose, pivotOrigin) <= .06 && recheckStraight(grid);
-      if (!verified) {
+      if (!verified && freshPivot(angle)) {
+        pivotWait={id:sensorData.mapping.id,at:now(),origin:pivotOrigin.slice()};
+      } else if (!verified) {
         guardMessage = 'Holding · waiting for verified turning space';
         lastProgress = null;
         return [0, 0];
@@ -2367,7 +2438,17 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return [0, 0];
     }
     guardMessage = '';
-    const steering = -Math.sign(angle) * Math.min(0.64, Math.max(0.19, Math.abs(angle) * 1.25));
+    let effort=Math.abs(angle);
+    if (turn && !voiceMove && !directOnly && steeringEstimate && lastProgress?.mode==='turning' &&
+        lastProgress.goal===nextGoal && lastProgress.direction===Math.sign(angle)) {
+      const p=steeringEstimate.pose;
+      const filtered=aligningStart ? angleDiff(startPose[2],p[2]) :
+        angleDiff(Math.atan2(corner[1]-p[1],corner[0]-p[0]),p[2]);
+      // The measured bearing always decides stop, sign and the turn band.
+      if (filtered*angle>0) effort+=Math.max(-.025,Math.min(.025,Math.abs(filtered)-effort));
+    }
+    if (pivotWait) check='verified current pivot disk';
+    const steering = -Math.sign(angle) * Math.min(0.64, Math.max(0.19, effort * 1.25));
     const speedRatio = [1, 2, 5][routeLevel] ?? 1;
     if (closing) {
       check = 'verified approach to start';
@@ -2724,7 +2805,7 @@ function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = {navigationView, projectScan, createFloorHistory, createMapDisplay, tagPersonPoint, createPersonFollower, personProjection, ankleClusters, locatePeople, cameraPeople, smoothPeople, getPeopleMap, createWaypointPlanner, createRouteController, gridFromPixels};
+  module.exports = {turnEstimate, navigationView, projectScan, createFloorHistory, createMapDisplay, tagPersonPoint, createPersonFollower, personProjection, ankleClusters, locatePeople, cameraPeople, smoothPeople, getPeopleMap, createWaypointPlanner, createRouteController, gridFromPixels};
 } else if (!globalThis.BOTBOX_ROUTE_LIBRARY && typeof document === 'undefined') {
   const planner = createWaypointPlanner();
   const floorHistory = createFloorHistory();

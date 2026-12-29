@@ -65,6 +65,9 @@ function record(data, state, meta, seq, dropped, stamp) {
     drive: {...numbers(d, 'online armed fault estop volts level rpm_stamp_ms rpm_sample_id status_received_ms'), rpm: status.rpm},
     mapping: {...numbers(m, 'id trajectory_id wheels_online pose_stamp_ms pose_received_ms pose_emitted_ms map_odom_stamp_ms odom_stamp_ms wheel_sample_id wheel_stamp_ms home_ticket'),
       reset: numbers(m?.reset, 'ticket pending'), pose: vector(m?.pose), odom_pose: vector(m?.odom_pose), map_odom: vector(m?.map_odom),
+      ...(m?.pivot_clearance ? {pivot_clearance:{
+        ...numbers(m.pivot_clearance,'id ticket radius poseMs scanId gridAgeMs'),
+        center:vector(m.pivot_clearance.center,2)}} : {}),
       ...(m?.raw_odom_pose ? {raw_odom_pose:vector(m.raw_odom_pose),travel_bias:m.travel_bias} : {}),
       home: vector(m?.home)},
     // The lidar SDK's maximum scan size is 8192 nodes.

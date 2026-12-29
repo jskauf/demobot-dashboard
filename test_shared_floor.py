@@ -33,6 +33,36 @@ class FloorBridge(unittest.TestCase):
         d.map_reset['ticket']+=1
         self.assertIsNone(d.floor_snapshot(None))
 
+    def test_pivot_bound_to_current_grid_scan_and_localization(self):
+        now=round(time.time()*1000)
+        status=dict(state='agree',stamp=now/1000)
+        geometry=dict(footprint=[[.12,.18],[-.384,.1]])
+        with patch.object(d,'robot_geometry',geometry), patch.object(d.map_library,'position_status',status), \
+                patch.object(d.map_library,'unverified',False):
+            for ms in [now-100,now-50,now-25]:
+                d.record('map_pose',dict(wheels_online=True,pose_stamp_ms=ms,odom_stamp_ms=ms,
+                    odom_pose=[0,0,0],pose=[0,0,0]))
+            scan=d.record('lidar',dict(stamp=(now-75)/1000,points=[[0,1.,45]],period=.1,slot_count=360))
+            revision=d.record('map',object())
+            grid=dict(id=revision,width=180,height=180,resolution=.01,origin=[-.9,-.9,0],raw_cells=bytes(180**2))
+            d.record('follow_grid',grid)
+            def proof():
+                return d.telemetry(decision=True)['mapping'].get('pivot_clearance')
+            self.assertEqual(proof()['id'],revision)
+            self.assertEqual(proof()['scanId'],scan)
+            self.assertEqual(proof()['ticket'],8)
+            with patch.object(d.map_library,'unverified',True):
+                self.assertIsNone(proof())
+            self.assertNotIn('pivot_clearance',d.telemetry()['mapping'])
+            for update in [dict(ambiguous=True),dict(state='uncertain'),dict(drift=True),dict(stamp=now/1000-2)]:
+                with patch.dict(status,update):
+                    self.assertIsNone(proof())
+            d.record('follow_grid',dict(grid,raw_cells=bytes([255])*180**2))
+            self.assertIsNone(proof())
+            d.record('follow_grid',grid)
+            d.record('map',object())
+            self.assertIsNone(proof())
+
     def test_feed(self):
         now=round(time.time()*1000)
         d.record('map_pose',dict(wheels_online=True,pose=[0,0,0]))

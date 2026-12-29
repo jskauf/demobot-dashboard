@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {createWaypointPlanner, createRouteController, gridFromPixels} = require('./web/map.js');
+const {createWaypointPlanner, createRouteController, gridFromPixels, turnEstimate} = require('./web/map.js');
 const layout = require('./geometry.json');
 
 function fixture(goal = [1, 0], home = null, initialPose = [0, 0, 0]) {
@@ -357,6 +357,67 @@ test('an edited lane, pivot disk, goal, or live obstacle fails straight revalida
   f.observe({hit:[0,.65]});
   f.grid([.50,.42]);
   assert.deepEqual(f.controller.command(), [0,0]);
+});
+
+test('steering filters only the map correction and stops blending at gaps, resets and large shifts',()=>{
+  const sample=(time,x,yaw,shift=0,ticket=1)=>({pose_stamp_ms:time,odom_stamp_ms:time,
+    wheels_online:true,pose:[x+shift,0,yaw],odom_pose:[x,0,yaw],reset:{ticket}});
+  const initial=turnEstimate(null,sample(1000,0,3.13),1000);
+  const moving=turnEstimate(initial,sample(1025,.01,-3.13),1030);
+  assert(Math.abs(moving.pose[0]-.01)<1e-8);
+  assert(Math.abs(moving.pose[2]+3.13)<1e-8);
+  const shifted=sample(1050,.02,-3.10,.05);
+  const out=turnEstimate(moving,shifted,1050);
+  assert(out.pose[0]>.03 && out.pose[0]<.032);
+  assert.equal(turnEstimate(out,shifted,1060),out);
+  for (const data of [sample(1075,.02,-3.10,.05,2),sample(1200,.02,-3.10,.05),sample(1075,.02,-3.10,.09)])
+    assert.deepEqual(turnEstimate(out,data,data.pose_stamp_ms).pose,data.pose);
+  assert.equal(turnEstimate(out,shifted,1350),null);
+  assert.equal(turnEstimate(out,{...shifted,odom_stamp_ms:1051},1052),null);
+});
+
+test('a current native disk may only continue an existing pivot during the grid handoff',()=>{
+  function scenario(kind) {
+    const f=fixture([0,1]);
+    let time=f.clock();
+    function tick(n,x,h=0) {
+      f.advance(25); time=f.clock();
+      const pose=[x,0,h],stamp=time-15, odom=[0,0,h], id=n===1?1:2;
+      const proof={id,ticket:0,center:pose.slice(0,2),radius:.49,poseMs:stamp,scanId:n,gridAgeMs:25};
+      const data={clock_ms:time,ros:{online:true},drive:{level:0,armed:true,online:true,rpm:[-4,4],rpm_stamp_ms:stamp},
+        mapping:{id,pose,odom_pose:odom,wheels_online:true,pose_stamp_ms:stamp,pose_received_ms:stamp,odom_stamp_ms:stamp,
+          wheel_stamp_ms:stamp,reset:{ticket:0},pivot_clearance:proof},
+        lidar:{id:n,stamp:(time-60)/1000,period:.1,timed:true,scan_odom:odom,scan_ticket:0,points:Array.from({length:32},(_,i)=>[i,4,45])}};
+      if(n===2) {
+        if(kind==='missing') delete data.mapping.pivot_clearance;
+        if(kind==='small') proof.radius=.4;
+        if(kind==='center') proof.center=[0,0];
+        if(kind==='old') proof.gridAgeMs=390;
+        if(kind==='ticket') proof.ticket=2;
+        if(kind==='revision') proof.id=1;
+        if(kind==='stamp') proof.poseMs--;
+        if(kind==='scan') proof.scanId--;
+        if(kind==='stopped') data.drive.rpm=[0,0];
+        if(kind==='straight') data.drive.rpm=[4,4];
+        if(kind==='stale') data.lidar.stamp-=.2;
+        if(kind==='sonar') data.ultrasonic_stop='blocked';
+        if(kind==='hit') data.lidar.points.push([0,.3,45]);
+        if(kind==='observed') data.mapping.floor={ticket:0,scanId:n,stampMs:stamp,points:[[.46,0]]};
+      }
+      f.controller.update(data,layout);
+      return f.controller.command();
+    }
+    assert(tick(1,0)[1]<0);
+    const during=tick(2,.05);
+    if (kind) return during;
+    assert(during[0]===0 && during[1]<0);
+    assert.equal(f.controller.status().check,'verified current pivot disk');
+    assert(tick(3,.05)[1]<0);
+    assert.deepEqual(tick(4,.066),[0,0]);
+  }
+  scenario();
+  for (const kind of ['missing','small','center','old','ticket','revision','stamp','scan','stopped','straight','stale','sonar','hit','observed'])
+    assert.deepEqual(scenario(kind),[0,0],kind);
 });
 
 test('a small pose correction during a turn requires a fresh full pivot check on the same grid', () => {

@@ -1,4 +1,4 @@
-"""Lossless local occupancy windows for the direct Follow planner only."""
+"""Native occupancy checks for waypoint pivots and direct Follow windows."""
 from base64 import b64decode, b64encode
 import math
 import zlib
@@ -29,6 +29,35 @@ def _source_cells(raw, size):
 def _finite_vector(values):
     return (isinstance(values, (list, tuple)) and len(values) == 3 and
             all(type(v) in (float, int) and math.isfinite(v) for v in values))
+
+
+def clear_pivot(raw, pose, radius):
+    """Check every native square touching a padded turn, including tangents.
+
+    Never invoke the full decoder or fill in unknown gaps on the fast path.
+    The normal planner remains responsible for all other cases.
+    """
+    w, h, step, origin, cells = (raw.get(k) for k in ('width','height','resolution','origin','raw_cells'))
+    if (not all(type(n) is int and 0 < n <= 4096 for n in (w,h)) or
+            type(step) not in (int,float) or not .01 <= step <= .20 or
+            not _finite_vector(origin) or not _finite_vector(pose) or
+            not isinstance(cells,bytes) or len(cells) != w*h or not 0 < radius <= 1):
+        return False
+    c,s = math.cos(origin[2]),math.sin(origin[2])
+    dx,dy = pose[0]-origin[0],pose[1]-origin[1]
+    x,y = (dx*c+dy*s)/step,(dy*c-dx*s)/step
+    r = radius/step + 1e-7
+    if not (r < x < w-r and r < y < h-r):
+        return False
+    for row in range(math.floor(y-r),math.floor(y+r)+1):
+        d = max(row-y,y-row-1,0.)
+        half = math.sqrt(max(0., r*r-d*d))
+        first,last = math.floor(x-half), math.floor(x+half)+1
+        # Only explicit, completely free cells. No unknown or occupied
+        # pixels, including isolated ones inside a coarse planner cell.
+        if cells.count(0,row*w+first,row*w+last) != last-first:
+            return False
+    return True
 
 
 def crop_grid(raw, pose):
