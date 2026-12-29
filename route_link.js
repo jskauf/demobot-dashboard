@@ -222,9 +222,6 @@ class RouteLink {
             stamps[op+'DispatchedUs']=header.dispatched_us;
             if (op==='command') {
               stamps.commandPostAckCpuUs=header.post_ack_cpu_us;
-              stamps.commandPrevQueueUs=header.prev_queue_us;
-              stamps.commandPrevQueueTid=header.prev_queue_tid;
-              stamps.commandPrevQueueStampUs=header.prev_queue_stamp_us;
               stamps.commandVoluntary=header.voluntary;
               stamps.commandInvoluntary=header.involuntary;
             }

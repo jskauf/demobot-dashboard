@@ -18,6 +18,9 @@ from onboard import snapshot_reply
 HEADER = struct.Struct('<IIIQQ')
 LIMIT = 2_000_000
 LIFETIME_US = 25_000
+# Refresh from source samples near the end of a quiet interval. Original
+# sample deadlines always win, and a delayed builder must never busy-loop.
+RENEW_LEAD_US = LIFETIME_US // 5
 DRIVE_OFFSET = HEADER.size + LIMIT
 DRIVE_LIMIT = 16_384
 DRIVE_MAX_AGE = 1.1
@@ -42,7 +45,7 @@ class DecisionSlot:
         self.split_drive = False
         self.builds = self.published = self.superseded = self.drive_patches = 0
         self.errors = self.invalidated_us = self.delay_us = self.build_us = 0
-        self.valid_until = 0
+        self.valid_until = self.renew_at = self.renewals = 0
         self.building = False
         self.wake = threading.Event()
 
@@ -51,7 +54,7 @@ class DecisionSlot:
         os.close(self.reader)
 
     def metrics(self):
-        return dict(slotBuilds=self.builds, slotPublished=self.published,
+        return dict(slotBuilds=self.builds, slotPublished=self.published, slotRenewals=self.renewals,
                     slotSuperseded=self.superseded, slotDriveWrites=self.drive_patches,
                     slotErrors=self.errors, slotDelayUs=self.delay_us, slotBuildUs=self.build_us)
 
@@ -90,7 +93,7 @@ class DecisionSlot:
         # Never assemble a snapshot on the sensor or command thread.
         self.buffer[:4] = INVALID
         self.version += 1
-        self.valid_until = 0
+        self.valid_until = self.renew_at = 0
         if source in ('drive_status', 'reset', 'writer_error'):
             self.buffer[DRIVE_OFFSET:DRIVE_OFFSET+4] = INVALID
             self.split_drive = False
@@ -104,10 +107,17 @@ class DecisionSlot:
         if refresh and not self.wake.is_set():
             self.wake.set()
 
-    def capture(self):
+    def capture(self, pending=False):
         # Inside telemetry's sample lock, before it copies any references.
         # The same read covers all invalidations up to this exact point.
-        self.wake.clear()
+        if self.wake.is_set():
+            self.wake.clear()
+        if pending:
+            self.invalidate('reset')
+            # Reset completion can clear pending without another generation
+            # bump. This capture must remain unusable even in that case.
+            profile.captured_version = None
+            return False
         profile.captured_version = self.version
         return self.split_drive
 
@@ -118,18 +128,15 @@ class DecisionSlot:
             self.building = False
 
     def _prepare(self, d):
-        # Coalesce a burst under the same lock as invalidation. Changes
-        # during encoding set the event again and supersede this build.
-        with d.lock:
-            self.wake.clear()
-            if d.map_reset['pending']:
-                self.invalidate('reset')
-                return False
-            if self.buffer[:4] != INVALID:
-                self.invalidate()
-            self.building = True
-            self.builds += 1
-            profile.captured_version = self.version
+        # The live telemetry capture takes the generation fence under the
+        # same lock as the sample references. Keep legacy producers fenced too.
+        self.building = True
+        self.builds += 1
+        self.renew_at = 0
+        profile.captured_version = None
+        if not hasattr(d, 'prepared_points'):
+            with d.lock:
+                self.capture(d.map_reset['pending'])
         profile.builder = self
         started = time.monotonic_ns() // 1000
         profile.expires_us = started + LIFETIME_US
@@ -140,19 +147,26 @@ class DecisionSlot:
         finally:
             profile.builder = None
             profile.expires_us = None
-        if not body or len(body) > LIMIT or expires <= started:
+        if version is None or not body or len(body) > LIMIT or expires <= started:
             return False
-        self.buffer[HEADER.size:HEADER.size+len(body)] = body
-        header = HEADER.pack(1 + version % 0xffffffff, len(body), zlib.crc32(body), started, expires)
+        # Every publication, including an unchanged generation, needs a
+        # distinct sequence. Leave the old block readable while encoding.
+        header = HEADER.pack(1 + self.published % 0xffffffff, len(body), zlib.crc32(body), started, expires)
+        payload = header[4:] + body
         with d.lock:
             now = time.monotonic_ns() // 1000
             if self.version != version or d.map_reset['pending'] or now >= expires:
                 self.superseded += 1
                 return False
             # Publish the sequence last. The reader checks both copies and CRC.
-            self.buffer[4:HEADER.size] = header[4:]
+            self.buffer[:4] = INVALID
+            self.buffer[4:4+len(payload)] = payload
             self.buffer[:4] = header[:4]
             self.valid_until = expires
+            # An earlier individual expiry cannot be postponed by re-encoding.
+            # New publications wake us immediately even when no timer is due.
+            if expires == started + LIFETIME_US and now < expires - RENEW_LEAD_US:
+                self.renew_at = expires - RENEW_LEAD_US
             self.published += 1
             self.build_us = now - started
             self.delay_us = now - (self.invalidated_us or started)
@@ -161,13 +175,19 @@ class DecisionSlot:
 
     def run(self, d):
         while not d.stop_event.is_set():
-            if not self.wake.wait(.25):
+            due = self.renew_at
+            delay = max(0., (due - time.monotonic_ns()//1000)/1e6) if due else .25
+            signalled = self.wake.wait(delay)
+            if not signalled and (not due or due != self.renew_at):
                 continue
             if d.stop_event.is_set():
                 break
             if d.routes.proc is None or d.routes.cancelled or d.routes.state.get('voiceMove'):
+                self.renew_at = 0
                 self.wake.clear()
                 continue
+            if not signalled:
+                self.renewals += 1
             try:
                 self.prepare(d)
             except (OSError, ValueError, TypeError, KeyError, OverflowError):

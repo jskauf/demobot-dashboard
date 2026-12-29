@@ -99,10 +99,7 @@ class LocalRunner(fixture.Startup):
                              r[op+'ReplyUs']-r[op+'WriteUs'])
             self.assertGreaterEqual(r[op+'OutsideUs'],0)
         self.assertGreaterEqual(r['commandPostAckCpuUs'], 0)
-        if 'commandPrevQueueUs' in r:
-            self.assertGreaterEqual(r['commandPrevQueueUs'],0)
-            self.assertGreater(r['commandPrevQueueTid'],0)
-            self.assertLessEqual(r['commandPrevQueueStampUs'], r['commandReceivedUs'])
+        self.assertNotIn('commandPrevQueueUs', r)
         if 'commandVoluntary' in r:
             self.assertGreaterEqual(r['commandVoluntary'],0)
             self.assertGreaterEqual(r['commandInvoluntary'],0)

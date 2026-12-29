@@ -18,6 +18,25 @@ from route_service import RouteService
 ROOT = Path(__file__).resolve().parent
 
 
+class StatusLog(unittest.TestCase):
+    def test_monitor_flushes_after_releasing_drive_lock(self):
+        from io import StringIO
+        service = RouteService(ROOT, threading.Lock())
+        proc = service.proc = Mock()
+        proc.stdout = StringIO('{"running":false,"reason":"Stopped","pin":"private"}\n')
+        proc.stdin = StringIO()
+        captured = []
+        def emit(entry):
+            if entry:
+                self.assertFalse(service.lock.locked())
+                captured.append(entry[1])
+        with patch.object(service,'write_event',emit):
+            service.monitor(proc)
+        self.assertEqual(captured, list(service.events))
+        self.assertEqual(captured[0]['reason'], 'Stopped')
+        self.assertNotIn('pin', captured[0])
+
+
 class DashboardGrid(unittest.TestCase):
     def test_actual_map_pair_and_loopback_guard(self):
         # Import the HTTP handler with hardware and streaming disabled.

@@ -193,11 +193,110 @@ class SharedDecisions(unittest.TestCase):
                 worker.join(1)
                 self.assertFalse(worker.is_alive())
 
+    def test_renewal_keeps_current_block_until_commit_and_uses_new_sequence(self):
+        d = self.dashboard()
+        self.assertTrue(self.region.prepare(d))
+        before = self.header()
+        old = os.pread(self.region.reader, before[1], slot.HEADER.size)
+        original = slot.snapshot_reply
+        def during(*args):
+            result = original(*args)
+            self.assertEqual(before, self.header())
+            self.assertEqual(old, os.pread(self.region.reader, before[1], slot.HEADER.size))
+            return result
+        with patch.object(slot, 'snapshot_reply', during):
+            self.assertTrue(self.region.prepare(d))
+        after = self.header()
+        self.assertNotEqual(before[0], after[0])
+        self.assertEqual(after[-1]-after[-2], slot.LIFETIME_US)
+        self.assertEqual(after[-1]-self.region.renew_at, slot.RENEW_LEAD_US)
+        self.assertEqual(after[2], zlib.crc32(os.pread(self.region.reader, after[1], slot.HEADER.size)))
+
+    def test_failed_renewal_cannot_refresh_expiry_or_republish_after_reset(self):
+        d = self.dashboard()
+        self.assertTrue(self.region.prepare(d))
+        old = self.header()
+        with patch.object(slot, 'snapshot_reply', return_value=({}, b'')):
+            self.assertFalse(self.region.prepare(d))
+        self.assertEqual(self.header(), old)
+        self.assertEqual(self.region.renew_at, 0)
+        original = slot.snapshot_reply
+        def reset(*args):
+            body = original(*args)
+            with d.lock:
+                d.invalidate_decision()
+                d.map_reset.update(pending=True, ticket=3)
+            self.assertEqual(self.header()[0], 0)
+            return body
+        with patch.object(slot, 'snapshot_reply', reset):
+            self.assertFalse(self.region.prepare(d))
+        self.assertEqual(self.header()[0], 0)
+
+    def test_pending_cleared_during_encode_never_publishes(self):
+        d = self.dashboard()
+        original = slot.snapshot_reply
+        def complete(*args):
+            body = original(*args)
+            with d.lock:
+                d.map_reset['pending'] = False
+            return body
+        d.map_reset['pending'] = True
+        with patch.object(slot, 'snapshot_reply', complete):
+            self.assertFalse(self.region.prepare(d))
+        self.assertEqual(self.header()[0], 0)
+        self.assertFalse(d.map_reset['pending'])
+        self.assertTrue(self.region.prepare(d))
+
+    def test_slow_renewal_does_not_restart_expired_data(self):
+        d = self.dashboard()
+        self.assertTrue(self.region.prepare(d))
+        old = self.header()
+        start = old[-1] - 1000
+        with patch.object(slot, 'time') as clock:
+            clock.monotonic_ns.side_effect = [start*1000, (start+slot.LIFETIME_US+1)*1000]
+            self.assertFalse(self.region.prepare(d))
+        self.assertEqual(self.header(), old)
+        self.assertEqual(self.region.renew_at, 0)
+        self.assertEqual(self.region.superseded, 1)
+
+    def test_quiet_window_renews_only_for_an_active_route(self):
+        d = self.dashboard()
+        renewed = threading.Event()
+        original = self.region.prepare
+        def observe(*args):
+            result = original(*args)
+            if result and self.region.renewals:
+                renewed.set()
+            return result
+        with patch.object(d.routes,'proc',object()), patch.object(d.routes,'cancelled',False), \
+             patch.object(d.routes,'state',{}), patch.object(d,'stop_event',threading.Event()), \
+             patch.object(self.region,'prepare',observe):
+            worker = threading.Thread(target=self.region.run, args=(d,), daemon=True)
+            worker.start()
+            try:
+                d.record('drive_status', dict(armed=True))
+                self.assertTrue(renewed.wait(1))
+                self.assertGreaterEqual(self.region.published, 2)
+                self.assertEqual(self.region.drive_patches, 1)
+                with d.lock:
+                    d.routes.cancelled = True
+                    d.invalidate_decision()
+                self.region.wake.set()
+                time.sleep(.06)
+                self.assertEqual(self.header()[0], 0)
+            finally:
+                d.stop_event.set()
+                self.region.wake.set()
+                worker.join(1)
+
     def test_expiring_sonar_limits_publication(self):
         d = self.dashboard()
         i, _, reading = d.samples['ultrasonic_2']
         deadline = time.monotonic() + .015
         d.samples['ultrasonic_2'] = i, deadline - d.SONAR_MAX_AGE, reading
+        self.assertTrue(self.region.prepare(d))
+        self.assertLessEqual(self.header()[-1], int(deadline*1e6)+1)
+        self.assertEqual(self.region.renew_at, 0)
         self.assertTrue(self.region.prepare(d))
         self.assertLessEqual(self.header()[-1], int(deadline*1e6)+1)
 

@@ -1015,25 +1015,29 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
     with lock:
         if before_lock is not None and profile.active:
             profile.lock_ns += time.monotonic_ns()-before_lock
+        # Copy only references. All writers replace published samples. Keep
+        # history and the generation fence in this same critical section.
         captured = time.monotonic()
-        def latest(key, age=3):
-            sample_id, stamp, value = samples.get(key, (0,0,None))
-            if value is not None and captured - stamp <= age:
-                if decision and profile.expires_us is not None and math.isfinite(age):
-                    profile.expires_us = min(profile.expires_us, int((stamp + age)*1e6))
-                return sample_id, value
-            return 0,None
-        lidar_id, sweep = latest('lidar')
-        _, ros = latest('ros', 8)
-        map_id, _ = latest('map', math.inf)
-        trajectory_id, _ = latest('trajectory', math.inf)
-        _, pose = latest('map_pose', 4)
-        split_drive = decision and profile.builder is not None and profile.builder.capture()
-        drive_status = None if split_drive else latest('drive_status', DRIVE_MAX_AGE)[1]
-        reset = {key: map_reset[key] for key in ('ticket', 'pending', 'error')}
-        history = tuple(pose_history) if sweep and sweep.get('slot_count') else ()
-        readings = [latest(f'ultrasonic_{ch}', SONAR_MAX_AGE) for ch in channels]
-        sonar = latest('ultrasonic_stop',math.inf)[1] or ''
+        view = samples.copy()
+        history = tuple(pose_history)
+        reset = map_reset.copy()
+        split_drive = decision and profile.builder is not None and profile.builder.capture(reset['pending'])
+    reset = {key: reset[key] for key in ('ticket', 'pending', 'error')}
+    def latest(key, age=3, *, diagnostic=False):
+        sample_id, stamp, value = view.get(key, (0,0,None))
+        if value is not None and captured - stamp <= age:
+            if decision and not diagnostic and profile.expires_us is not None and math.isfinite(age):
+                profile.expires_us = min(profile.expires_us, int((stamp + age)*1e6))
+            return sample_id, value
+        return 0,None
+    lidar_id, sweep = latest('lidar')
+    _, ros = latest('ros', 8)
+    map_id, _ = latest('map', math.inf)
+    trajectory_id, _ = latest('trajectory', math.inf)
+    _, pose = latest('map_pose', 4)
+    drive_status = None if split_drive else latest('drive_status', DRIVE_MAX_AGE)[1]
+    readings = [latest(f'ultrasonic_{ch}', SONAR_MAX_AGE) for ch in channels]
+    sonar = latest('ultrasonic_stop',math.inf)[1] or ''
     if reset['pending']:
         map_id = 0
         pose = None
@@ -1080,7 +1084,7 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
         return dict(clock_ms=clock_ms, lidar=lidar_data, ultrasonic=ultrasonic,
                     **({'_driveBlock':1} if split_drive else {}),
                     ultrasonic_stop=sonar, drive=drive_status, ros={'online':bool(ros and ros.get('online'))},
-                    load=sample('route_load',3)[1],
+                    load=latest('route_load', diagnostic=True)[1],
                     mapping=dict(id=map_id, trajectory_id=0 if reset['pending'] else trajectory_id,
                                  reset=reset, floor=floor, **(pose or {'pose':None,'wheels_online':False})))
     # Active route and Follow workers export their actual decision inputs.

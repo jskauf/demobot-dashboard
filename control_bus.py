@@ -151,7 +151,6 @@ class FramedReader:
 
 
 class ControlProfile(threading.local):
-    stat_fd = None
     after_ack = None
     builder = None
     expires_us = None
@@ -169,15 +168,6 @@ def _switches():
             r = resource.getrusage(resource.RUSAGE_THREAD)
             return r.ru_nvcsw, r.ru_nivcsw
         except (OSError, ValueError):
-            pass
-    return None
-
-
-def _runnable_us():
-    if profile.stat_fd is not None:
-        try:
-            return int(os.pread(profile.stat_fd, 128, 0).split()[1]) // 1000
-        except (OSError, ValueError, IndexError):
             pass
     return None
 
@@ -218,7 +208,6 @@ class Channel(socketserver.BaseRequestHandler):
         tid = threading.get_native_id()
         reader = FramedReader()
         previous_write = None
-        previous_queue = None
         control_reader = False
         try:
             while True:
@@ -230,10 +219,6 @@ class Channel(socketserver.BaseRequestHandler):
                     prefer_control_core()
                     shorten_control_slice()
                     control_reader = True
-                    try:
-                        profile.stat_fd = os.open('/proc/thread-self/schedstat', os.O_RDONLY | os.O_CLOEXEC)
-                    except OSError:
-                        profile.stat_fd = None
                 if trace:
                     received = time.monotonic_ns()
                     start_cpu = time.thread_time_ns()
@@ -257,27 +242,12 @@ class Channel(socketserver.BaseRequestHandler):
                                     dispatched_us=dispatched, ready_us=ready)
                     if profile.after_ack is not None:
                         response.update(_post_ack())
-                        if previous_queue is not None:
-                            response.update(previous_queue)
                     if previous_write:
                         response['previous_write_us'] = previous_write
                 send_packet(sock, response, data)
                 previous_write = time.monotonic_ns()//1000 if trace else None
-                if trace and meta['op'] == 'command':
-                    # Reading procfs can release the GIL. Do it after the reply,
-                    # never inside the drive lock or the command round trip.
-                    # This is cumulative over the thread, including intervening
-                    # sensor reads. Compare successive stamps for the same TID.
-                    wait = _runnable_us()
-                    previous_queue = (dict(prev_queue_us=wait, prev_queue_tid=tid,
-                                           prev_queue_stamp_us=time.monotonic_ns()//1000)
-                                      if wait is not None else None)
         except (OSError, EOFError, ValueError, TypeError, KeyError, struct.error):
             return
-        finally:
-            if profile.stat_fd is not None:
-                os.close(profile.stat_fd)
-                profile.stat_fd = None
 
 bridge = Peer()
 camera_bridge = Peer(PERCEPTION_ADDRESS)

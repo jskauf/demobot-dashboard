@@ -115,6 +115,23 @@ class DecisionInputs(unittest.TestCase):
         self.assertEqual(meta['status'],200)
         return json.loads(body)
 
+    def test_decision_uses_one_sensor_capture_including_load(self):
+        d = self.d
+        d.record('route_load', {'cpuBusyPct': 42})
+        class Instrumented:
+            def __init__(self):
+                self.entries = 0
+            def __enter__(self):
+                self.entries += 1
+            def __exit__(self, *_):
+                return False
+        probe = Instrumented()
+        with patch.object(d, 'lock', probe):
+            packet = self.read()
+        self.assertEqual(probe.entries, 1)
+        self.assertEqual(packet['load'], {'cpuBusyPct': 42})
+        self.assertTrue(packet['drive']['armed'])
+
     def test_compare_actual_measurements(self):
         full=self.d.telemetry()
         compact=self.read()

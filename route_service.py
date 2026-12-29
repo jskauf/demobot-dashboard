@@ -134,7 +134,14 @@ class RouteService:
         with self.lock:
             return {**self.state, 'events': list(self.events)}
 
+    @staticmethod
+    def write_event(entry):
+        if entry is not None:
+            prefix, item = entry
+            print(prefix + json.dumps(item, ensure_ascii=False), flush=True)
+
     def event(self):
+        """Capture the transition under the drive lock, without writing to stdout."""
         item = {k: self.state.get(k) for k in ('routeId', 'running', 'reason', 'nextGoal', 'motion')}
         transitioned = not self.events or any(self.events[-1].get(k) != v for k, v in item.items())
         now = time.monotonic()
@@ -147,12 +154,11 @@ class RouteService:
             self.last_sample = now
             self.recent_samples.append(item.copy())
         if not transitioned:
-            print('Waypoint sample ' + json.dumps(item, ensure_ascii=False), flush=True)
-            return
+            return 'Waypoint sample ', item
         if not self.state['running']:
             item['recentSamples'] = list(self.recent_samples)
         self.events.append(item)
-        print('Waypoint ' + json.dumps(item, ensure_ascii=False), flush=True)
+        return 'Waypoint ', item
 
     def valid_command(self, token, controller, moving):
         return (self.proc is not None and self.token and controller == self.owner
@@ -222,7 +228,7 @@ class RouteService:
                     self.home_reference = self.scan_read(None)
                 except Exception as exc:
                     print('Waypoint start view unavailable', type(exc).__name__, flush=True)
-            self.event()
+            self.write_event(self.event())
             threading.Thread(target=self.monitor, args=(proc,), daemon=True).start()
             try:
                 proc.stdin.write(json.dumps({**data, 'action': 'start', 'routeToken': self.token}) + '\n')
@@ -253,7 +259,7 @@ class RouteService:
                 if not self.cancelled:
                     self.cancelled = True
                     self.state.update(running=False, reason=reason, motion='stopped', velocity=[0, 0])
-                    self.event()
+                    self.write_event(self.event())
                     try:
                         proc.stdin.write(json.dumps({'action': 'stop', 'reason': reason}) + '\n')
                         proc.stdin.flush()
@@ -344,7 +350,10 @@ class RouteService:
                     elif 'occupancy' in data:
                         frame = data['occupancy']
                         self.occupancy = frame if isinstance(frame, dict) else None
-                    self.event()
+                    entry = self.event()
+                # A slow journal must not keep the motion or Stop handler
+                # waiting for the monitor to format and flush a status line.
+                self.write_event(entry)
         except (OSError, ValueError):
             with self.lock:
                 if proc is self.proc:
@@ -358,7 +367,7 @@ class RouteService:
                     self.occupancy = None
                     if self.state['running']:
                         self.state.update(running=False, reason='Waypoint runtime exited', motion='stopped', velocity=[0, 0])
-                        self.event()
+                        self.write_event(self.event())
                     self.proc = None
                     self.token = self.owner = self.pin = ''
                     self.arm_session = None
