@@ -1055,6 +1055,40 @@ let boxesExpiry;
 // arming, waypoint transitions and parking. Motion still gets tighter limits.
 let cameraQuality = 'hd';
 let healthySince = null;
+let limitedHD = false;
+let videoRetryAt = 0;
+let frameWindow = 0, frameCount = 0, displayedFPS = '';
+
+function videoOnTime(stamp, now, recent) {
+  if (!Number.isFinite(stamp) || stamp <= 0 || driveOffset === null) return true;
+  // Read the capture time, since a tunnel can buffer a video stream even
+  // when the separate drive and telemetry connections are healthy.
+  const age = Date.now() + driveOffset - stamp;
+  recent.late = age > 250 ? recent.late + 1 : 0;
+  if (age <= 600 && recent.late < 3) return true;
+  if (cameraQuality === 'hd' && !limitedHD) limitedHD = true;
+  else reduceCameraQuality();
+  videoRetryAt = now + 10000;
+  healthySince = null;
+  resetCameraStream();
+  return false;
+}
+
+function videoStats(now, width, height) {
+  if (!frameWindow || now - cameraReceived > 1500) {
+    frameWindow = now;
+    frameCount = 0;
+    displayedFPS = '';
+  } else {
+    frameCount++;
+  }
+  if (now - frameWindow >= 2000) {
+    displayedFPS = ' · ' + (frameCount * 1000 / (now - frameWindow)).toFixed(1) + ' FPS';
+    frameWindow = now;
+    frameCount = 0;
+  }
+  display('cameraResolution', width + ' × ' + height + displayedFPS);
+}
 function drivingView() {
   return enabledHere || Boolean(window.waypointNavigation?.isRunning());
 }
@@ -1076,14 +1110,19 @@ function checkCameraQuality(now) {
   } else if (lag >= (active ? 500 : 750)) {
     if (cameraQuality === 'hd') reduceCameraQuality();
     healthySince = null;
-  } else if (cameraQuality !== 'hd') {
+  } else if ((cameraQuality !== 'hd' || limitedHD) && now >= videoRetryAt) {
     // Require actual frames as well as timely telemetry before stepping up.
     if (!telemetryReceived || lag > 300 || !cameraReceived || now - cameraReceived > 1000) {
       healthySince = null;
     } else {
       healthySince ??= now;
       if (now - healthySince >= 3000) {
-        cameraQuality = cameraQuality === 'snapshot' ? 'medium' : 'hd';
+        if (cameraQuality === 'hd') {
+          limitedHD = false;
+          if (cameraStream) resetCameraStream();
+        } else {
+          cameraQuality = cameraQuality === 'snapshot' ? 'medium' : 'hd';
+        }
         healthySince = null;
       }
     }
@@ -1112,6 +1151,7 @@ function unpackCameraFrame(payload, annotated) {
   if (!annotated) return {jpeg: payload, boxes: null};
   const size = payload[0] * 256 + payload[1];
   if (payload.length < 3 || size + 2 >= payload.length) throw new Error('Invalid camera metadata');
+  if (!size) return {jpeg: payload.subarray(2), boxes: undefined};
   const json = new TextDecoder().decode(payload.subarray(2, 2 + size));
   return {jpeg: payload.subarray(2 + size), boxes: parsePersonBoxes(json)};
 }
@@ -1179,12 +1219,13 @@ async function showCameraFrame(frame, jpeg, boxes, signal) {
   if (cameraPixels) URL.revokeObjectURL(cameraPixels);
   cameraPixels = newPixels;
   cameraFrame = frame;
-  cameraReceived = performance.now();
-  renderPersonBoxes(boxes);
+  const now = performance.now();
+  videoStats(now, candidate.naturalWidth, candidate.naturalHeight);
+  cameraReceived = now;
+  if (boxes !== undefined) renderPersonBoxes(boxes);
   img.hidden = false;
   element('cameraEmpty').hidden = true;
   display('cameraState', 'Live', 'live');
-  display('cameraResolution', candidate.naturalWidth + ' × ' + candidate.naturalHeight);
 }
 
 async function connectCamera() {
@@ -1217,7 +1258,11 @@ async function connectCamera() {
       return;
     }
     const path = cameraQuality === 'medium' ? '/api/camera-stream?driving=1' : '/api/camera-stream';
+    options.headers['X-BotBox-Video'] = '2';
+    if (limitedHD) options.headers['X-BotBox-Limit'] = '1';
     const response = await fetch(path, options);
+    const timed = response.headers.get('X-BotBox-Video') === '2';
+    const recent = {late: 0};
     const annotated = response.headers.get('X-BotBox-People') === '1';
     if (!response.ok || !response.body) throw new Error('Camera stream unavailable');
     const reader = response.body.getReader();
@@ -1245,6 +1290,12 @@ async function connectCamera() {
       }
       pending = bytes.slice(offset);
       if (newest && newest.id !== cameraFrame) {
+        if (timed) {
+          if (controller.signal.aborted) return;
+          const stamp = new DataView(newest.payload.buffer, newest.payload.byteOffset, newest.payload.length).getFloat64(0);
+          if (!videoOnTime(stamp, performance.now(), recent)) return;
+          newest.payload = newest.payload.subarray(8);
+        }
         const {jpeg, boxes} = unpackCameraFrame(newest.payload, annotated);
         await showCameraFrame(newest.id, jpeg, boxes, controller.signal);
       }

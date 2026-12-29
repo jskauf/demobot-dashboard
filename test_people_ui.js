@@ -170,3 +170,55 @@ test('a failed HD request tries 640 by 360 before falling back to snapshots',asy
   await ctx.connectCamera();
   assert.deepEqual(calls.map(c=>c.url),['/api/camera-stream','/api/camera-stream?driving=1','/api/camera-preview.jpg?after=0']);
 });
+
+test('timed stream skips detector frames without creating or clearing people data',async()=>{
+  const {ctx,element,calls}=fixture();
+  const timed=(id,payload)=>{
+    const header=Buffer.alloc(16);
+    header.writeUInt32BE(id);
+    header.writeUInt32BE(8+payload.length,4);
+    header.writeDoubleBE(Date.now()-36,8);
+    return Buffer.concat([header,payload]);
+  };
+  const chunks=[timed(9,packet(9,boxes).subarray(8)),timed(10,Buffer.concat([Buffer.alloc(2),jpeg]))];
+  ctx.driveOffset=0;
+  ctx.response={ok:true,headers:new Headers({'X-BotBox-Video':'2','X-BotBox-People':'1'}),
+    body:{getReader:()=>({read:async()=>chunks.length?{value:chunks.shift()}:{done:true}})}};
+  await ctx.connectCamera();
+  assert.equal(calls[0].options.headers['X-BotBox-Video'],'2');
+  assert.equal(ctx.cameraFrame,10);
+  assert.equal(element('peopleCount').textContent,'1');
+});
+
+test('late camera bytes reduce HD rate before resolution, then recover with fresh telemetry',()=>{
+  const {ctx}=fixture();
+  ctx.driveOffset=0;
+  ctx.cameraStream=new AbortController();
+  const state={late:0}, old=Date.now()-370;
+  assert(ctx.videoOnTime(old,500,state));
+  assert(ctx.videoOnTime(old,550,state));
+  assert(!ctx.videoOnTime(old,590,state));
+  assert(ctx.cameraStream.signal.aborted);
+  assert(vm.runInContext("limitedHD && cameraQuality==='hd'",ctx));
+  ctx.cameraStream=null;
+  for(let t=650;t<=14900;t+=100){
+    ctx.cameraReceived=ctx.telemetryReceived=t;
+    ctx.checkCameraQuality(t);
+    if(t<10590)assert(vm.runInContext('limitedHD',ctx));
+  }
+  assert(!vm.runInContext('limitedHD',ctx));
+});
+
+test('display rate counts only decoded updates and resets after a pause',()=>{
+  const {ctx}=fixture();
+  let text;
+  ctx.display=(key,val)=>{text=val;};
+  for(let i=0;i<=30;i++){
+    const now=100+i*2000/30;
+    ctx.videoStats(now,1280,720);
+    ctx.cameraReceived=now;
+  }
+  assert.equal(text,'1280 × 720 · 15.0 FPS');
+  ctx.videoStats(7000,1280,720);
+  assert.equal(text,'1280 × 720');
+});

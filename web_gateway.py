@@ -5,6 +5,7 @@ import json
 import signal
 import sys
 import threading
+import time
 from PIL import Image
 from control_bus import Peer, PERCEPTION_ADDRESS
 import dashboard as app
@@ -14,6 +15,44 @@ link = Peer()
 perception = Peer(PERCEPTION_ADDRESS)
 image_lock = threading.Lock()
 last_map = None
+
+class DisplayFrames:
+    """Share work across browsers without holding a lock during network writes."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.latest = None
+        self.started = 0.
+
+    def get(self, exchange, driving, detect, previous):
+        with self.lock:
+            now = time.monotonic()
+            if self.latest and now-self.started < .055:
+                key, frame, boxes, stamp = self.latest
+                if key != previous and (not detect or boxes is not None):
+                    return self.latest
+                if key == previous:
+                    return previous, None, None, 0
+            meta, data = exchange('/api/camera.jpg?after='+str(previous),
+                                  headers=[('X-BotBox-People','1')] if detect else [])
+            if meta['status'] != 200:
+                return previous, None, None, 0
+            fields = meta['headers']
+            key = int(fields['X-Frame-Id'])
+            stamp = int(fields.get('X-Capture-Ms') or 0)
+            boxes = fields.get('X-Person-Boxes','null').encode('ascii') if detect else None
+            if self.latest and key == self.latest[0] and stamp == self.latest[3]:
+                frame = self.latest[1]
+                boxes = boxes or self.latest[2]
+            else:
+                frame = (Gateway.preview(data, app.DRIVING_CAMERA_SIZE) if driving
+                         else app.parked_display(bytes(data)))
+            self.latest = key, frame, boxes, stamp
+            self.started = now
+            return self.latest
+
+
+display_frames = {False: DisplayFrames(), True: DisplayFrames()}
+
 
 class Gateway(app.Handler):
     # One response body per client request. Never hold a supervisor lock or
@@ -42,14 +81,7 @@ class Gateway(app.Handler):
         return link.call({'op':'live'})[1]
 
     def stream_frame(self, driving, with_people, previous):
-        meta, data = self.exchange('/api/camera.jpg?after='+str(previous),
-                                   headers=[('X-BotBox-People','1')] if with_people else [])
-        if meta['status'] != 200:
-            return previous,None,None
-        key=int(meta['headers']['X-Frame-Id'])
-        boxes=meta['headers'].get('X-Person-Boxes','null').encode('ascii')
-        frame = self.preview(data,app.DRIVING_CAMERA_SIZE) if driving else bytes(data)
-        return key,frame,boxes
+        return display_frames[driving].get(self.exchange, driving, with_people, previous)
 
     @staticmethod
     def preview(data,size):

@@ -382,7 +382,10 @@ def camera():
         if stop_event.is_set():
             break
         try:
-            capture_frames(fps, copy)
+            # One broken pipe can follow a USB glitch. Retry the preferred
+            # format once, but still fall back on persistent failure.
+            if capture_frames(fps, copy) and not stop_event.wait(.15):
+                capture_frames(fps, copy)
         except (ValueError, OSError) as exc:
             print(f'Camera {fps} fps, native={copy}: {exc}', flush=True)
 
@@ -395,13 +398,14 @@ def capture_frames(fps, copy):
         '-flush_packets', '1', '-f', 'mpjpeg', 'pipe:1',
     ])
     verified = False
+    bad_frames = deque(maxlen=3)
     cancelled = threading.Event()
     setup = None
     try:
         while not stop_event.is_set():
             line = proc.stdout.readline()
             if not line:
-                return
+                return verified
             if not line.lower().startswith(b'content-length:'):
                 continue
             length = int(line.split(b':', 1)[1])
@@ -409,15 +413,29 @@ def capture_frames(fps, copy):
                 raise ValueError('Camera frame exceeds detector input limit')
             while (separator := proc.stdout.readline()) not in (b'\r\n', b'\n'):
                 if not separator:
-                    return
+                    return verified
             frame = proc.stdout.read(length)
-            if len(frame) != length or not frame.startswith(b'\xff\xd8'):
-                raise ValueError('Incomplete MJPEG frame')
+            if len(frame) != length:
+                return verified  # EOF in the body. The pipe cannot resynchronize.
+            # The Arducam pads to a USB boundary after the JPEG end marker.
+            # A bad, length-delimited part does not invalidate the next one.
+            valid = frame.startswith(b'\xff\xd8') and b'\xff\xd9' in frame[-32:]
+            if valid and not verified:
+                try:
+                    with Image.open(BytesIO(frame)) as source:
+                        if source.size != CAMERA_SIZE or source.format != 'JPEG':
+                            raise ValueError('Unexpected camera format')
+                        source.load()
+                except OSError:
+                    valid = False
+            if not valid:
+                now = time.monotonic()
+                bad_frames.append(now)
+                if len(bad_frames) == bad_frames.maxlen and now - bad_frames[0] <= 2.:
+                    raise ValueError('Repeated incomplete MJPEG frames')
+                print(f'Camera {fps} fps: dropped malformed JPEG', flush=True)
+                continue
             if not verified:
-                with Image.open(BytesIO(frame)) as source:
-                    if source.size != CAMERA_SIZE or source.format != 'JPEG':
-                        raise ValueError('Unexpected camera format')
-                    source.load()
                 verified = True
                 print(f'Camera {fps} fps, native={copy}', flush=True)
             record('camera', frame)
@@ -1112,6 +1130,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', content_type)
         self.send_header('Transfer-Encoding', 'chunked')
         self.send_header('Connection', 'close')
+        if content_type == 'application/octet-stream' and self.headers.get('X-BotBox-Video') == '2':
+            self.send_header('X-BotBox-Video', '2')
         if with_people:
             self.send_header('X-BotBox-People', '1')
         if encoded:
@@ -1140,33 +1160,58 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream_frame(self, driving, with_people, previous):
         key, frame = camera_preview() if driving else sample('camera')
-        boxes = frame_people(key, frame) if with_people and frame and key != previous else None
-        return key, frame, boxes
+        if not frame or key == previous:
+            return previous, None, None, 0
+        boxes = frame_people(key, frame) if with_people else None
+        with lock:
+            captured = camera_times.get(key, 0)
+        return key, frame if driving else parked_display(frame), boxes, captured
 
     def stream_camera(self, driving):
-        with_people = self.headers.get('X-BotBox-People') == '1'
-        self.stream('application/octet-stream', with_people=with_people)
+        people_requested = self.headers.get('X-BotBox-People') == '1'
+        timed = self.headers.get('X-BotBox-Video') == '2'
+        limited = self.headers.get('X-BotBox-Limit') == '1'
+        self.stream('application/octet-stream', with_people=people_requested)
         sent_id = 0
-        next_frame = last_write = 0
-        interval = .15 if driving else .067
-        bytes_per_second = 125_000 if driving else 300_000
+        next_frame = next_boxes = 0.
+        last_write = time.monotonic()
+        # A slow viewer always gets the latest image. Never queue frames.
+        if driving:
+            fps, bandwidth = 10, 360_000
+        elif limited or not timed:
+            fps, bandwidth = 8, 800_000
+        else:
+            fps, bandwidth = 16, 1_600_000
         while not stop_event.is_set():
             now = time.monotonic()
-            if now >= next_frame:
-                frame_id, frame, boxes = self.stream_frame(driving, with_people, sent_id)
-                if frame and frame_id != sent_id:
-                    if not driving:
-                        frame = parked_display(frame)
-                    if with_people:
-                        frame = struct.pack('!H', len(boxes)) + boxes + frame
-                    self.write_chunk(struct.pack('!II', frame_id, len(frame)) + frame)
-                    sent_id = frame_id
-                    next_frame = now + max(interval, len(frame) / bytes_per_second)
+            if now < next_frame:
+                stop_event.wait(min(.2, next_frame-now))
+                continue
+            detect = people_requested and (not timed or now >= next_boxes)
+            cpu = time.thread_time()
+            frame_id, frame, boxes, stamp = self.stream_frame(driving, detect, sent_id)
+            if frame and frame_id != sent_id:
+                if people_requested:
+                    # A zero-length field tells v2 clients to leave the previous
+                    # overlay until its expiry. Never attach it to a new pose.
+                    if detect:
+                        next_boxes = now + .15
+                    metadata = (boxes or b'null') if detect else b''
+                    frame = struct.pack('!H', len(metadata)) + metadata + frame
+                if timed:
+                    frame = struct.pack('!d', stamp) + frame
+                self.write_chunk(struct.pack('!II', frame_id, len(frame)) + frame)
+                sent_id = frame_id
+                # Limit encoding and delivery to roughly a quarter of one core
+                # per stream, excluding time waiting on the detector/network.
+                work = time.thread_time() - cpu
+                next_frame = now + max(1/fps, len(frame)/bandwidth, work/.24)
+                last_write = time.monotonic()
+            else:
+                if now - last_write > 2:
+                    self.write_chunk(struct.pack('!II', 0, 0))
                     last_write = now
-            if now - last_write > 2:
-                self.write_chunk(struct.pack('!II', 0, 0))
-                last_write = now
-            stop_event.wait(.018)
+                stop_event.wait(.015)
 
     def handle(self):
         try:

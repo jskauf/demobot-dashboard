@@ -50,3 +50,49 @@ class CameraDelivery(unittest.TestCase):
             d.camera()
             self.assertEqual([c.args for c in take.call_args_list],
                              [(30,True),(20,True),(20,False),(15,False)])
+
+    @staticmethod
+    def _part(jpeg):
+        return b'--frame\r\nContent-length: %d\r\n\r\n'%len(jpeg) + jpeg + b'\r\n'
+
+    def test_corrupt_part_does_not_change_rate_or_publish_a_bad_frame(self):
+        out = BytesIO()
+        Image.new('RGB',d.CAMERA_SIZE).save(out,'JPEG')
+        good = out.getvalue() + bytes(7)
+        parts = (good, b'no start marker', good, good[:-10], good)
+        pipe = Mock(stdout=BytesIO(b''.join(map(self._part, parts))))
+        with patch.object(d,'hardware_process',return_value=pipe), patch.object(d,'close_process'), \
+                patch.object(d,'record') as publish, patch.object(d,'warm_up_camera'):
+            self.assertTrue(d.capture_frames(30,True))
+            self.assertEqual([c.args for c in publish.call_args_list],[('camera',good)]*3)
+
+    def test_repeated_bad_parts_allow_fallback(self):
+        pipe = Mock(stdout=BytesIO(self._part(b'malformed')*3))
+        with patch.object(d,'hardware_process',return_value=pipe), patch.object(d,'close_process'), \
+                patch.object(d,'record') as publish:
+            with self.assertRaisesRegex(ValueError,'Repeated incomplete'):
+                d.capture_frames(30,True)
+            publish.assert_not_called()
+
+    def test_broken_pipe_retries_preferred_format_once(self):
+        with patch.object(d,'capture_frames',side_effect=[True,True,False,False,False]) as take, \
+                patch.object(d,'stop_event') as stop:
+            stop.wait.return_value=stop.is_set.return_value=False
+            d.camera()
+            self.assertEqual([c.args for c in take.call_args_list][:3],[(30,True),(30,True),(20,True)])
+
+    def test_multiple_clients_share_encoder_and_never_reuse_old_boxes(self):
+        import web_gateway as web
+        cache=web.DisplayFrames()
+        picture=lambda key: (dict(status=200,headers={'X-Frame-Id':str(key),'X-Capture-Ms':str(key+700),
+            'X-Person-Boxes':'[]'}),b'raw')
+        fetch=Mock(side_effect=[picture(1),picture(1),picture(2)])
+        with patch.object(web.time,'monotonic',side_effect=[1.,1.01,1.02,1.03,1.1]), \
+                patch.object(web.app,'parked_display',return_value=b'encoded') as encode:
+            self.assertEqual(cache.get(fetch,False,False,0),(1,b'encoded',None,701))
+            self.assertEqual(cache.get(fetch,False,True,0),(1,b'encoded',b'[]',701))
+            self.assertEqual(cache.get(fetch,False,True,0),(1,b'encoded',b'[]',701))
+            self.assertIsNone(cache.get(fetch,False,True,1)[1])
+            encode.assert_called_once()
+            self.assertEqual(cache.get(fetch,False,False,1),(2,b'encoded',None,702))
+            self.assertEqual(encode.call_count,2)
