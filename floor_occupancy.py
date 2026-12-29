@@ -11,6 +11,14 @@ class LiveFloor:
     def __init__(self):
         self.changed = threading.Event()
         self.current = None
+        self.publication_lock = threading.RLock()
+        self.invalidate = None
+
+    def publish(self, frame):
+        with self.publication_lock:
+            if self.invalidate:
+                self.invalidate()
+            self.current = frame
 
     def read(self, ticket, scan_id, clock_ms):
         frame = self.current
@@ -27,7 +35,7 @@ class LiveFloor:
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print('Occupancy worker interrupted', str(error)[:120], flush=True)
             finally:
-                self.current = None
+                self.publish(None)
             stop.wait(1)
 
     def _collect(self, command, snapshot, stop):
@@ -48,7 +56,7 @@ class LiveFloor:
                 result = json.loads(worker.stdout.readline(1024*1024))
                 last = data['lidar']['id']
                 if result and result['scanId'] == last and result['ticket'] == data['mapping']['reset']['ticket']:
-                    self.current = result
+                    self.publish(result)
         finally:
             if worker.poll() is None:
                 worker.terminate()

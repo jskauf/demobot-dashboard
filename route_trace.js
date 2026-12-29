@@ -19,13 +19,13 @@ function numbers(source, fields) {
   return result;
 }
 
-function record(data, state, meta, seq, dropped) {
+function record(data, state, meta, seq, dropped, stamp) {
   // Never serialize the raw drive, route, or configuration objects. They
   // also contain the private control lease, operator ID and PIN.
   const m = data?.mapping, d = data?.drive, l = data?.lidar;
   const gridId = meta.gridId ?? state.mapId;
   const status = {
-    seq, dropped, time_ms: Date.now(),
+    seq, dropped, time_ms: stamp,
     ...numbers(state, 'running nextGoal level loopToStart scanId mapId scanAgeMs planAgeMs poseAgeMs poseStampMs poseReceiptAgeMs poseEmittedMs mapOdomStampMs odomStampMs odomWheelSampleId odomWheelStampMs rpmSampleId rpmStampMs rpmAgeMs'),
     ...numbers(state, 'correctionAngle'),
     requestedMapId: Number.isSafeInteger(m?.id) ? m.id : null,
@@ -35,7 +35,7 @@ function record(data, state, meta, seq, dropped) {
     ...numbers(meta, 'motorSendUs motorReadyUs motorReplyUs motorDecodedUs driveTicks driveSkippedSlots'),
     ...numbers(data?.load, 'cpuBusyPct cpuPeakCorePct cpuSupervisorPct cpuSampleMs cpuWindowMs channelTid channelRunqueueUs'),
     ...numbers(meta, 'tickStartUs previousTraceUs previousPublishUs previousEndUs gridRequestedId gridRequestedUs gridAcceptedUs planGridId planRequestedUs planAcceptedUs'),
-    ...numbers(meta, 'snapshotEnqueuedUs snapshotWriteUs snapshotReceivedUs snapshotReadyUs snapshotReplyUs snapshotResumeUs snapshotOutsideUs snapshotReused snapshotBytes'),
+    ...numbers(meta, 'snapshotEnqueuedUs snapshotWriteUs snapshotReceivedUs snapshotReadyUs snapshotReplyUs snapshotResumeUs snapshotOutsideUs snapshotReused snapshotBytes sharedSnapshot sharedAgeUs'),
     ...numbers(meta, 'commandEnqueuedUs commandWriteUs commandReceivedUs commandQueuedUs commandLockedUs commandValidatedUs commandAckUs commandReadyUs commandReplyUs commandResumeUs commandOutsideUs'),
     ...numbers(meta, 'tickMs readMs sendMs decisionMs gridWaitMs gridLoadMs correctionAngle lockWaitMs motorRoundTripMs cmdSeq acceptedMonoMs motorReceivedMs motorLockMs outputCmdSeq outputTickMs outputWriteMs'),
     ...numbers(meta, 'standby runtimeInitMs workerInitMs startToRunnerMs startToGridMs startToMotionMs gridCacheHit gridBuildMs'),
@@ -98,50 +98,114 @@ async function rotate(cacheDir) {
   return fs.open(file(0), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
 }
 
-function createRouteTrace({cacheDir = path.join(os.homedir(), '.cache'), maxBytes = 16 * 1024 * 1024} = {}) {
-  let pending = Promise.resolve(), handle, size = 0, queued = 0, buffered = 0;
-  let seq = 0, dropped = 0, failed = false, closed = false;
+// Only the writer formats JSON, opens files or waits for storage. The producer
+// owns the original timestamp, sequence and a bounded number of cloned inputs.
+const {Worker, isMainThread, parentPort, workerData} = require('node:worker_threads');
+
+function writer({cacheDir, maxBytes}) {
+  if (process.platform === 'linux') {
+    // Linux nice applies to the calling thread. Leave the controller alone.
+    try { os.setPriority(0, Math.max(6, os.getPriority(0))); } catch {}
+  }
+  let handle, size = 0, skipped = 0, scan, pending = Promise.resolve();
   async function release() {
-    if (handle) await handle.close().catch(() => {});
+    if (handle) await handle.close();
     handle = null;
   }
-  function sample(data, state, meta = {}) {
-    if (failed || closed) return;
-    seq++;
-    // At most one async write in flight. Never wait on a slow disk from a
-    // drive tick. Sequence gaps and dropped counts make overload visible.
-    if (queued >= MAX_PENDING || buffered >= MAX_BUFFER) { dropped++; return; }
-    let line;
-    try { line = record(data, state, meta, seq, dropped); }
-    catch { dropped++; return; }
-    const bytes = Buffer.byteLength(line);
-    if (bytes > maxBytes || buffered + bytes > MAX_BUFFER) { dropped++; return; }
-    queued++;
-    buffered += bytes;
-    pending = pending.then(async () => {
-      try {
-        if (failed) return;
-        if (!handle || size + bytes > maxBytes) {
-          await release();
-          handle = await rotate(cacheDir);
-          size = 0;
-        }
-        await handle.writeFile(line);
-        size += bytes;
-      } catch {
-        failed = true;
-        await release();
-      } finally {
-        queued--;
-        buffered -= bytes;
+  async function append(message) {
+    const {data,state,meta,seq,dropped,stamp,repeat} = message;
+    const l = data?.lidar;
+    if (repeat) {
+      if (!scan || scan.id !== l.id || scan.stamp !== l.stamp || scan.points.length !== l.count) {
+        skipped++;
+        return;
       }
+      l.points = scan.points;
+    } else {
+      scan = Array.isArray(l?.points) ? l : null;
+    }
+    let line;
+    try { line = record(data, state, meta, seq, dropped + skipped, stamp); }
+    catch { skipped++; return; }
+    const bytes = Buffer.byteLength(line);
+    if (bytes > maxBytes || bytes > MAX_BUFFER) { skipped++; return; }
+    if (!handle || size + bytes > maxBytes) {
+      await release();
+      handle = await rotate(cacheDir);
+      size = 0;
+    }
+    await handle.writeFile(line);
+    size += bytes;
+  }
+  let failed = false;
+  parentPort.on('message', message => {
+    pending = pending.then(async () => {
+      if (failed) return;
+      if (!message) {
+        await release();
+        parentPort.close();
+      } else {
+        await append(message);
+        parentPort.postMessage(message.cost);
+      }
+    }).catch(async () => {
+      // Diagnostics are best effort. A full disk or unsafe trace directory
+      // closes this worker without failing the route or retrying writes.
+      failed = true;
+      parentPort.close();
+      await release().catch(() => {});
     });
-  }
-  function close() {
-    if (!closed) { closed = true; pending = pending.then(release); }
-    return pending;
-  }
-  return {sample, close};
+  });
 }
 
+function createRouteTrace({cacheDir = path.join(os.homedir(), '.cache'), maxBytes = 16 * 1024 * 1024} = {}) {
+  let worker, done, lastScan, queued = 0, buffered = 0, seq = 0, dropped = 0, closed = false;
+  try {
+    worker = new Worker(__filename, {workerData:{cacheDir,maxBytes}});
+    worker.on('message', cost => { queued--; buffered -= cost; });
+    worker.on('error', () => { closed = true; });
+    done = new Promise(resolve => worker.once('exit', () => { closed = true; resolve(); }));
+  } catch { closed = true; }
+  function sample(data, state, meta = {}) {
+    if (closed) return;
+    seq++;
+    const l = data?.lidar, points = l?.points;
+    // Only the validated scan cache shares an immutable array across ticks.
+    // Re-send the full sweep after any dropped record.
+    const repeat = Boolean(meta.snapshotReused && lastScan && points === lastScan &&
+                           points.length === l.count);
+    const cost = 8192 + (repeat ? 0 : (points?.length || 0) * 48);
+    if (queued >= MAX_PENDING || cost + buffered > MAX_BUFFER) {
+      lastScan = null;
+      dropped++;
+      return;
+    }
+    try {
+      // Exclude large occupancy grids, private drive fields and planner paths.
+      const drive = data.drive;
+      const packet = {
+        clock_ms:data.clock_ms, ros:{online:data.ros?.online}, load:data.load,
+        drive:drive && {...numbers(drive, 'online armed fault estop volts level rpm_stamp_ms rpm_sample_id status_received_ms'),rpm:drive.rpm},
+        mapping:{...data.mapping, floor:undefined},
+        lidar:repeat ? {...l, points:undefined} : l,
+        ultrasonic:data.ultrasonic, ultrasonic_stop:data.ultrasonic_stop,
+      };
+      worker.postMessage({data:packet,state:{...state,legs:state.legs?.slice(0,1).map(leg => leg.slice(0,2))},
+                          meta,seq,dropped,stamp:Date.now(),repeat,cost});
+      queued++;
+      buffered += cost;
+      lastScan = points;
+    } catch { lastScan = null; dropped++; }
+  }
+  function close() {
+    if (!closed) {
+      closed = true;
+      worker.postMessage(null);
+    }
+    return done || Promise.resolve();
+  }
+  return {sample,close};
+}
+
+if (!isMainThread && require.main === module) writer(workerData);
 module.exports = {createRouteTrace};

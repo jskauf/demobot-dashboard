@@ -21,6 +21,20 @@ class BackgroundTests(TestCase):
         with patch.object(pool.os,'sched_getaffinity',create=True,side_effect=OSError()):
             self.assertFalse(pool.limit_background())
 
+    def test_only_demote_the_calling_renderer(self):
+        with patch.object(pool.sys,'platform','linux'), patch.object(pool,'limit_background') as limit, \
+                patch.object(pool.os,'getpriority',create=True,return_value=0) as read, \
+                patch.object(pool.os,'setpriority',create=True) as write, \
+                patch.object(pool.os,'PRIO_PROCESS',0,create=True):
+            pool.presentation_thread()
+            limit.assert_called_once()
+            write.assert_called_once_with(0,0,4)
+            read.return_value = 10
+            pool.presentation_thread()
+            write.assert_called_with(0,0,10)
+            write.side_effect = OSError()
+            pool.presentation_thread()
+
     def test_background_runqueue_sampler_expires(self):
         with patch.object(bus,'_active_channel',(12,time.monotonic())), \
              patch.object(bus.Path,'read_text',return_value='420 2333456 17') as read:

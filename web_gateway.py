@@ -1,4 +1,6 @@
 """Public presentation process. No sensor collectors or motion loops start here."""
+from concurrent.futures import ThreadPoolExecutor
+from compute_pool import presentation_thread
 from io import BytesIO
 from ipaddress import ip_network
 import json
@@ -15,6 +17,10 @@ link = Peer()
 perception = Peer(PERCEPTION_ADDRESS)
 image_lock = threading.Lock()
 last_map = None
+# A keep-alive HTTP thread can later receive Stop. Restrict only dedicated
+# renderers. Use separate workers so a large map cannot stall camera previews.
+maps = ThreadPoolExecutor(max_workers=1, initializer=presentation_thread)
+previews = ThreadPoolExecutor(max_workers=1, initializer=presentation_thread)
 
 class DisplayFrames:
     """Share work across browsers without holding a lock during network writes."""
@@ -80,6 +86,13 @@ class Gateway(app.Handler):
     def live_bytes(self):
         return link.call({'op':'live'})[1]
 
+    def stream_camera(self, driving):
+        # This response owns its connection until disconnect. Keep encoding
+        # here so the existing per-thread video CPU budget is still accurate.
+        self.close_connection = True
+        presentation_thread()
+        return super().stream_camera(driving)
+
     def stream_frame(self, driving, with_people, previous):
         return display_frames[driving].get(self.exchange, driving, with_people, previous)
 
@@ -96,7 +109,7 @@ class Gateway(app.Handler):
         with image_lock:
             info,raw=link.call(dict(op='display',after=last_map and last_map['id']),timeout=4)
             if info['status']==200:
-                last_map=dict(render_map(info['geometry'],bytes(raw)),id=info['id'])
+                last_map=dict(maps.submit(render_map, info['geometry'], bytes(raw)).result(),id=info['id'])
             tile=last_map if info['status'] in (200,204) else None
         if tile is None:
             self.send(503,{'error':'Waiting for SLAM map'})
@@ -112,7 +125,7 @@ class Gateway(app.Handler):
             meta,data=self.exchange(self.path.replace('camera-preview.jpg','camera.jpg',1))
             headers=meta['headers']
             if meta['status']==200 and data:
-                data=self.preview(data,app.SLOW_CAMERA_SIZE)
+                data=previews.submit(self.preview,data,app.SLOW_CAMERA_SIZE).result()
             if meta['status'] in (200,204):
                 headers.update({'X-Frame-Width':str(app.SLOW_CAMERA_SIZE[0]),
                                 'X-Frame-Height':str(app.SLOW_CAMERA_SIZE[1])})

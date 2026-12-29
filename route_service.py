@@ -64,6 +64,7 @@ class RouteService:
         self.scan_read = scan_read
         self.home_reference = None
         self.control_path = None
+        self.decision_slot = None
         self.arm_session = None
         self.lock = lock
         self.proc = None
@@ -98,9 +99,16 @@ class RouteService:
 
     def _spawn(self, *args):
         node = shutil.which('node') or str(Path.home() / '.local/bin/node')
+        env = dict(os.environ)
+        env.pop('BOTBOX_DECISION_FD', None)
+        descriptors = ()
+        if self.control_path:
+            env['BOTBOX_CONTROL_SOCKET'] = str(self.control_path)
+            if self.decision_slot:
+                descriptors = (self.decision_slot.reader,)
+                env['BOTBOX_DECISION_FD'] = str(descriptors[0])
         return subprocess.Popen([node, str(self.root / 'route_runner.js'), *args], cwd=self.root,
-                                env=({**os.environ, 'BOTBOX_CONTROL_SOCKET': str(self.control_path)}
-                                     if self.control_path else None),
+                                env=env, pass_fds=descriptors,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                 encoding='utf-8', bufsize=1)
 

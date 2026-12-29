@@ -15,12 +15,73 @@ function scanKey(packet) {
   return [reset.ticket,s.id,s.stamp,s.count];
 }
 
+const fs = require('node:fs');
+const {crc32} = require('node:zlib');
+const SLOT_HEADER = 28;
+const SLOT_LIFETIME_US = 25000;
+
+class DecisionReader {
+  constructor(fd) {
+    this.fd = fd;
+    this.header = Buffer.alloc(SLOT_HEADER);
+    this.confirm = Buffer.alloc(SLOT_HEADER);
+    this.body = Buffer.alloc(16384);
+  }
+
+  latest(ticket, stamps) {
+    // One attempt only. A stale, torn, or unsupported read falls back to
+    // the regular sensor request, never to a previously parsed snapshot.
+    if (typeof crc32 !== 'function' || !Number.isSafeInteger(ticket)) return null;
+    try {
+      const h = this.header;
+      if (fs.readSync(this.fd,h,0,h.length,0)!==h.length || !h.readUInt32LE(0)) return null;
+      const n=h.readUInt32LE(4);
+      const start=Number(h.readBigUInt64LE(12)), until=Number(h.readBigUInt64LE(20));
+      if (n<2 || n>2000000 || !Number.isSafeInteger(start) || !Number.isSafeInteger(until) ||
+          until<=start || until-start>SLOT_LIFETIME_US || monoUs()>=until) return null;
+      if (n>this.body.length) this.body=Buffer.alloc(n);
+      if (fs.readSync(this.fd,this.body,0,n,SLOT_HEADER)!==n) return null;
+      const bytes=this.body.subarray(0,n);
+      if (crc32(bytes)!==h.readUInt32LE(8)) return null;
+      const value=JSON.parse(bytes);
+      const reset=value.mapping?.reset, floor=value.mapping?.floor;
+      if (reset?.pending!==false || reset.ticket!==ticket || !value.mapping?.id ||
+          !value.drive || !value.ros || !value.ultrasonic || !scanKey(value) ||
+          !Array.isArray(value.lidar.points) || value.lidar.points.length!==value.lidar.count) return null;
+      const age=Date.now()-value.clock_ms;
+      if (!Number.isFinite(age) || age<0 || age>25 ||
+          (floor && !(Date.now()-floor.stampMs>=-20 && Date.now()-floor.stampMs<=300))) return null;
+      if (fs.readSync(this.fd,this.confirm,0,h.length,0)!==h.length || !h.equals(this.confirm)) return null;
+      const now=monoUs();
+      if (now<start || now>=until) return null;
+      stamps.sharedSnapshot=true;
+      stamps.sharedAgeUs=now-start;
+      stamps.snapshotBytes=n;
+      return value;
+    } catch {
+      return null;
+    }
+  }
+}
+
 class RouteLink {
   constructor(path) {
     this.path = path;
     this.socket = null;
     this.pending = false;
     this.scan = null;
+  }
+
+  snapshot(reader, ticket, timeout, stamps) {
+    stamps.sharedSnapshot = false;
+    const value = reader?.latest(ticket, stamps);
+    if (!value) return this.call('snapshot', {}, timeout, stamps);
+    const key = scanKey(value);
+    const same = this.scan && key.every((n,i)=>n===this.scan.key[i]);
+    if (same) value.lidar.points = this.scan.points;
+    else this.scan = {key, points:value.lidar.points};
+    stamps.snapshotReused = !!same;
+    return value;
   }
 
   call(op, params, timeout, stamps) {
@@ -118,4 +179,4 @@ class RouteLink {
     });
   }
 }
-module.exports = {RouteLink,monoUs};
+module.exports = {RouteLink,monoUs,DecisionReader};

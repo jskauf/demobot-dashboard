@@ -117,6 +117,11 @@ def frame_people(frame_id, jpeg, *, bearing_only=False):
 commands = {}
 sequence = 0
 
+def invalidate_decision():
+    if routes.decision_slot:
+        routes.decision_slot.invalidate()
+
+
 def record(key, value, *, odom_gap=()):
     global sequence, sensor_revision, prepared_points
     # Published sweeps are immutable. Pre-encode each sweep once, outside
@@ -127,6 +132,8 @@ def record(key, value, *, odom_gap=()):
     else:
         prepared = None
     with lock:
+        if key in ('map', 'map_pose', 'trajectory', 'drive_status', 'ros', 'lidar') or key.startswith('ultrasonic_'):
+            invalidate_decision()
         sequence += 1
         samples[key] = (sequence, time.monotonic(), value)
         if key == 'lidar' or key.startswith('ultrasonic_'):
@@ -156,6 +163,8 @@ def record(key, value, *, odom_gap=()):
         scan_received.set()
     if key in ('lidar', 'map_pose'):
         live_floor.changed.set()
+    if key == 'map_pose' and routes.decision_slot and routes.proc is not None:
+        routes.decision_slot.wake.set()
     return published
 
 def sample(key, maximum_age=3):
@@ -216,6 +225,7 @@ def map_parked(action):
 def invalidate_loaded_map(edits=empty_floor):
     global bulk_revision, floor_edits
     with lock:
+        invalidate_decision()
         floor_edits = edits
         for key in ('map', 'map_pose', 'trajectory', 'follow_grid', 'source_grid'):
             samples.pop(key, None)
@@ -1000,6 +1010,8 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
         def latest(key, age=3):
             sample_id, stamp, value = samples.get(key, (0,0,None))
             if value is not None and captured - stamp <= age:
+                if decision and profile.expires_us is not None and math.isfinite(age):
+                    profile.expires_us = min(profile.expires_us, int((stamp + age)*1e6))
                 return sample_id, value
             return 0,None
         lidar_id, sweep = latest('lidar')
@@ -1483,6 +1495,7 @@ class Handler(BaseHTTPRequestHandler):
                 routes.stop('Route stopped · map reset')
                 with lock:
                     if not map_reset['pending']:
+                        invalidate_decision()
                         map_reset.update(ticket=map_reset['ticket'] + 1, pending=True, error=None, started=time.monotonic())
                     ticket = map_reset['ticket']
             self.send(202, {'ticket': ticket})
@@ -1732,6 +1745,16 @@ def main():
         drive_turn_gain = config.get('turn_gain', .6) * (-1 if config.get('swap_turn') else 1)
     from onboard import dispatcher
     routes.control_path = ADDRESS
+    from decision_slot import DecisionSlot
+    try:
+        routes.decision_slot = DecisionSlot()
+        live_floor.publication_lock = lock
+        live_floor.invalidate = invalidate_decision
+        threading.Thread(target=routes.decision_slot.run, args=(sys.modules[__name__],),
+                         daemon=True, name='route-snapshot').start()
+    except (OSError, AttributeError, ValueError):
+        routes.decision_slot = None
+        print('Waypoint sensor slot unavailable, using the local socket', flush=True)
     config = dict(port=args.port,listen=args.listen or ['127.0.0.1'],origins=args.origin,
                   networks=[str(n) for n in args.network])
     # Start the control socket before ROS and the presentation process.

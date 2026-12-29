@@ -9,7 +9,7 @@ const runtimeInitMs = Math.round(process.uptime()*1000);
 
 // In production all transfers are local IPC. Separate sockets keep grid
 // delivery off the control channel. No HTTP retry if a local request fails.
-const {RouteLink,monoUs} = require('./route_link.js');
+const {RouteLink,monoUs,DecisionReader} = require('./route_link.js');
 const controlPath = process.env.BOTBOX_CONTROL_SOCKET;
 const link = controlPath && new RouteLink(controlPath);
 const auxiliary = controlPath && new RouteLink(controlPath);
@@ -260,14 +260,22 @@ function run() {
   let finishing = null;
   let lastState = '';
   let lastReport = 0;
+  let lastTransition;
   let occupancyKey;
   let inFlight = Promise.resolve();
   let previousTick = null, gridLoadMs = null;
   let lastOutput, planSent, planTiming;
   const gridTiming = {};
   const trace = createRouteTrace();
+  const fd = Number(process.env.BOTBOX_DECISION_FD);
+  const reader = link && Number.isSafeInteger(fd) && fd >= 3 ? new DecisionReader(fd) : null;
 
   function publish(state) {
+    // Keep the command cadence independent of the 20 Hz display. Transitions,
+    // including holds, failures and the terminal record, always go immediately.
+    const transition = [state.motion,state.reason,state.nextGoal].join('/');
+    if (state.running && transition === lastTransition && performance.now()-lastReport < 50) return;
+    lastTransition = transition;
     // Send geometry once per observation over the private supervisor pipe.
     // The controller state and the route trace never contain this payload.
     const key = state.running && controller && latest ?
@@ -410,7 +418,8 @@ function run() {
     try {
       let issue = '';
       try {
-        latest = await readJSON('/api/telemetry', 260, stamps);
+        latest = reader && !route.voiceMove ? await link.snapshot(reader, resetTicket, 260, stamps)
+                                            : await readJSON('/api/telemetry', 260, stamps);
         stamps.snapshotResumeUs=monoUs();
         readMs = Math.round(performance.now()-started);
         if (finishing !== null) return;

@@ -16,6 +16,19 @@ def limit_background():
     return False
 
 
+def presentation_thread():
+    """Only for dedicated workers that never handle commands or safety checks."""
+    if sys.platform != 'linux':
+        return
+    limit_background()
+    try:
+        # On Linux, zero selects the calling kernel thread. Preserve a lower
+        # priority already imposed by the host.
+        os.setpriority(os.PRIO_PROCESS, 0, max(4, os.getpriority(os.PRIO_PROCESS, 0)))
+    except (OSError, AttributeError):
+        pass
+
+
 if __name__ == '__main__':
     limit_background()
     os.execvp(sys.argv[1], sys.argv[1:])

@@ -147,6 +147,7 @@ class FramedReader:
 
 
 class ControlProfile(threading.local):
+    expires_us = None
     active = False
     lock_ns = 0
 

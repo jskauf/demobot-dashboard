@@ -140,3 +140,19 @@ test('a final waypoint summary retains exact timing through the end of a route',
   const [[state]] = await logs();
   for (const key of Object.keys(timing)) assert.equal(state[key], timing[key]);
 });
+
+test('validated sweep reuse preserves every decision and the first acquisition',async t=>{
+  const {cacheDir,logs}=await fixture(t);
+  const trace=createRouteTrace({cacheDir});
+  const lidar={id:52,stamp:18,count:1,points:[[2,3,4]]};
+  trace.sample({lidar,drive:{armed:true}}, {}, {sharedSnapshot:true,sharedAgeUs:351});
+  trace.sample({lidar,drive:{armed:false}}, {}, {snapshotReused:true,sharedSnapshot:false});
+  await trace.close();
+  const [[a,x],[b,y]]=await logs();
+  assert.equal(a.sharedAgeUs,351);
+  assert.equal(a.sharedSnapshot,true);
+  assert.equal(b.sharedSnapshot,false);
+  assert.equal(y.drive.armed,false);
+  assert.deepEqual(y.lidar,x.lidar);
+  assert.equal(b.seq,2);
+});
