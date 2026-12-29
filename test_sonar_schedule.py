@@ -21,16 +21,46 @@ def simulate(directions, duration=.131):
             now += duration
         for channel in s.sweep():
             read(channel)
-        if s.extra(now, (now, linear, 0), DRIVE, set()):
-            read(s.next_rear())
+        state = dict(DRIVE, rpm=[linear*2, linear*2])
+        channel = s.extra_channel(now, (now, linear, 0), state, set(), .374)
+        if channel is not None:
+            read(channel)
     return log
 
 
 class Timing(unittest.TestCase):
     def test_reverse_both_rears_and_preserve_baseline_elsewhere(self):
-        self.assertEqual(simulate([0, 1, 0]), [0, 3, 1, 4, 2]*3)
+        self.assertEqual(simulate([0, 0]), [0, 3, 1, 4, 2]*2)
         self.assertEqual(simulate([-1]*4), [0, 3, 1, 4, 2, 3, 0, 4, 1, 3, 2, 4]*2)
         self.assertEqual(simulate([-1]*4, .16), [0, 3, 1, 4, 2]*4)
+
+    def test_forward_priority_and_transitions(self):
+        self.assertEqual(simulate([1, 1]), [0, 3, 1, 4, 2, 1]*2)
+        self.assertEqual(simulate([1], .16), [0, 3, 1, 4, 2])
+        for directions in product((0, 1, -1), repeat=5):
+            trace = simulate(directions, .078)
+            for i in range(len(trace)-5):
+                self.assertEqual(set(trace[i:i+6]), set(range(5)))
+            for a, b in zip(trace, trace[1:]):
+                self.assertNotEqual(a, b)
+
+    def test_forward_requires_requested_and_measured_advancement(self):
+        s, now = SonarSchedule(), 10.
+        for c in s.sweep():
+            s.complete(c, now, now+.078, LIVE)
+            now += .078
+        forward = dict(DRIVE, rpm=[10, 14])
+        def priority(v=.4, w=.3, track=.374, status=forward, blocked=(), age=0.):
+            return s.extra_channel(now, (now-age, v, w), status, blocked, track)
+        self.assertEqual(priority(), 1)
+        for rpm in ([0, 0], [0, 3], [-1, 4], [3, -1], [float('nan'), 4], [4], None):
+            self.assertIsNone(priority(status=dict(forward, rpm=rpm)))
+        for args in (dict(w=3.), dict(w=-3.), dict(v=0.), dict(track=None),
+                     dict(blocked={4}), dict(age=.501), dict(age=-.01),
+                     dict(status=dict(forward, estop=True))):
+            self.assertIsNone(priority(**args))
+        s.finished[2] = now-.06  # Six budgeted slots would leave it stale.
+        self.assertIsNone(priority())
 
     def test_all_direction_changes_over_eight_sweeps(self):
         for directions in product((0, -1), repeat=8):
@@ -48,7 +78,7 @@ class Timing(unittest.TestCase):
             for c in s.sweep():
                 s.complete(c, now, now+.13, bad if c == 0 else LIVE)
                 now += .13
-            self.assertEqual(s.extra(now, (now,-1,0), DRIVE, set()), bad is LIVE)
+            self.assertEqual(s.extra_channel(now, (now,-1,0), DRIVE, set()), 3 if bad is LIVE else None)
             for motion, state, blocked in [
                 ((now-.501,-1,0), DRIVE, set()), ((now,-1,.1), DRIVE, set()),
                 ((now,-1,0), dict(DRIVE, armed=False), set()),
@@ -57,8 +87,8 @@ class Timing(unittest.TestCase):
                 ((now,-1,0), dict(DRIVE, fault=1), set()),
                 ((now,-1,0), dict(DRIVE, estop=True), set()),
                 ((now,-1,0), DRIVE, {3}), ((now,-1,0), None, set())]:
-                self.assertFalse(s.extra(now, motion, state, blocked))
-            self.assertFalse(s.extra(now+.06, (now,-1,0), DRIVE, set()))
+                self.assertFalse(s.extra_channel(now, motion, state, blocked))
+            self.assertFalse(s.extra_channel(now+.06, (now,-1,0), DRIVE, set()))
 
 
 class Bus(unittest.TestCase):
@@ -75,17 +105,43 @@ class Bus(unittest.TestCase):
 
     def test_serial_wait_and_busy_mux(self):
         bus = Mock()
-        bus.read_byte.side_effect = [8, 0, 0, 8]
+        bus.read_byte.side_effect = [8, 0, 0, 8, 8]
         with patch.object(self.d, 'stop_event') as event, patch.object(self.d, 'i2c_msg') as msg:
             event.wait.return_value = False
             msg.read.return_value = (4600000).to_bytes(3, 'big')
             self.assertEqual(self.d.read_range(bus, 3), FAR)
-            self.assertEqual([c.args[0] for c in event.wait.call_args_list], [.12,.018,.018])
+            self.assertEqual([c.args[0] for c in event.wait.call_args_list], [.060,.006,.006])
             bus.write_byte.assert_called_once_with(0x70,8)
             bus.read_byte.side_effect = [8, 0]
             with patch.object(self.d.time, 'monotonic', side_effect=[10.,10.321]):
                 with self.assertRaises(OSError):
                     self.d.read_range(bus, 3)
+
+    def test_cancel_bus_change_and_late_ready(self):
+        bus = Mock()
+        with patch.object(self.d, 'stop_event') as event, patch.object(self.d, 'i2c_msg') as msg:
+            event.wait.side_effect = [False, True]
+            bus.read_byte.side_effect = [8, 0]
+            self.assertIsNone(self.d.read_range(bus, 3))
+            msg.read.assert_not_called()
+            event.wait.side_effect = None
+            event.wait.return_value = False
+            bus.read_byte.side_effect = [8, 8]
+            with patch.object(self.d.time, 'monotonic', side_effect=[10., 10.321]):
+                with self.assertRaises(OSError):
+                    self.d.read_range(bus, 3)
+            msg.read.assert_not_called()
+            bus.read_byte.side_effect = [8, 8, 4]
+            msg.read.return_value = (750000).to_bytes(3, 'big')
+            with self.assertRaises(OSError):
+                self.d.read_range(bus, 3)
+
+    def test_confirmation_bus_fault_keeps_close_echo(self):
+        close = dict(state='live', meters=.10)
+        with patch.object(self.d, 'sonar_stops', set()), patch.object(self.d, 'stop_approach') as stop, patch.object(self.d, 'read_range', side_effect=OSError):
+            self.assertEqual(self.d.check_sonar_stop(Mock(), 1, close), close)
+            stop.assert_called_once()
+            self.assertEqual(self.d.sonar_stops, {1})
 
     def test_close_confirmation_and_latch(self):
         close = dict(state='live', meters=.09)

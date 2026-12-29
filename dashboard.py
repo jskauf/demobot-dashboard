@@ -34,7 +34,8 @@ from camera_profile import warm_up as warm_up_camera
 from smbus2 import SMBus, i2c_msg
 
 from drive_stream import PORT as DRIVE_STREAM_PORT, run_drive_stream
-from sonar_schedule import MAX_AGE as SONAR_MAX_AGE, SonarSchedule
+from sonar_schedule import (MAX_AGE as SONAR_MAX_AGE, SonarSchedule,
+                            FIRST_CHECK, BUSY_RETRY, BUSY_TIMEOUT)
 from map_library import MapLibrary
 from lidar_rates import ScanRate, stable_pose
 from lidar_motion import motion_window, midpoint_odom, missed_odometry
@@ -538,25 +539,30 @@ def read_range(bus, channel):
     select_sonar(bus, channel)
     bus.i2c_rdwr(i2c_msg.write(0x57, [1]))
     started = time.monotonic()
-    if stop_event.wait(.12):
+    if stop_event.wait(FIRST_CHECK):
         return None
-    # The rear modules can still hold SDA low at 120 ms on a missed echo.
-    # Keep their branch selected until the mux answers with its actual mask.
-    while bus.read_byte(0x70) != 1 << channel:
-        if time.monotonic() - started >= .32:
+    # The selected module can hold SDA low, especially on a missed echo.
+    # Keep the exact same branch selected until the mux responds correctly.
+    mask = 1 << channel
+    while True:
+        selected = bus.read_byte(0x70)
+        if time.monotonic() - started >= BUSY_TIMEOUT:
             raise OSError('Sonar mux stayed busy')
-        if stop_event.wait(.018):
+        if selected == mask:
+            break
+        if stop_event.wait(BUSY_RETRY):
             return None
     message = i2c_msg.read(0x57, 3)
     bus.i2c_rdwr(message)
-    distance = int.from_bytes(bytes(message), 'big') / 1_000_000
+    if bus.read_byte(0x70) != mask:
+        raise OSError('Sonar bus unavailable during read')
+    raw = int.from_bytes(bytes(message), 'big')
+    distance = raw / 1_000_000
     if distance == 0:
-        if bus.read_byte(0x70) != 1 << channel:
-            raise OSError('Sonar bus unavailable during read')
         return {'state': 'no_echo', 'meters': None}
     if not .02 <= distance <= 4.5:
         return {'state': 'out_of_range', 'meters': None,
-                'limit': 'near' if distance < .02 else 'far', 'raw_um': int.from_bytes(bytes(message), 'big')}
+                'limit': 'near' if distance < .02 else 'far', 'raw_um': raw}
     return {'state': 'live', 'meters': distance}
 
 def close_echo(reading):
@@ -605,7 +611,11 @@ def stop_approach(status):
 def check_sonar_stop(bus, channel, reading):
     if close_echo(reading) and channel not in sonar_stops:
         # Confirm on the same transducer immediately, before polling the next one.
-        second = read_range(bus, channel)
+        try:
+            second = read_range(bus, channel)
+        except OSError:
+            # A failed confirmation must not discard the first close echo.
+            second = None
         # A missing or too-near echo cannot demonstrate clearance.
         if second and (second['state'] == 'live' or second.get('limit') == 'near'):
             reading = second
@@ -648,9 +658,11 @@ def measure_ranges():
                     if stop_event.is_set():
                         return
                     poll(bus, channel)
-                if not stop_event.is_set() and schedule.extra(
-                        time.monotonic(), last_web_motion, sample('drive_status', .5)[1], sonar_stops):
-                    poll(bus, schedule.next_rear())
+                extra = schedule.extra_channel(
+                    time.monotonic(), last_web_motion, sample('drive_status', .5)[1],
+                    sonar_stops, robot_geometry.get('wheel_track_m'))
+                if extra is not None and not stop_event.is_set():
+                    poll(bus, extra)
         finally:
             bus.write_byte(0x70, 0)
 

@@ -1,7 +1,12 @@
-"""One outstanding ping. Only insert an extra rear poll in straight reverse."""
+"""Serial ultrasound acquisition with one optional directional ping per sweep."""
+import math
+
+FIRST_CHECK = .060
+BUSY_RETRY = .006
+BUSY_TIMEOUT = .320
 
 MAX_AGE = .950  # seconds, also the reverse controller's renewed packet limit
-SLOT = .150     # 120 ms conversion plus mux, I/O and scheduling margin
+SLOT = .150     # Keep headroom for slow echoes, mux I/O and scheduling jitter.
 
 
 class SonarSchedule:
@@ -30,21 +35,37 @@ class SonarSchedule:
                 or reading['state'] == 'no_echo' or reading.get('limit') == 'near'):
             self.healthy = False
 
-    def extra(self, now, motion, status, blocked):
+    def extra_channel(self, now, motion, status, blocked, wheel_track=None):
+        """Return one optional channel after a complete sweep, or None."""
         stamp, linear, yaw = motion
         if (not self.healthy or blocked or not 0 <= now - stamp <= .5
-                or not linear < 0 or yaw != 0 or not status
-                or not status.get('armed') or not status.get('online')
+                or not status or not status.get('armed') or not status.get('online')
                 or status.get('estop') or status.get('fault')):
-            return False
+            return None
         wheels = status.get('rpm')
         if not isinstance(wheels, (list, tuple)) or len(wheels) != 2 or not all(
-                isinstance(w, (int, float)) and w <= 0 for w in wheels):
-            return False
-        # Reversal adds the missing rear poll between front 2 and front 0.
-        # Each rear then repeats every four slots, each front every six.
-        # Budget through each channel's *next* completion, including a full
-        # extra conversion. A stall cannot make a stale packet look fresh.
-        slots_until_refresh = {self.rear: 1, 0: 2, 7 - self.rear: 3, 1: 4, 2: 6}
-        return all(c in self.finished and 0 <= now - self.finished[c] <= MAX_AGE - n * SLOT
-                   for c, n in slots_until_refresh.items())
+                type(w) in (int, float) and math.isfinite(w) for w in wheels):
+            return None
+
+        if linear < 0 and yaw == 0 and max(wheels) <= 0:
+            # Keep alternating the rear branches across direction changes.
+            extra = self.rear
+            following = (0, 7 - self.rear, 1, self.rear, 2)
+        elif (min(wheels) > 0 and wheel_track and wheel_track > 0
+              and linear > abs(yaw) * wheel_track / 2):
+            # Both measured and requested wheels are advancing. This also
+            # covers small steering corrections, but excludes a pivot.
+            extra = 1
+            following = (0, self.rear, 1, 7 - self.rear, 2)
+        else:
+            return None
+
+        # Budget until each channel's next completion, including the extra.
+        # Never allow a faster first check to relax the freshness deadline.
+        for n, channel in enumerate((extra,) + following, 1):
+            if channel == extra and n > 1:
+                continue
+            if (channel not in self.finished or
+                    not 0 <= now - self.finished[channel] <= MAX_AGE - n * SLOT):
+                return None
+        return self.next_rear() if extra == self.rear else extra
