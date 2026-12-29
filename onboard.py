@@ -5,6 +5,7 @@ import json
 import math
 import time
 from types import SimpleNamespace
+from control_bus import mark_ack
 
 def result(code, body, kind='application/json', headers=None):
     if not isinstance(body, bytes):
@@ -36,9 +37,14 @@ def snapshot_reply(d, cached):
     if not hasattr(d, 'prepared_points'):
         return result(200,route_snapshot(d.telemetry(),cached))
     packet = route_snapshot(d.telemetry(decision=True),cached)
-    scan = packet['lidar']
-    prepared = d.prepared_points
-    if prepared is None or scan.get('points') is not prepared[0]:
+    return _telemetry_reply(packet, d.prepared_points)
+
+
+def _telemetry_reply(packet, prepared):
+    # Viewer packets include fields deliberately absent from route snapshots.
+    # Share only the exact immutable array, never the surrounding message.
+    scan = packet.get('lidar')
+    if prepared is None or not scan or scan.get('points') is not prepared[0]:
         # Either reuse_points is set, or a new sweep raced this read. In the
         # latter case encode the original snapshot, never a newer set of rays.
         return result(200,packet)
@@ -87,6 +93,7 @@ def command(d, request):
         validated = time.monotonic_ns()
         code,reply = d.forward_motion(dict(id=source,pin=d.routes.pin,v=v,w=w),token)
         acknowledged = time.monotonic_ns()
+        mark_ack()
         if code != 200:
             return reject(reply.get('error','Drive command rejected'),code)
         state = {k:reply.get(k) for k in ('armed','online','mine','fault','estop')}
@@ -94,6 +101,8 @@ def command(d, request):
         if request.get('profile') is True:
             state['timing'].update(commandQueuedUs=queued//1000,commandLockedUs=locked//1000,
                                    commandValidatedUs=validated//1000,commandAckUs=acknowledged//1000)
+    if request.get('profile') is True:
+        state['timing']['commandUnlockedUs'] = time.monotonic_ns()//1000
     return result(200,state)
 
 def dispatcher(d, options):
@@ -124,7 +133,16 @@ def dispatcher(d, options):
     def dispatch(meta,body):
         op=meta['op']
         if op=='snapshot':
-            return snapshot_reply(d,meta.get('cachedScan'))
+            slot = getattr(d.routes, 'decision_slot', None) if meta.get('profile') is True else None
+            if slot is None:
+                return snapshot_reply(d,meta.get('cachedScan'))
+            # Observe a fallback as it enters the supervisor. Only metadata
+            # changes. Always collect the normal fresh socket snapshot.
+            building, waiting, published = slot.building, slot.wake.is_set(), slot.published
+            header, data = snapshot_reply(d,meta.get('cachedScan'))
+            header.update(slot_building=building, slot_waiting=waiting,
+                          slot_published_during_read=slot.published!=published)
+            return header, data
         if op=='layout':
             return result(200,d.robot_geometry)
         if op=='command':
@@ -140,7 +158,8 @@ def dispatcher(d, options):
                 return reject('Waiting for matching occupancy data',503)
             return result(200,packet,'application/octet-stream')
         if op=='live':
-            return result(200,d.telemetry(compact=True))
+            packet = d.telemetry(compact=True)
+            return _telemetry_reply(packet, getattr(d, 'prepared_points', None))
         if op=='display':
             revision,tile=d.sample('map',math.inf)
             if tile is None:

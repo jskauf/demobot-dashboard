@@ -6,6 +6,7 @@ Never transparently retry an operation, especially a motor command.
 import json
 import os
 from pathlib import Path
+import resource
 import socket
 import socketserver
 import stat
@@ -150,6 +151,9 @@ class FramedReader:
 
 
 class ControlProfile(threading.local):
+    stat_fd = None
+    after_ack = None
+    builder = None
     expires_us = None
     active = False
     lock_ns = 0
@@ -157,6 +161,39 @@ class ControlProfile(threading.local):
 
 profile = ControlProfile()
 _active_channel = None
+
+
+def _switches():
+    if hasattr(resource, 'RUSAGE_THREAD'):
+        try:
+            r = resource.getrusage(resource.RUSAGE_THREAD)
+            return r.ru_nvcsw, r.ru_nivcsw
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _runnable_us():
+    if profile.stat_fd is not None:
+        try:
+            return int(os.pread(profile.stat_fd, 128, 0).split()[1]) // 1000
+        except (OSError, ValueError, IndexError):
+            pass
+    return None
+
+
+def mark_ack():
+    if profile.active:
+        profile.after_ack = time.thread_time_ns(), _switches()
+
+
+def _post_ack():
+    cpu, switches = profile.after_ack
+    result = dict(post_ack_cpu_us=(time.thread_time_ns()-cpu)//1000)
+    end = _switches()
+    if switches and end:
+        result.update(voluntary=end[0]-switches[0], involuntary=end[1]-switches[1])
+    return result
 
 
 def channel_delay():
@@ -181,6 +218,7 @@ class Channel(socketserver.BaseRequestHandler):
         tid = threading.get_native_id()
         reader = FramedReader()
         previous_write = None
+        previous_queue = None
         control_reader = False
         try:
             while True:
@@ -192,29 +230,54 @@ class Channel(socketserver.BaseRequestHandler):
                     prefer_control_core()
                     shorten_control_slice()
                     control_reader = True
+                    try:
+                        profile.stat_fd = os.open('/proc/thread-self/schedstat', os.O_RDONLY | os.O_CLOEXEC)
+                    except OSError:
+                        profile.stat_fd = None
                 if trace:
                     received = time.monotonic_ns()
                     start_cpu = time.thread_time_ns()
                     _active_channel = (tid, received/1e9)
                     profile.lock_ns = 0
+                    profile.after_ack = None
                 profile.active = trace
                 response, data = self.server.dispatch(meta, body)
+                if trace:
+                    dispatched = time.monotonic_ns() // 1000
                 sock.settimeout(1.5)
                 if trace:
                     # Local timestamps only. No user- or client-supplied
                     # timing data participates in authorization or expiry.
+                    ready = time.monotonic_ns() // 1000
                     profile.active = False
                     response = dict(response, wait_us=reader.wait_us, first_us=reader.first_us,
                                     received_us=received//1000,
                                     sample_lock_us=profile.lock_ns//1000,
                                     handler_cpu_us=(time.thread_time_ns()-start_cpu)//1000,
-                                    ready_us=time.monotonic_ns()//1000)
+                                    dispatched_us=dispatched, ready_us=ready)
+                    if profile.after_ack is not None:
+                        response.update(_post_ack())
+                        if previous_queue is not None:
+                            response.update(previous_queue)
                     if previous_write:
                         response['previous_write_us'] = previous_write
                 send_packet(sock, response, data)
                 previous_write = time.monotonic_ns()//1000 if trace else None
+                if trace and meta['op'] == 'command':
+                    # Reading procfs can release the GIL. Do it after the reply,
+                    # never inside the drive lock or the command round trip.
+                    # This is cumulative over the thread, including intervening
+                    # sensor reads. Compare successive stamps for the same TID.
+                    wait = _runnable_us()
+                    previous_queue = (dict(prev_queue_us=wait, prev_queue_tid=tid,
+                                           prev_queue_stamp_us=time.monotonic_ns()//1000)
+                                      if wait is not None else None)
         except (OSError, EOFError, ValueError, TypeError, KeyError, struct.error):
             return
+        finally:
+            if profile.stat_fd is not None:
+                os.close(profile.stat_fd)
+                profile.stat_fd = None
 
 bridge = Peer()
 camera_bridge = Peer(PERCEPTION_ADDRESS)

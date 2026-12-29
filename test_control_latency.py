@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from control_bus import HEADER, FramedReader
 from control_timing import CpuLoad
-from onboard import snapshot_reply
+from onboard import snapshot_reply, _telemetry_reply
 from test_onboard import load_modules
 
 
@@ -68,6 +68,28 @@ class Framing(unittest.TestCase):
         self.assertEqual(meter.update(second,2,.45,4000),dict(cpuBusyPct=62.5,cpuPeakCorePct=100.,
                            cpuSupervisorPct=45.,cpuSampleMs=4000,cpuWindowMs=1000))
         self.assertIsNone(meter.update(first,3,.5,5000))
+
+
+class LiveTelemetry(unittest.TestCase):
+    def test_live_view_preserves_dynamic_fields_and_racing_sweep(self):
+        points = [[12.0, 1.1, 7], [42.2, 1.7, 8]]
+        packet = dict(lidar=dict(points=points, count=2, id=5),
+                      navigation=dict(ticket=3), drive=dict(armed=True),
+                      camera=dict(id=7), clock_ms=1700000000000)
+        prepared = (points, json.dumps(points).encode())
+        meta, body = _telemetry_reply(packet, prepared)
+        self.assertEqual(meta['status'], 200)
+        self.assertEqual(json.loads(body), packet)
+        self.assertIn(prepared[1], body)
+        packet['drive']['armed'] = False
+        packet['camera']['id'] += 1
+        packet['clock_ms'] += 100
+        self.assertEqual(json.loads(_telemetry_reply(packet, prepared)[1]), packet)
+        other = ([[1, 2, 3]], b'[[1,2,3]]')
+        self.assertEqual(json.loads(_telemetry_reply(packet, other)[1]), packet)
+        self.assertEqual(json.loads(_telemetry_reply(packet, None)[1]), packet)
+        packet['lidar'] = {'id': 0, 'points': []}
+        self.assertEqual(json.loads(_telemetry_reply(packet, prepared)[1]), packet)
 
 
 class DecisionInputs(unittest.TestCase):

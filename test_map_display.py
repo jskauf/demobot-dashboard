@@ -22,6 +22,24 @@ def payload(raw, width=32):
 
 
 class DisplayTests(unittest.TestCase):
+    def test_palette_and_orientation_equivalence(self):
+        for values in ([0], [100], [255], [100, 0], [0, 255], [255, 100],
+                       [255, 0, 100], [100, 255, 0, 255, 100], [0, 1, 2, 3],
+                       [48, 100, 0, 255], list(range(256))):
+            raw = bytes(values) * 3
+            data = payload(raw, width=3)
+            legacy = Image.frombytes('P', (3, len(values)), raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+            legacy.putpalette(display.PALETTE)
+            colors = legacy.getcolors(maxcolors=4)
+            if colors:
+                legacy = legacy.remap_palette(sorted(i for _,i in colors))
+            out = BytesIO()
+            legacy.save(out, format='PNG', bits=2 if colors else 8, compress_level=3)
+            for cells in (raw, bytearray(raw)):
+                with self.subTest(size=len(values), kind=type(cells)):
+                    self.assertEqual(b64decode(display.render_map(data,cells)['png']),out.getvalue())
+                    self.assertEqual(bytes(cells),raw)
+
     def test_lazy_json_unpack_and_copy(self):
         raw = bytes(range(256))
         data = payload(raw)

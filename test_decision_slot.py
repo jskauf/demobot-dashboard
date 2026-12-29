@@ -36,6 +36,64 @@ class SharedDecisions(unittest.TestCase):
     def header(self):
         return slot.HEADER.unpack(os.pread(self.region.reader, slot.HEADER.size, 0))
 
+    def feedback(self):
+        h = os.pread(self.region.reader, slot.HEADER.size, slot.DRIVE_OFFSET)
+        seq, size, crc, start, expiry = slot.HEADER.unpack(h)
+        self.assertTrue(seq)
+        body = os.pread(self.region.reader, size, slot.DRIVE_OFFSET + slot.HEADER.size)
+        self.assertEqual(zlib.crc32(body), crc)
+        self.assertEqual(expiry - start, 1_100_000)
+        return json.loads(body)
+
+    def test_feedback_changes_without_rebuilding_or_extending_base(self):
+        d = self.dashboard()
+        with patch.object(d.routes, 'proc', object()), patch.object(d.routes, 'cancelled', False), \
+                patch.object(d.routes, 'state', {}):
+            d.record('drive_status', dict(armed=True))
+            self.assertTrue(self.region.prepare(d))
+            before = self.header()
+            d.record('drive_status', dict(armed=False, estop=True))
+            self.assertEqual(self.header(), before)
+            self.assertFalse(self.region.wake.is_set())
+            self.assertEqual(self.feedback(), dict(ticket=2,drive=dict(armed=False,estop=True)))
+            self.assertEqual(self.region.metrics()['slotDriveWrites'], 2)
+            self.assertEqual(self.region.metrics()['slotBuilds'], 1)
+            # The ordinary socket path always sends its own complete snapshot.
+            normal = json.loads(slot.snapshot_reply(d,None)[1])
+            self.assertTrue(normal['drive']['estop'])
+            self.assertNotIn('_driveBlock', normal)
+            d.invalidate_decision()
+            self.assertEqual(self.header()[0], 0)
+            self.assertEqual(self.region.buffer[slot.DRIVE_OFFSET:slot.DRIVE_OFFSET+4], slot.INVALID)
+            self.assertFalse(self.region.split_drive)
+
+    def test_invalid_drive_cannot_leave_a_previous_publication_live(self):
+        d = self.dashboard()
+        with patch.object(d.routes,'proc',object()), patch.object(d.routes,'cancelled',False), \
+                patch.object(d.routes,'state',{}):
+            for bad in (None, dict(big='x'*slot.DRIVE_LIMIT), dict(speed=float('nan'))):
+                d.record('drive_status', dict(armed=True))
+                self.assertTrue(self.region.prepare(d))
+                d.record('drive_status', bad)
+                self.assertEqual(self.header()[0], 0)
+                self.assertFalse(self.region.split_drive)
+                self.assertTrue(self.region.wake.is_set())
+
+    def test_feedback_during_encode_does_not_discard_current_sensors(self):
+        d = self.dashboard()
+        original = slot.snapshot_reply
+        def update(*args):
+            result = original(*args)
+            d.record('drive_status', dict(armed=False))
+            return result
+        with patch.object(d.routes,'proc',object()), patch.object(d.routes,'cancelled',False), \
+                patch.object(d.routes,'state',{}), patch.object(slot,'snapshot_reply',update):
+            d.record('drive_status', dict(armed=True))
+            self.assertTrue(self.region.prepare(d))
+            self.assertFalse(self.feedback()['drive']['armed'])
+            self.assertFalse(self.region.wake.is_set())
+            self.assertEqual(self.region.metrics()['slotSuperseded'], 0)
+
     def test_read_only_and_exact_input_invalidation(self):
         d = self.dashboard()
         with self.assertRaises(OSError):
@@ -124,7 +182,9 @@ class SharedDecisions(unittest.TestCase):
                 self.assertTrue(seq)
                 self.assertEqual(zlib.crc32(body),crc)
                 value = json.loads(body)
-                self.assertFalse(value['drive']['armed'])
+                self.assertIsNone(value['drive'])
+                self.assertEqual(value['_driveBlock'], 1)
+                self.assertFalse(self.feedback()['drive']['armed'])
                 self.assertEqual(value['ultrasonic']['2']['meters'], .08)
             finally:
                 release.set()

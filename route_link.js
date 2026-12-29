@@ -29,6 +29,8 @@ const fs = require('node:fs');
 const {crc32} = require('node:zlib');
 const SLOT_HEADER = 28;
 const SLOT_LIFETIME_US = 25000;
+const DRIVE_OFFSET = SLOT_HEADER + 2000000;
+const DRIVE_LIFETIME_US = 1100000;
 const INVALIDATORS = new Set(['drive_status','map_pose','map','trajectory','ros','lidar',
   'ultrasonic','ultrasonic_stop','floor','reset','writer_error','changed']);
 function miss(stamps, reason) {
@@ -42,6 +44,24 @@ class DecisionReader {
     this.header = Buffer.alloc(SLOT_HEADER);
     this.confirm = Buffer.alloc(SLOT_HEADER);
     this.body = Buffer.alloc(16384);
+    this.driveHeader = Buffer.alloc(SLOT_HEADER);
+    this.driveBody = Buffer.alloc(16384);
+  }
+
+  feedback(ticket) {
+    const h=this.driveHeader;
+    if (fs.readSync(this.fd,h,0,h.length,DRIVE_OFFSET)!==h.length || !h.readUInt32LE(0)) return null;
+    const n=h.readUInt32LE(4), start=Number(h.readBigUInt64LE(12)), until=Number(h.readBigUInt64LE(20));
+    if (n<2 || n>this.driveBody.length || !Number.isSafeInteger(start) || !Number.isSafeInteger(until) ||
+        until<=start || until-start>DRIVE_LIFETIME_US) return null;
+    if (fs.readSync(this.fd,this.driveBody,0,n,DRIVE_OFFSET+SLOT_HEADER)!==n) return null;
+    const bytes=this.driveBody.subarray(0,n);
+    if (crc32(bytes)!==h.readUInt32LE(8)) return null;
+    const packet=JSON.parse(bytes);
+    if (packet?.ticket!==ticket || !packet.drive || typeof packet.drive!=='object' ||
+        Array.isArray(packet.drive) || !Object.keys(packet.drive).length) return null;
+    if (fs.readSync(this.fd,this.confirm,0,h.length,DRIVE_OFFSET)!==h.length || !h.equals(this.confirm)) return null;
+    return {drive:packet.drive, start, until, n};
   }
 
   latest(ticket, stamps) {
@@ -67,6 +87,16 @@ class DecisionReader {
       if (crc32(bytes)!==h.readUInt32LE(8)) return miss(stamps,'checksum');
       const value=JSON.parse(bytes);
       const reset=value.mapping?.reset, floor=value.mapping?.floor;
+      // Confirm the drive block inside the two base header reads. At the
+      // drive confirmation point both blocks must have been valid together.
+      let feedback;
+      if (value._driveBlock!==undefined) {
+        if (value._driveBlock!==1 || value.drive!==null) return miss(stamps,'invalid_format');
+        feedback=this.feedback(ticket);
+        if (!feedback) return miss(stamps,'drive_status');
+        value.drive=feedback.drive;
+        delete value._driveBlock;
+      }
       if (reset?.pending!==false || reset.ticket!==ticket || !value.mapping?.id ||
           !value.drive || !value.ros || !value.ultrasonic || !scanKey(value) ||
           !Array.isArray(value.lidar.points) || value.lidar.points.length!==value.lidar.count) return miss(stamps,'incomplete');
@@ -76,9 +106,13 @@ class DecisionReader {
       if (fs.readSync(this.fd,this.confirm,0,h.length,0)!==h.length || !h.equals(this.confirm)) return miss(stamps,'changed_during_read');
       const now=monoUs();
       if (now<start || now>=until) return miss(stamps,'expired_during_read');
+      if (feedback) {
+        if (now<feedback.start || now>=feedback.until) return miss(stamps,'drive_expired');
+        stamps.sharedDriveAgeUs=now-feedback.start;
+      }
       stamps.sharedSnapshot=true;
       stamps.sharedAgeUs=now-start;
-      stamps.snapshotBytes=n;
+      stamps.snapshotBytes=n+(feedback?.n??0);
       return value;
     } catch {
       return miss(stamps,'read_error');
@@ -172,6 +206,9 @@ class RouteLink {
             if (stamps) {
               stamps.snapshotReused=reused;
               stamps.snapshotBytes=body.length;
+              stamps.slotBuilding=header.slot_building;
+              stamps.slotWaiting=header.slot_waiting;
+              stamps.slotPublishedDuringRead=header.slot_published_during_read;
             }
           }
           if (stamps) {
@@ -182,6 +219,15 @@ class RouteLink {
             stamps[op+'PriorWriteUs']=header.previous_write_us;
             stamps[op+'ReceivedUs']=header.received_us;
             stamps[op+'ReadyUs']=header.ready_us;
+            stamps[op+'DispatchedUs']=header.dispatched_us;
+            if (op==='command') {
+              stamps.commandPostAckCpuUs=header.post_ack_cpu_us;
+              stamps.commandPrevQueueUs=header.prev_queue_us;
+              stamps.commandPrevQueueTid=header.prev_queue_tid;
+              stamps.commandPrevQueueStampUs=header.prev_queue_stamp_us;
+              stamps.commandVoluntary=header.voluntary;
+              stamps.commandInvoluntary=header.involuntary;
+            }
             if (Number.isSafeInteger(header.received_us) && Number.isSafeInteger(header.ready_us)) {
               const service=header.ready_us-header.received_us;
               stamps[op+'OutsideUs']=stamps[op+'ReplyUs']-stamps[op+'WriteUs']-service;

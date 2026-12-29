@@ -4,6 +4,7 @@ import argparse
 import sys
 from control_bus import ADDRESS, Service, profile, channel_delay
 from motor_link import MotorLink
+from decision_slot import DRIVE_MAX_AGE
 import asyncio
 from base64 import b64decode, b64encode
 import binascii
@@ -136,10 +137,14 @@ def record(key, value, *, odom_gap=()):
     else:
         prepared = None
     with lock:
-        if key in ('map', 'map_pose', 'trajectory', 'drive_status', 'ros', 'lidar') or key.startswith('ultrasonic_'):
+        stamp = time.monotonic()
+        if (key == 'drive_status' and routes.decision_slot and routes.proc is not None
+                and not routes.cancelled and not routes.state.get('voiceMove') and not map_reset['pending']):
+            routes.decision_slot.publish_drive(value, map_reset['ticket'], stamp)
+        elif key in ('map', 'map_pose', 'trajectory', 'drive_status', 'ros', 'lidar') or key.startswith('ultrasonic_'):
             invalidate_decision(key)
         sequence += 1
-        samples[key] = (sequence, time.monotonic(), value)
+        samples[key] = (sequence, stamp, value)
         if key == 'lidar' or key.startswith('ultrasonic_'):
             sensor_revision = sequence
             sensor_update.notify_all()
@@ -760,6 +765,8 @@ def watch_hardware():
                 load = meter.update(counters,time.monotonic(),time.process_time(),time.time_ns()//1_000_000)
             if load is not None:
                 load.update(channel_delay())
+                if routes.decision_slot:
+                    load.update(routes.decision_slot.metrics())
                 record('route_load',load)
         except (OSError,ValueError):
             pass
@@ -1021,7 +1028,8 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
         map_id, _ = latest('map', math.inf)
         trajectory_id, _ = latest('trajectory', math.inf)
         _, pose = latest('map_pose', 4)
-        _, drive_status = latest('drive_status', 1.1)
+        split_drive = decision and profile.builder is not None and profile.builder.capture()
+        drive_status = None if split_drive else latest('drive_status', DRIVE_MAX_AGE)[1]
         reset = {key: map_reset[key] for key in ('ticket', 'pending', 'error')}
         history = tuple(pose_history) if sweep and sweep.get('slot_count') else ()
         readings = [latest(f'ultrasonic_{ch}', SONAR_MAX_AGE) for ch in channels]
@@ -1070,6 +1078,7 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
     floor = None if not pose else live_floor.read(reset['ticket'], lidar_id, clock_ms)
     if decision:
         return dict(clock_ms=clock_ms, lidar=lidar_data, ultrasonic=ultrasonic,
+                    **({'_driveBlock':1} if split_drive else {}),
                     ultrasonic_stop=sonar, drive=drive_status, ros={'online':bool(ros and ros.get('online'))},
                     load=sample('route_load',3)[1],
                     mapping=dict(id=map_id, trajectory_id=0 if reset['pending'] else trajectory_id,

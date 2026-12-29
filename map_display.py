@@ -21,6 +21,31 @@ def _palette():
 PALETTE = _palette()
 RED = PALETTE[::3]
 
+# The common occupancy grid has free, occupied and unknown cells. Preserve
+# the sorted palette used by the general renderer and reserve 3 for a miss.
+_CELL_TYPES = (0, 100, 255)
+_INDEX = bytes(_CELL_TYPES.index(i) if i in _CELL_TYPES else 3 for i in range(256))
+_COLORS = b''.join(PALETTE[3*i:3*i+3] for i in _CELL_TYPES)
+
+
+def _indexed_preview(width, height, raw):
+    if isinstance(raw, (bytes, bytearray)):
+        packed = raw.translate(_INDEX)
+        if 3 not in packed and 0 in packed and 1 in packed and 2 in packed:
+            image = Image.frombytes('P', (width, height), packed, 'raw', 'P', 0, -1)
+            image.putpalette(_COLORS)
+            return image, 2
+        del packed
+    # Keep every grade and exact palette indexing for other grids.
+    image = Image.frombytes('P', (width, height), raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    image.putpalette(PALETTE)
+    used = image.getcolors(maxcolors=4)
+    bits = 8
+    if used is not None:
+        image = image.remap_palette(sorted(index for _, index in used))
+        bits = 2
+    return image, bits
+
 
 def geometry(payload):
     return dict(width=payload['width'], height=payload['height'],
@@ -35,13 +60,7 @@ def render_map(payload, raw):
             not 0 < width <= 4096 or not 0 < height <= 4096 or
             width * height > 12_582_912 or len(raw) != width * height):
         raise ValueError('Invalid occupancy grid dimensions')
-    image = Image.frombytes('P', (width, height), raw).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-    image.putpalette(PALETTE)
-    used = image.getcolors(maxcolors=4)
-    bits = 8
-    if used is not None:
-        image = image.remap_palette(sorted(index for _, index in used))
-        bits = 2
+    image, bits = _indexed_preview(width, height, raw)
     output = BytesIO()
     image.save(output, format='PNG', bits=bits, compress_level=3)
     tile['png'] = b64encode(output.getvalue()).decode('ascii')

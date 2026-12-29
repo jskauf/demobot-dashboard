@@ -84,7 +84,7 @@ class LocalRunner(fixture.Startup):
         for fields in ('tickStartUs snapshotEnqueuedUs snapshotWriteUs snapshotReplyUs snapshotResumeUs '
                        'commandEnqueuedUs commandWriteUs commandReplyUs commandResumeUs',
                        'snapshotReceivedUs snapshotReadyUs commandReceivedUs commandQueuedUs '
-                       'commandLockedUs commandValidatedUs commandAckUs commandReadyUs'):
+                       'commandLockedUs commandValidatedUs commandAckUs commandUnlockedUs commandDispatchedUs commandReadyUs'):
             stamps=[r[k] for k in fields.split()]
             self.assertEqual(stamps,sorted(stamps))
         self.assertLessEqual(r['schedulerDueUs'],r['schedulerStartUs'])
@@ -98,6 +98,14 @@ class LocalRunner(fixture.Startup):
             self.assertEqual(r[op+'OutsideUs']+r[op+'ReadyUs']-r[op+'ReceivedUs'],
                              r[op+'ReplyUs']-r[op+'WriteUs'])
             self.assertGreaterEqual(r[op+'OutsideUs'],0)
+        self.assertGreaterEqual(r['commandPostAckCpuUs'], 0)
+        if 'commandPrevQueueUs' in r:
+            self.assertGreaterEqual(r['commandPrevQueueUs'],0)
+            self.assertGreater(r['commandPrevQueueTid'],0)
+            self.assertLessEqual(r['commandPrevQueueStampUs'], r['commandReceivedUs'])
+        if 'commandVoluntary' in r:
+            self.assertGreaterEqual(r['commandVoluntary'],0)
+            self.assertGreaterEqual(r['commandInvoluntary'],0)
         self.assertGreaterEqual(r['commandAckUs']-r['commandValidatedUs'],11000)
         self.assertLessEqual(r['planRequestedUs'],r['planAcceptedUs'])
         self.assertLessEqual(r['gridRequestedUs'],r['gridAcceptedUs'])
