@@ -50,6 +50,27 @@ test('shared reader checks publication, ticket, integrity and expiration', t=>{
   data.lidar.count=1; write(); interrupt(); assert.equal(read(),null);
 });
 
+test('a miss distinguishes updates, expiry and racing copies without admitting any of them', t=>{
+  const {reader,write,interrupt}=fixture(t);
+  function reason() {
+    const stamps={};
+    assert.equal(reader.latest(7,stamps),null);
+    return stamps.sharedMiss;
+  }
+  for (const source of ['drive_status','floor','ultrasonic_stop','map_pose','unrecognized']) {
+    const {header}=write();
+    header.fill(0);
+    header.write(source,4);
+    assert.equal(reason(),source==='unrecognized'?'pending':source);
+  }
+  write(26000);
+  assert.equal(reason(),'expired');
+  write().body[2]^=1;
+  assert.equal(reason(),'checksum');
+  write(); interrupt();
+  assert.equal(reason(),'changed_during_read');
+});
+
 test('only scan points repeat, stale header uses exactly one new socket request', t=>{
   const {data,reader,write}=fixture(t);
   const link=new RouteLink('unused');

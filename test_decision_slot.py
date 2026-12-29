@@ -26,7 +26,7 @@ class SharedDecisions(unittest.TestCase):
         d = fixture.d
         for obj, field, value in ((d.routes, 'decision_slot', self.region),
                                   (d.live_floor, 'publication_lock', d.lock),
-                                  (d.live_floor, 'invalidate', d.invalidate_decision),
+                                  (d.live_floor, 'invalidate', lambda: d.invalidate_decision('floor')),
                                   (d.live_floor, 'current', None)):
             mocked = patch.object(obj, field, value)
             mocked.start()
@@ -53,6 +53,85 @@ class SharedDecisions(unittest.TestCase):
             else:
                 d.record(key, d.samples[key][2] if key in d.samples else '')
             self.assertEqual(self.header()[0], 0)
+
+    def test_every_decision_input_requests_a_refresh_without_another_pose(self):
+        d = self.dashboard()
+        with patch.object(d.routes, 'proc', object()), patch.object(d.routes, 'cancelled', False), \
+                patch.object(d.routes, 'state', {}):
+            for key in ('map_pose','drive_status','ultrasonic_2','ultrasonic_stop','ros',
+                        'trajectory','map','lidar','floor'):
+                if key == 'floor':
+                    d.live_floor.publish(None)
+                else:
+                    d.record(key, d.samples[key][2] if key in d.samples else '')
+                self.assertTrue(self.region.wake.is_set(), key)
+                self.assertEqual(self.header()[0], 0)
+                expected = 'ultrasonic' if key == 'ultrasonic_2' else key
+                self.assertEqual(self.region.buffer[4:slot.HEADER.size], slot.REASONS[expected])
+                self.assertTrue(self.region.prepare(d))
+                self.assertFalse(self.region.wake.is_set())
+            before = self.header()
+            d.record('cpu', 44)
+            self.assertEqual(self.header(), before)
+            self.assertFalse(self.region.wake.is_set())
+            with d.lock:
+                d.invalidate_decision()
+            self.assertFalse(self.region.wake.is_set())
+            self.assertEqual(self.header()[0], 0)
+
+    def test_no_preparation_for_parked_cancelled_or_voice(self):
+        d = self.dashboard()
+        for proc, cancelled, state in ((None,False,{}), (object(),True,{}),
+                                        (object(),False,dict(voiceMove=True))):
+            with patch.object(d.routes, 'proc', proc), patch.object(d.routes, 'cancelled', cancelled), \
+                    patch.object(d.routes, 'state', state):
+                self.assertTrue(self.region.prepare(d))
+                d.record('drive_status',dict(armed=False))
+                self.assertEqual(self.header()[0], 0)
+                self.assertFalse(self.region.wake.is_set())
+
+    def test_update_while_encoding_is_rebuilt_without_waiting_for_pose(self):
+        d = self.dashboard()
+        original = slot.snapshot_reply
+        first = threading.Event()
+        release = threading.Event()
+        rebuilt = threading.Event()
+        def snapshot(*args):
+            body = original(*args)
+            if not first.is_set():
+                first.set()
+                release.wait(1)
+            return body
+        prepare = self.region.prepare
+        def publish(*args):
+            if prepare(*args):
+                rebuilt.set()
+        with patch.object(d.routes, 'proc', object()), patch.object(d.routes,'cancelled',False), \
+                patch.object(d.routes, 'state', {}), patch.object(d,'stop_event',threading.Event()), \
+                patch.object(slot,'snapshot_reply',snapshot), patch.object(self.region,'prepare',publish):
+            worker = threading.Thread(target=self.region.run,args=(d,),daemon=True)
+            worker.start()
+            try:
+                d.record('drive_status',dict(armed=True))
+                self.assertTrue(first.wait(1))
+                d.record('ultrasonic_2',dict(state='live',meters=.08))
+                d.record('drive_status',dict(armed=False))
+                self.assertEqual(self.header()[0],0)
+                release.set()
+                self.assertTrue(rebuilt.wait(1))
+                seq, size, crc, _, _ = self.header()
+                body = os.pread(self.region.reader,size,slot.HEADER.size)
+                self.assertTrue(seq)
+                self.assertEqual(zlib.crc32(body),crc)
+                value = json.loads(body)
+                self.assertFalse(value['drive']['armed'])
+                self.assertEqual(value['ultrasonic']['2']['meters'], .08)
+            finally:
+                release.set()
+                d.stop_event.set()
+                self.region.wake.set()
+                worker.join(1)
+                self.assertFalse(worker.is_alive())
 
     def test_expiring_sonar_limits_publication(self):
         d = self.dashboard()

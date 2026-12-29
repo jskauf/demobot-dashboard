@@ -146,12 +146,13 @@ test('validated sweep reuse preserves every decision and the first acquisition',
   const trace=createRouteTrace({cacheDir});
   const lidar={id:52,stamp:18,count:1,points:[[2,3,4]]};
   trace.sample({lidar,drive:{armed:true}}, {}, {sharedSnapshot:true,sharedAgeUs:351});
-  trace.sample({lidar,drive:{armed:false}}, {}, {snapshotReused:true,sharedSnapshot:false});
+  trace.sample({lidar,drive:{armed:false}}, {}, {snapshotReused:true,sharedSnapshot:false,sharedMiss:'drive_status'});
   await trace.close();
   const [[a,x],[b,y]]=await logs();
   assert.equal(a.sharedAgeUs,351);
   assert.equal(a.sharedSnapshot,true);
   assert.equal(b.sharedSnapshot,false);
+  assert.equal(b.sharedMiss,'drive_status');
   assert.equal(y.drive.armed,false);
   assert.deepEqual(y.lidar,x.lidar);
   assert.equal(b.seq,2);

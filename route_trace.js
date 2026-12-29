@@ -35,6 +35,7 @@ function record(data, state, meta, seq, dropped, stamp) {
     ...numbers(meta, 'motorSendUs motorReadyUs motorReplyUs motorDecodedUs driveTicks driveSkippedSlots'),
     ...numbers(data?.load, 'cpuBusyPct cpuPeakCorePct cpuSupervisorPct cpuSampleMs cpuWindowMs channelTid channelRunqueueUs'),
     ...numbers(meta, 'tickStartUs previousTraceUs previousPublishUs previousEndUs gridRequestedId gridRequestedUs gridAcceptedUs planGridId planRequestedUs planAcceptedUs'),
+    sharedMiss: text(meta.sharedMiss),
     ...numbers(meta, 'snapshotEnqueuedUs snapshotWriteUs snapshotReceivedUs snapshotReadyUs snapshotReplyUs snapshotResumeUs snapshotOutsideUs snapshotReused snapshotBytes sharedSnapshot sharedAgeUs'),
     ...numbers(meta, 'commandEnqueuedUs commandWriteUs commandReceivedUs commandQueuedUs commandLockedUs commandValidatedUs commandAckUs commandReadyUs commandReplyUs commandResumeUs commandOutsideUs'),
     ...numbers(meta, 'tickMs readMs sendMs decisionMs gridWaitMs gridLoadMs correctionAngle lockWaitMs motorRoundTripMs cmdSeq acceptedMonoMs motorReceivedMs motorLockMs outputCmdSeq outputTickMs outputWriteMs'),

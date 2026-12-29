@@ -19,6 +19,12 @@ const fs = require('node:fs');
 const {crc32} = require('node:zlib');
 const SLOT_HEADER = 28;
 const SLOT_LIFETIME_US = 25000;
+const INVALIDATORS = new Set(['drive_status','map_pose','map','trajectory','ros','lidar',
+  'ultrasonic','ultrasonic_stop','floor','reset','writer_error','changed']);
+function miss(stamps, reason) {
+  stamps.sharedMiss = reason;
+  return null;
+}
 
 class DecisionReader {
   constructor(fd) {
@@ -31,35 +37,41 @@ class DecisionReader {
   latest(ticket, stamps) {
     // One attempt only. A stale, torn, or unsupported read falls back to
     // the regular sensor request, never to a previously parsed snapshot.
-    if (typeof crc32 !== 'function' || !Number.isSafeInteger(ticket)) return null;
+    if (typeof crc32 !== 'function' || !Number.isSafeInteger(ticket)) return miss(stamps,'unsupported');
     try {
       const h = this.header;
-      if (fs.readSync(this.fd,h,0,h.length,0)!==h.length || !h.readUInt32LE(0)) return null;
+      if (fs.readSync(this.fd,h,0,h.length,0)!==h.length) return miss(stamps,'short_header');
+      if (!h.readUInt32LE(0)) {
+        const end=h.indexOf(0,4);
+        const source=h.toString('utf8',4,end<0?h.length:end);
+        return miss(stamps,INVALIDATORS.has(source)?source:'pending');
+      }
       const n=h.readUInt32LE(4);
       const start=Number(h.readBigUInt64LE(12)), until=Number(h.readBigUInt64LE(20));
       if (n<2 || n>2000000 || !Number.isSafeInteger(start) || !Number.isSafeInteger(until) ||
-          until<=start || until-start>SLOT_LIFETIME_US || monoUs()>=until) return null;
+          until<=start || until-start>SLOT_LIFETIME_US) return miss(stamps,'invalid_header');
+      if (monoUs()>=until) return miss(stamps,'expired');
       if (n>this.body.length) this.body=Buffer.alloc(n);
-      if (fs.readSync(this.fd,this.body,0,n,SLOT_HEADER)!==n) return null;
+      if (fs.readSync(this.fd,this.body,0,n,SLOT_HEADER)!==n) return miss(stamps,'short_body');
       const bytes=this.body.subarray(0,n);
-      if (crc32(bytes)!==h.readUInt32LE(8)) return null;
+      if (crc32(bytes)!==h.readUInt32LE(8)) return miss(stamps,'checksum');
       const value=JSON.parse(bytes);
       const reset=value.mapping?.reset, floor=value.mapping?.floor;
       if (reset?.pending!==false || reset.ticket!==ticket || !value.mapping?.id ||
           !value.drive || !value.ros || !value.ultrasonic || !scanKey(value) ||
-          !Array.isArray(value.lidar.points) || value.lidar.points.length!==value.lidar.count) return null;
+          !Array.isArray(value.lidar.points) || value.lidar.points.length!==value.lidar.count) return miss(stamps,'incomplete');
       const age=Date.now()-value.clock_ms;
       if (!Number.isFinite(age) || age<0 || age>25 ||
-          (floor && !(Date.now()-floor.stampMs>=-20 && Date.now()-floor.stampMs<=300))) return null;
-      if (fs.readSync(this.fd,this.confirm,0,h.length,0)!==h.length || !h.equals(this.confirm)) return null;
+          (floor && !(Date.now()-floor.stampMs>=-20 && Date.now()-floor.stampMs<=300))) return miss(stamps,'clock_or_floor');
+      if (fs.readSync(this.fd,this.confirm,0,h.length,0)!==h.length || !h.equals(this.confirm)) return miss(stamps,'changed_during_read');
       const now=monoUs();
-      if (now<start || now>=until) return null;
+      if (now<start || now>=until) return miss(stamps,'expired_during_read');
       stamps.sharedSnapshot=true;
       stamps.sharedAgeUs=now-start;
       stamps.snapshotBytes=n;
       return value;
     } catch {
-      return null;
+      return miss(stamps,'read_error');
     }
   }
 }

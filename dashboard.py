@@ -117,9 +117,13 @@ def frame_people(frame_id, jpeg, *, bearing_only=False):
 commands = {}
 sequence = 0
 
-def invalidate_decision():
-    if routes.decision_slot:
-        routes.decision_slot.invalidate()
+def invalidate_decision(source='reset'):
+    # Called under the sample lock, before the input changes. The producer
+    # must acquire this lock to capture inputs, so it sees the whole update.
+    slot = routes.decision_slot
+    if slot:
+        active = routes.proc is not None and not routes.cancelled and not routes.state.get('voiceMove')
+        slot.invalidate(source, refresh=active and source != 'reset')
 
 
 def record(key, value, *, odom_gap=()):
@@ -133,7 +137,7 @@ def record(key, value, *, odom_gap=()):
         prepared = None
     with lock:
         if key in ('map', 'map_pose', 'trajectory', 'drive_status', 'ros', 'lidar') or key.startswith('ultrasonic_'):
-            invalidate_decision()
+            invalidate_decision(key)
         sequence += 1
         samples[key] = (sequence, time.monotonic(), value)
         if key == 'lidar' or key.startswith('ultrasonic_'):
@@ -163,8 +167,6 @@ def record(key, value, *, odom_gap=()):
         scan_received.set()
     if key in ('lidar', 'map_pose'):
         live_floor.changed.set()
-    if key == 'map_pose' and routes.decision_slot and routes.proc is not None:
-        routes.decision_slot.wake.set()
     return published
 
 def sample(key, maximum_age=3):
@@ -1749,7 +1751,7 @@ def main():
     try:
         routes.decision_slot = DecisionSlot()
         live_floor.publication_lock = lock
-        live_floor.invalidate = invalidate_decision
+        live_floor.invalidate = lambda: invalidate_decision('floor')
         threading.Thread(target=routes.decision_slot.run, args=(sys.modules[__name__],),
                          daemon=True, name='route-snapshot').start()
     except (OSError, AttributeError, ValueError):
