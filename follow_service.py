@@ -65,7 +65,7 @@ class BearingFeed:
                     self.condition.wait(.25)
                     continue
                 generation = self.generation
-            frame, jpeg, stamp = self.source()
+            frame, jpeg, stamp, *cadence = self.source()
             if not frame or frame <= processed or stamp is None:
                 shutdown.wait(.004)
                 continue
@@ -87,6 +87,8 @@ class BearingFeed:
                     continue
                 if valid:
                     self.last = {'frame':frame, 'stamp':stamp, 'boxes':rows[:-1]}
+                    if cadence and number(cadence[0],20,80):
+                        self.last['periodMs'] = cadence[0]
                     if descriptors and len(descriptors) == len(rows)-1:
                         # Forward only through the private worker pipe. Video
                         # consumers receive the detector's stripped box bytes.
@@ -102,10 +104,11 @@ class BearingFeed:
                 self.condition.notify_all()
 
 class FollowService:
-    def __init__(self, root, lock, drive, send, snapshot, interlock, camera, *, latest_grid=None):
+    def __init__(self, root, lock, drive, send, snapshot, interlock, camera, *, latest_grid=None, windows=None):
         self.root, self.lock, self.drive, self.send = root, lock, drive, send
         self.snapshot, self.interlock, self.camera = snapshot, interlock, camera
         self.latest_grid = latest_grid
+        self.windows = windows
         self.session = None
         self.occupancy = None  # Private, replace-only snapshot outside debug events.
         self.state = dict(active=False, reason='Ready')
@@ -258,6 +261,10 @@ class FollowService:
         why='Follow worker unavailable'
         try:
             started=mono()
+            if self.windows:
+                s['windows']=self.windows()
+                threading.Thread(target=s['windows'].run,args=(self.root,node,s['closed'],self._exchange),
+                                 daemon=True,name='follow-windows').start()
             worker=subprocess.Popen([node,str(self.root/'follow_runner.js'),'--ready'],cwd=self.root,
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=-1)
             # A cold Node import is separate from deciding on a sensor packet.
@@ -297,7 +304,8 @@ class FollowService:
                     seq=s['seq']
                 packet=self.snapshot(grid)
                 d=packet['sensors']
-                camera,health=self.camera.read()
+                observation=packet.pop('_bearing',None)
+                camera,health=observation if observation is not None else self.camera.read()
                 packet.update(mono=start,seq=seq,enabled=enabled,after=s['after'],generation=generation,
                               spacing=s['spacing'],height=s['height'],camera=camera,dispatch=dispatch)
                 out=self._exchange(worker,packet,.24)
@@ -311,6 +319,7 @@ class FollowService:
                 grid=out['gridId']
                 dispatch_grid=grid
                 out['gridRefresh']=packet.get('grid') is not None
+                out['preparedGrid']=bool((packet.get('grid') or {}).get('prepared'))
                 out['gridShape']=([packet['grid']['width'],packet['grid']['height']]
                                   if packet.get('grid') else None)
                 # At most one map-only retry and no change to any clock or

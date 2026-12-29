@@ -1,6 +1,8 @@
 """Native occupancy checks for waypoint pivots and direct Follow windows."""
 from base64 import b64decode, b64encode
 import math
+import subprocess
+import threading
 import zlib
 
 
@@ -11,6 +13,66 @@ import zlib
 PLAN_RADIUS_M = 1.50
 REFRESH_DISTANCE_M = .50
 GAP_HALO = 5  # Native neighbors required by gridFromPixels.isolatedGap.
+
+
+class FollowWindows:
+    """One pending crop and one ready result. No sensor lock during preparation."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.ready = self.pending = self.building = None
+
+    @staticmethod
+    def covers(item, raw, pose, ticket, radius):
+        return (item is not None and item[0] is raw and item[2]==ticket and
+                math.dist(pose[:2],item[1][:2]) < radius)
+
+    def offer(self, raw, pose, ticket):
+        if not raw or not _finite_vector(pose):
+            return
+        with self.lock:
+            if any(self.covers(item,raw,pose,ticket,REFRESH_DISTANCE_M/2)
+                   for item in (self.ready,self.pending,self.building)):
+                return
+            self.pending = raw,tuple(pose),ticket
+            self.wake.set()
+
+    def window(self, raw, pose, ticket):
+        with self.lock:
+            if self.covers(self.ready,raw,pose,ticket,REFRESH_DISTANCE_M):
+                return self.ready[3]
+        # A cold start or a racing revision must never use an old crop.
+        return crop_grid(raw,pose)
+
+    def run(self, root, node, closed, exchange):
+        proc=None
+        try:
+            proc=subprocess.Popen([node,str(root/'follow_runner.js'),'--prepare-grid'],cwd=root,
+                                  stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+            while not closed.is_set():
+                if not self.wake.wait(.15):
+                    continue
+                with self.lock:
+                    self.wake.clear()
+                    self.building,self.pending=self.pending,None
+                raw,pose,ticket=self.building
+                crop=crop_grid(raw,pose)
+                packed=exchange(proc,crop,.5)
+                if packed.get('id')!=raw['id'] or packed.get('offset')!=crop['crop_offset']:
+                    raise ValueError('Mismatched grid response')
+                del crop['cells']
+                crop['prepared']=packed
+                with self.lock:
+                    self.ready=raw,pose,ticket,crop
+                    self.building=None
+        except (OSError,ValueError,KeyError,TimeoutError,EOFError,RuntimeError) as exc:
+            print('Follow grid prefetch unavailable',type(exc).__name__,flush=True)
+        finally:
+            if proc is not None:
+                if proc.poll() is None:proc.kill()
+                proc.wait()
+                proc.stdin.close()
+                proc.stdout.close()
 
 
 def _source_cells(raw, size):

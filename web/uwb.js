@@ -46,10 +46,11 @@
     const avg=sum/count;
     // Preserve recent proximity evidence even if its USB port goes away,
     // a block counter resets, or the other antenna reports first.
-    let near=Infinity;
+    let near=Infinity, lowCount=0, lowAt=null;
     for (const [t,,,cm] of ordered) {
       if (last.t-t>=380) break;
       if (valid(cm)) near=Math.min(near,cm);
+      if (valid(cm) && floor(cm)<.95) { lowAt=t; lowCount++; }
     }
     for (const round of data) {
       const values=[...round.values.values()];
@@ -73,7 +74,41 @@
     const uncertaintyM=median(data.map(q=>Math.abs(q.r+q.dt*radialMps-origin)+q.spread));
     const link=packet.link_generation??packet.online.slice().sort().join(',');
     const transition=Math.max(-Infinity,...Object.values(packet.link_since || {}));
+    // Keep the raw minimum intact. A separate recovery signal requires a
+    // single marginal low, followed by independent, tightly paired rounds
+    // from both live receivers. A repeated low or reconnect cancels it.
+    let recovered=false;
+    if (lowCount===1 && age<=55 && lowAt>=transition && last.t-lowAt>=100 &&
+        floor(near)>=.95-spacing/100 && packet.online.length===2) {
+      const roundsAfter=new Map();
+      let clear=true;
+      for (const [t,id,b,cm] of ordered) {
+        if (t<=lowAt) break;
+        if (!packet.online.includes(id) || !valid(cm) || floor(cm)<.95+spacing/200) {
+          clear=false; break;
+        }
+        const pair=roundsAfter.get(b) || new Map();
+        if (!pair.has(id)) pair.set(id,[t,cm]);
+        roundsAfter.set(b,pair);
+      }
+      let count=0, newest, prev;
+      for (const [b,pair] of roundsAfter) {
+        if (pair.size===1 && b===last.block) continue;
+        if (pair.size!==2) break;
+        const [[a,x],[c,y]]=[...pair.values()];
+        const time=Math.max(a,c);
+        if (Math.abs(a-c)>20 || Math.abs(x-y)>spacing+2 ||
+            (prev && (prev.block!==b+1 || prev.time<=time || prev.time-time>55))) break;
+        newest??=time;
+        prev={time,block:b};
+        if (++count>=4 && newest-time>=70) {
+          recovered=clear && last.t-newest<=35;
+          break;
+        }
+      }
+    }
     return {meters:floor(avg), slant:avg/100, height, latest:last.r, near:floor(near), age,
+            lowAt, recovered,
             estimateMeters, radialMps, uncertaintyM, spreadM:last.spread, source:last.values.size,
             link, awaitingSample:last.t<transition, at:now-age, sampleAt:last.t,
             block:last.block, epoch:packet.epoch, spacing};

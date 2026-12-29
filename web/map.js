@@ -4573,7 +4573,7 @@ async function getPeopleMap(signal, feed, layout, requireTag=false, localPreview
   feed.pending=null;
   const retry=queued && (!feed.authoritative || feed.camera) && queued.ticket===head.mapping.reset?.ticket &&
     routePacketAge(queued.boxes.poseMs)<205 && queued.frame>(feed.lastFrame||0);
-  let {frame, boxes, reid} = (retry ? queued : feed.camera) || {};
+  let {frame, boxes, reid, periodMs} = (retry ? queued : feed.camera) || {};
   // Allow the stream one normal delivery interval, then request a
   // fresh detection while there is still time before the motion deadline.
   const tracking = requireTag && !localPreview && window.personFollow?.active();
@@ -4611,8 +4611,10 @@ async function getPeopleMap(signal, feed, layout, requireTag=false, localPreview
   const latest = feed.history.at(-1);
   if (!latest || latest.mapping?.reset?.ticket !== head.mapping.reset?.ticket ||
       latest.mapping?.reset?.pending || blocked()) return {state:'unlocalized'};
-  // The detector receives the most recent frame from a 15Hz source.
-  const when = stamp-33;
+  // JPEG arrival is a receipt timestamp. Estimate mid-exposure from the
+  // measured capture cadence, independent of the inference and UI rates.
+  const period=Number.isFinite(periodMs) && periodMs>=20 && periodMs<=80 ? periodMs : 67;
+  const offset=Math.floor(period/2), when=stamp-offset;
   const t = feed.history.reduce((best,cur) =>
     Math.abs(cur.mapping.pose_stamp_ms-when) < Math.abs(best.mapping.pose_stamp_ms-when) ? cur : best);
   let m = t.mapping;
@@ -4630,22 +4632,34 @@ async function getPeopleMap(signal, feed, layout, requireTag=false, localPreview
   if (m.pose_stamp_ms < when-poseTolerance && when-m.pose_stamp_ms < 300 && routePacketAge(stamp)<205) {
     // A request-only client would otherwise fetch a newer frame each retry
     // and chase a consistently late pose forever.
-    feed.pending={frame,boxes,reid,ticket:latest.mapping.reset?.ticket};
+    feed.pending={frame,boxes,reid,periodMs,ticket:latest.mapping.reset?.ticket};
     return {state:'unchanged'};
   }
   // Interpolate only between two timely poses on the same continuous map.
   // Keep the true input timestamps for expiry and turn verification.
   const before=feed.history.findLast(s=>s.mapping.pose_stamp_ms<=when)?.mapping;
   const after=feed.history.find(s=>s.mapping.pose_stamp_ms>=when)?.mapping;
-  let oldest = Math.min(m?.pose_stamp_ms,stamp-67);
+  let oldest = Math.min(m?.pose_stamp_ms,stamp-period);
   if (before?.pose && after?.pose && before.pose_stamp_ms<after.pose_stamp_ms &&
       before.wheels_online && after.wheels_online && before.reset?.ticket===after.reset?.ticket &&
       !before.reset?.pending && !after.reset?.pending &&
       when-before.pose_stamp_ms<=poseTolerance && after.pose_stamp_ms-when<=poseTolerance &&
       distance(before.pose,after.pose)<.30 && Math.abs(angleDiff(after.pose[2],before.pose[2]))<.35) {
     const k=(when-before.pose_stamp_ms)/(after.pose_stamp_ms-before.pose_stamp_ms);
-    const a=before.pose,b=after.pose;
-    m={...m,pose:[a[0]+k*(b[0]-a[0]),a[1]+k*(b[1]-a[1]),a[2]+k*angleDiff(b[2],a[2])]};
+    const interpolate=(a,b)=>[a[0]+k*(b[0]-a[0]),a[1]+k*(b[1]-a[1]),a[2]+k*angleDiff(b[2],a[2])];
+    let projected=interpolate(before.pose,after.pose);
+    // Do not interpolate a SLAM correction as if it were wheel motion.
+    if (tracking && [before,after,latest.mapping].every(row=>row.odom_stamp_ms===row.pose_stamp_ms &&
+        row.odom_pose?.length===3 && row.odom_pose.every(Number.isFinite)) &&
+        after.pose_stamp_ms-before.pose_stamp_ms<=110 && latest.mapping.pose_stamp_ms>=after.pose_stamp_ms &&
+        distance(before.odom_pose,after.odom_pose)<.11 &&
+        Math.abs(angleDiff(before.odom_pose[2],after.odom_pose[2]))<.35) {
+      const rewound=transportPose(latest.mapping.pose,latest.mapping.odom_pose,
+        interpolate(before.odom_pose,after.odom_pose));
+      if (distance(rewound,projected)<=.06 && Math.abs(angleDiff(rewound[2],projected[2]))<=.06)
+        projected=rewound;
+    }
+    m={...m,pose:projected};
     oldest=Math.min(oldest,before.pose_stamp_ms);
   }
   const age = routePacketAge(oldest);
@@ -4697,12 +4711,16 @@ async function getPeopleMap(signal, feed, layout, requireTag=false, localPreview
       return {state:range?'ambiguous':'uwb',detail:range?detected+' competing boxes':'no tag'};
     }
     const point=tagPersonPoint(boxes,m.pose,range);
+    if (point) point.exposureOffsetMs=offset;
     if (point && tracking && feed.identities?.wearer?.stamp===stamp) {
       point.trackId=feed.identities.wearer.id;
       if (feed.identities.wearer.verified) point.identityVerified=true;
     }
     if (point && tracking && Number.isFinite(range.estimateMeters)) {
-      const age=Math.max(0,Math.min(.30,routePacketAge(when)/1000));
+      // The range predictor extrapolates only its first 150 ms. Match the
+      // estimate's actual reference time to the camera clock.
+      const lag=Math.max(0,range.age-150);
+      const age=Math.max(-.15,Math.min(.30,(routePacketAge(when)-lag)/1000));
       const captured=Math.max(0,range.estimateMeters-(range.radialMps||0)*age);
       const aligned=tagPersonPoint(boxes,m.pose,{...range,meters:captured});
       // Filter the aiming point, but preserve the unfiltered capture
@@ -4770,7 +4788,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     const rate=Math.min(rateLimit,Math.max(0,direction*speedRate)+16*dt);
     return lastSpeed+direction*Math.min(Math.abs(delta),rate*dt);
   }
-  let bearingRate=0, motionHold=null, lastRange=null;
+  let bearingRate=0, motionHold=null, lastRange=null, tagBrake=null, pivotReceipt=null;
   const hasBearing=p=>p?.uwb && Number.isFinite(p.imageX) && Number.isFinite(p.imageYaw);
   const freshRange=(r,t)=>r && [r.age,r.at,r.meters,r.near,r.latest].every(Number.isFinite) &&
     !r.awaitingSample && r.age>=0 && r.age<380 && t-r.at<380 && r.at<=t+1;
@@ -4783,7 +4801,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
   function predictedTarget() {
     if (!hasBearing(target)) return target;
     const age=observationAge(), radio=target.uwb;
-    const dt=Math.min(.15,(age+33)/1000);
+    const dt=Math.min(.15,(age+(target.exposureOffsetMs??33))/1000);
     const lead=Math.max(-.20,Math.min(.20,bearingRate*dt));
     const dx=target.x-lastPose[0], dy=target.y-lastPose[1];
     const bearing=Math.atan2(dy,dx)+lead;
@@ -4804,6 +4822,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
   }
   function dispatch(v,w,at,until) {
     route.confirmFollowOutput(v,w,at,until);
+    pivotReceipt=!v && w && until>now() ? {w,at,until} : null;
     if ((v || w) && until>now()) {
       if (v!==lastSpeed) speedRate=0;
       lastSpeed=v;
@@ -4850,7 +4869,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     holdingDistance = awaitingCamera = false;
     forward = dropout = gap = intent = sensorHold = null;
     vx = vy = bearingRate = 0;
-    motionHold=lastRange=null;
+    motionHold=lastRange=tagBrake=pivotReceipt=null;
     target = segment = null;
     locked = false;
     reason = message;
@@ -4864,7 +4883,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
       throw new Error('Park and arm web controls');
     level = data.drive.level;
     route.beginFollowSession();
-    motionHold=lastRange=null;
+    motionHold=lastRange=tagBrake=pivotReceipt=null;
     bearingRate=0;
     target = segment = null;
     ticket = m.reset?.ticket;
@@ -4924,8 +4943,20 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
   }
   // Bridge a brief missing detection inside the last approved approach.
   // No new target, timestamp, or steering command comes from a missed frame.
-  function coast() {
+  function coast(emptyStamp) {
     const t = now();
+    // Only a single explicit empty exposure can bridge an acknowledged
+    // in-place turn. An ambiguous identity, a stalled camera or another
+    // miss must brake. Nothing here refreshes the observation or lease.
+    if (readRange && active && locked && !gap && !motionHold && !sensorHold && !dropout &&
+        target?.identityVerified && target.trackId!=null && emptyStamp>lastSeen &&
+        emptyStamp-lastSeen<=70 && observationAge()<100 && pivotReceipt?.until>t &&
+        lastMode==='pivot' && !lastSpeed && lastSteer && !intent?.advance &&
+        segment && waitingGrid===null && route.status().maneuver==='track') {
+      dropout={pivot:true,start:t,pose:lastPose.slice(),id:gridId,steer:lastSteer,
+        until:Math.min(deadline,pivotReceipt.until,t+70,t+150-observationAge())};
+      return;
+    }
     // A deliberate standstill has no forward command to coast. Stay at
     // zero and retain the confirmed association until its original expiry.
     if (active && locked && gap?.parked && t<gap.parkedUntil && !sensorHold &&
@@ -4979,7 +5010,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
         return miss('ambiguous');
     }
     boxCount ??= raw.length;
-    if (!points.length && !raw.length && !boxCount) return coast();
+    if (!points.length && !raw.length && !boxCount) return coast(stamp);
     const dist = trackDistance;
     const dt = (stamp-lastSeen)/1000;
     let p;
@@ -5178,8 +5209,17 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     const liveRange=readRange?.();
     lastRange=liveRange;
     if (readRange && !freshRange(liveRange,t)) return inhibit('Paused · no fresh tag reading');
-    if (readRange && (liveRange.near<.95 || liveRange.latest<.95))
-      return inhibit('Paused · tag too close');
+    if (readRange && (liveRange.near<.95 || liveRange.latest<.95)) {
+      // An isolated borderline return always brakes first. Recovery needs
+      // fresh camera confirmation of this same wearer after the brake and
+      // several new paired radio blocks. Revoke any earlier planner grant.
+      if (!tagBrake || tagBrake.hit!==liveRange.lowAt || !sameRangeSource(tagBrake.range,liveRange))
+        tagBrake={hit:liveRange.lowAt,range:liveRange,wall:clock,id:target?.trackId};
+      if (!liveRange.recovered || liveRange.latest<.95 || liveRange.meters<.95 ||
+          !target?.identityVerified || tagBrake.id==null || tagBrake.id!==target.trackId ||
+          lastSeen<=tagBrake.wall || observationAge()>=125 || gap || dropout || !locked)
+        return inhibit('Paused · tag too close');
+    } else tagBrake=null;
     if (motionHold) {
       // A healthy radio does not release a brake. Report what is actually
       // missing now while waiting for a fresh, verified camera match.
@@ -5249,6 +5289,25 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     const observedAngle=angleDiff(Math.atan2(dy,dx),lastPose[2]);
     const approach = approachEnvelope(observedAngle,floorAngle,observedError,error,r);
     const allowApproach = approach.allowed;
+    if (dropout?.pivot) {
+      const receipt=pivotReceipt, prior=dropout.steer;
+      if (t<dropout.until && receipt?.until>t && receipt.w*prior>0 && gridId===dropout.id &&
+          !intent.advance && angleDiff(cameraAim(target),lastPose[2])*prior<0 &&
+          aim===intent.aim && aim*prior<0 && Math.abs(error)>.075 && liveRange.age<=100 &&
+          clock-Math.min(m.pose_stamp_ms,d.rpm_stamp_ms,scan.stamp*1000)<=170 &&
+          Math.abs(d.rpm[0]+d.rpm[1])<=2 && (d.rpm[0]-d.rpm[1])*prior>0 &&
+          distance(dropout.pose,lastPose)<.01) {
+        const motion=route.command({...intent,error,observedError,advance:0,allowApproach:false});
+        const state=route.status();
+        if (!state.running) return stop(state.reason);
+        if (state.maneuver==='track' && motion?.[0]===0 && motion[1]*prior>0) {
+          reason='Following · last bearing';
+          const cap=Math.abs(prior)*Math.max(0,.85-(t-dropout.start)/100);
+          return [0,Math.sign(prior)*Math.min(cap,Math.abs(receipt.w),Math.abs(motion[1]))];
+        }
+      }
+      return inhibit('Paused · waiting for camera');
+    }
     if (dropout) {
       // Never start, turn, extend the endpoint or bypass a clearance check
       // based on a missing detection. Reuse the last good command timestamp.
@@ -5404,5 +5463,6 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
         now()<deadline && (!readRange || freshRange(lastRange??target.uwb,now()))),
       motionBlocked:!!(motionHold || gap || sensorHold || waitingGrid!==null),
       readyAfterGrid:active && waitingGrid===null && heldForGrid && !sensorHold && !gap,
-      stamp:lastSeen, deadline, segment, paused:Boolean(motionHold || gap || sensorHold)})};
+      stamp:lastSeen, deadline:dropout?.pivot ? dropout.until : deadline,
+      segment, paused:Boolean(motionHold || gap || sensorHold)})};
 }

@@ -1,7 +1,7 @@
 'use strict';
 // This worker is a pure decision function over private, timestamped snapshots.
 // The supervisor owns drive authorization and independently expires all outputs.
-const {inflateSync}=require('node:zlib');
+const {inflateSync,deflateSync}=require('node:zlib');
 const {createPersonFollower,createWaypointPlanner,getPeopleMap,gridFromPixels}=require('./web/map.js');
 const {trackingRange,createRangeSmoother}=require('./web/uwb.js');
 const reds=Uint8Array.from({length:256},(_,a)=>a>100?18:Math.round(177-1.37*a));
@@ -171,6 +171,21 @@ function unpackGrid(grid) {
      !grid.source_size.every(n=>Number.isInteger(n)&&n>0&&n<=4096)||
      grid.source_size[0]*grid.source_size[1]>12_582_912||
      grid.stride!==Math.ceil(Math.max(...grid.source_size)/640))) throw Error('Invalid map stride');
+  if (grid.prepared!==undefined) {
+    // The independent cache worker runs the same native-pixel checks.
+    // Only unpack its small typed arrays here. Rebuild nothing on this tick.
+    const stride=grid.stride,width=Math.floor(w/stride),height=Math.floor(h/stride);
+    const n=width*height,hasSingle=r===.01 && stride>1, size=n*(hasSingle?4:3);
+    if (!Number.isSafeInteger(n) || n<=0 || n>640*640 || cells!==undefined ||
+        grid.prepared.id!==grid.id || grid.prepared.offset?.[0]!==grid.crop_offset[0] ||
+        grid.prepared.offset?.[1]!==grid.crop_offset[1]) throw Error('Invalid prepared grid');
+    const packed=inflateSync(Buffer.from(grid.prepared.bytes,'base64'),{maxOutputLength:size});
+    if (packed.length!==size) throw Error('Incomplete prepared grid');
+    const view=new Uint8Array(packed);
+    return {id:grid.id,width,height,step:r*stride,origin,detail:r===.01 && stride<=4?stride:1,
+      unknown:new Uint16Array(view.buffer,0,n),free:view.subarray(2*n,3*n),
+      single:hasSingle?view.subarray(3*n):null};
+  }
   const raw=inflateSync(Buffer.from(cells,'base64'),{maxOutputLength:w*h});
   if(raw.length!==w*h) throw Error('Incomplete grid');
   // Match dashboard.map_image red channel, including unknown cells and row order.
@@ -179,6 +194,13 @@ function unpackGrid(grid) {
     pixels[(h-1-y)*w+x]=reds[raw[y*w+x]];
   }
   return gridFromPixels(pixels,w,h,grid,1,grid.stride);
+}
+
+function prepareWindow(grid) {
+  if (!grid.stride || grid.prepared || !grid.crop_offset) throw Error('Expected native window');
+  const g=unpackGrid(grid);
+  const bytes=Buffer.concat([Buffer.from(g.unknown.buffer),g.free,...(g.single?[g.single]:[])]);
+  return {id:grid.id,offset:grid.crop_offset,bytes:deflateSync(bytes,{level:1}).toString('base64')};
 }
 
 function makeRunner({supervised=false}={}) {
@@ -280,7 +302,7 @@ function makeRunner({supervised=false}={}) {
     if(c && Array.isArray(c.boxes) && c.stamp>gate && c.stamp<=wall+10 && c.frame>(feed.lastFrame||0)) {
       const boxes=c.boxes;
       boxes.poseMs=c.stamp;boxes.legs=[];
-      feed.camera={frame:c.frame,boxes,reid:c.reid};
+      feed.camera={frame:c.frame,boxes,reid:c.reid,periodMs:c.periodMs};
     }
     const result=await getPeopleMap({aborted:false},feed,p.layout,true);
     const {state,points,stamp,oldest,raw,boxCount,detail}=result;
@@ -338,19 +360,24 @@ function makeRunner({supervised=false}={}) {
       positionMeters:current?.positionMeters,positionMps:current?.positionMps,
       rangeUncertainty:current?.uncertaintyM,rangeJump:current?.jumpM,approachScale:current?.approachScale,
       near:current?.near,range:current?.estimateMeters??current?.meters,rate:current?.radialMps,
+      cameraPeriodMs:feed.camera?.periodMs,rangeRecovered:!!current?.recovered,
       paused:s.paused,blocked:s.motionBlocked||/blocked|waiting for turning|checking path/i.test(s.reason)};
   };
 }
-module.exports={makeRunner,unpackGrid};
+module.exports={makeRunner,unpackGrid,prepareWindow};
 if(require.main===module) {
   console.info=console.error;
   (async()=>{
     // The Pi supervisor requests the ready handshake and sends receipts.
     // Standalone deterministic replays may supply observations only.
-    const step=makeRunner({supervised:process.argv.includes('--ready')});
+    const step=process.argv.includes('--prepare-grid') ? null : makeRunner({supervised:process.argv.includes('--ready')});
     if (process.argv.includes('--ready')) process.stdout.write('{"ready":true}\n');
     for await(const line of require('node:readline').createInterface({input:process.stdin,terminal:false})) {
       const p=JSON.parse(line);
+      if (!step) {
+        process.stdout.write(JSON.stringify(prepareWindow(p))+'\n');
+        continue;
+      }
       const out=await step(p);
       process.stdout.write(JSON.stringify({...out,seq:p.seq})+'\n');
       if(!out.active)break;

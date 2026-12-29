@@ -48,7 +48,7 @@ from person_detector import People
 from uwb import Ranges
 from perception import Inputs
 from follow_service import FollowService, BearingFeed
-from follow_grid import crop_grid, clear_pivot
+from follow_grid import crop_grid, clear_pivot, FollowWindows
 from floor_occupancy import LiveFloor
 from floor_updates import Edits
 from floor_revision import revise_floor, enqueue_frame
@@ -838,32 +838,47 @@ def follow_interlock():
 def camera_source():
     with lock:
         frame,jpeg = sample('camera',.22)
-        return frame,jpeg,camera_times.get(frame)
+        times = tuple(camera_times.values())[-10:]
+        stamp = camera_times.get(frame)
+    # Use raw camera arrivals, independent of inference rate and browser FPS.
+    periods = sorted(b-a for a,b in zip(times,times[1:]) if 20<=b-a<=80)
+    period = periods[len(periods)//2] if len(periods)>=4 else None
+    return frame,jpeg,stamp,period
 
 _follow_window = threading.local()
+
+def follow_crop(raw,pose,ticket):
+    windows=(follow.session or {}).get('windows')
+    if windows:
+        windows.offer(raw,pose,ticket)
+        return windows.window(raw,pose,ticket)
+    return crop_grid(raw,pose)
 
 def follow_snapshot(previous):
     # Read the working occupancy cells at the same revision as the pose.
     # Neither rendering nor a browser map transfer is required.
-    with lock:
-        sensors = telemetry()
-        revision = sensors['mapping']['id']
-        _, raw = sample('follow_grid', math.inf)
+    sensors,raw = telemetry(follow_capture=True)
+    revision = sensors['mapping']['id']
     pose = sensors['mapping']['pose']
+    ticket = sensors['mapping']['reset']['ticket']
     grid = None
     window = getattr(_follow_window, 'last', None)
     if (raw and raw['id']==revision and pose and
             (previous!=revision or window is None or window[0]!=revision or
              math.dist(pose[:2],window[1]) >= window[2])):
-        grid = crop_grid(raw,pose)
+        grid = follow_crop(raw,pose,ticket)
         _follow_window.last = (revision,grid['crop_center'],grid['crop_radius'])
-    radio = inputs.radio()
+    elif raw and raw['id']==revision and pose and (windows:=(follow.session or {}).get('windows')):
+        windows.offer(raw,pose,ticket)
+    # Both readings must belong to the same private perception packet.
+    observation = inputs.observation()
+    radio,bearing = inputs.follow_pair(observation)
     # No operator credentials go into the planner or its diagnostic events.
     drive = sensors['drive']
     if drive:
         sensors['drive'] = {k:drive.get(k) for k in ('armed','online','level','fault','estop',
             'rpm','rpm_stamp_ms','rpm_sample_id')}
-    return dict(sensors=sensors,layout=robot_geometry,radio=radio,grid=grid)
+    return dict(sensors=sensors,layout=robot_geometry,radio=radio,grid=grid,_bearing=bearing)
 
 def latest_follow_grid(snapshot):
     # A bulk-only revision can arrive between snapshot and motor dispatch.
@@ -879,7 +894,7 @@ def latest_follow_grid(snapshot):
                 or pose.get('pose')!=m['pose'] or sample('lidar')[0]!=snapshot['lidar']['id']
                 or map_reset['ticket']!=m['reset']['ticket'] or map_reset['pending']):
             return False
-    return crop_grid(raw,m['pose'])
+    return follow_crop(raw,m['pose'],m['reset']['ticket'])
 
 def send_follow(command, revision, ticket):
     # Never renew a grant covering an old map after a grid update.
@@ -891,7 +906,7 @@ def send_follow(command, revision, ticket):
 
 bearings = BearingFeed(camera_source, people)
 follow = FollowService(ROOT, drive_lock, botdrive, send_follow, follow_snapshot, follow_interlock, inputs,
-                       latest_grid=latest_follow_grid)
+                       latest_grid=latest_follow_grid,windows=FollowWindows)
 
 def forward_motion(data, route_token=None, *, voice_ack=False, spin=False, following=False):
     global last_web_motion
@@ -990,7 +1005,11 @@ def publish_grid(pair):
     # Both versions are exchanged together under the existing sensor lock.
     tile,grid = pair
     revision = record('map', tile)
-    record('follow_grid',dict(grid,id=revision))
+    raw=dict(grid,id=revision)
+    record('follow_grid',raw)
+    windows=(follow.session or {}).get('windows')
+    if windows and not map_reset['pending']:
+        windows.offer(raw,(sample('map_pose',.45)[1] or {}).get('pose'),map_reset['ticket'])
 
 def floor_trusted():
     status = map_library.position_status or {}
@@ -1002,7 +1021,7 @@ def floor_trusted():
     return (not map_library.blocked and not status.get('drift') and
             status.get('state') not in ('disagree','unavailable') and not status.get('ambiguous'))
 
-def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=False):
+def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=False, follow_capture=False):
     global trajectory_until
     if viewer or compact:
         trajectory_until = time.monotonic()+4.
@@ -1111,7 +1130,7 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
                 0 < frame.get('scanId', 0) <= lidar_id and
                 -20 <= clock_ms - frame.get('stampMs', 0) <= 400):
             navigation = frame
-    return {
+    packet = {
         **({'navigation': navigation} if navigation else {}),
         'camera': {'id': camera_id},
         'lidar': lidar_data,
@@ -1125,6 +1144,9 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
         'mapping': {'id': map_id, 'trajectory_id': 0 if reset['pending'] else trajectory_id,
                     'reset': reset, 'floor': floor, **(pose or {'pose': None, 'wheels_online': False})},
     }
+    # The internal Follow caller needs the grid from this exact view. Keep
+    # it separate from the serializable telemetry and release the lock early.
+    return (packet,latest('follow_grid',math.inf)[1]) if follow_capture else packet
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"

@@ -7,6 +7,26 @@ import dashboard as d
 
 
 class CameraDelivery(unittest.TestCase):
+    def test_follow_capture_pairs_inputs_and_keeps_grid_private(self):
+        raw={'id':23}
+        sample={'map':(23,1,{}),'follow_grid':(24,1,raw)}
+        obs=dict(radio={'rows':[]},camera={'frame':7},reason='ready')
+        with patch.object(d,'samples',sample), patch.object(d.inputs,'observation',return_value=obs) as read:
+            packet,grid=d.telemetry(follow_capture=True)
+            self.assertIs(grid,raw)
+            self.assertEqual(packet['mapping']['id'],grid['id'])
+            self.assertNotIn('follow_grid',d.telemetry())
+            snapshot=d.follow_snapshot(None)
+            self.assertEqual(snapshot['_bearing'],(obs['camera'],'ready'))
+            self.assertEqual(snapshot['radio']['rows'],[])
+            read.assert_called_once()
+
+    def test_raw_cadence_uses_camera_arrivals_despite_an_isolated_gap(self):
+        for period in (33,50,67):
+            stamps={i:10000+i*period+(period if i>=5 else 0) for i in range(1,11)}
+            with patch.object(d,'camera_times',stamps), patch.object(d,'sample',return_value=(10,b'jpeg')):
+                self.assertEqual(d.camera_source(),(10,b'jpeg',stamps[10],period))
+
     def test_jpeg_output_does_not_mutate_detector_input(self):
         image = Image.effect_noise((1280,720), 40).convert('RGB')
         b = BytesIO()

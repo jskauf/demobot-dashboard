@@ -67,11 +67,14 @@ class Inputs:
         return (result['camera'], result['reason']) if result else (None, 'unavailable')
 
     def radio(self):
-        result = self.observation()
+        return self.follow_pair(self.observation())[0]
+
+    @staticmethod
+    def follow_pair(result):
         if result:
             # Measure age at consumption, retaining every original row time.
-            return dict(result['radio'], now=now_ms())
-        return dict(epoch='', now=now_ms(), link_generation=0, link_since={}, online=[], rows=[])
+            return dict(result['radio'], now=now_ms()), (result['camera'],result['reason'])
+        return dict(epoch='', now=now_ms(), link_generation=0, link_since={}, online=[], rows=[]), (None,'unavailable')
 
     def exchange(self, sock, drive):
         with self.lock:

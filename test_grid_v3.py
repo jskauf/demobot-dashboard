@@ -7,6 +7,8 @@ from pathlib import Path
 import random
 import shutil
 import subprocess
+import threading
+import time
 import unittest
 import zlib
 
@@ -37,6 +39,29 @@ def decoded(g):
 
 
 class CropTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'Node required')
+    def test_background_window_expires_on_reset_replacement_and_travel(self):
+        from follow_service import FollowService
+        cache=module.FollowWindows()
+        closed=threading.Event()
+        thread=threading.Thread(target=cache.run,args=(ROOT,shutil.which('node'),closed,FollowService._exchange))
+        thread.start()
+        try:
+            g=grid(700,701)
+            p=position(g,350,350)
+            cache.offer(g,p,4)
+            deadline=time.monotonic()+2
+            while cache.ready is None and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertIn('prepared',cache.window(g,p,4))
+            self.assertIn('cells',cache.window(g,p,5))
+            self.assertIn('cells',cache.window(dict(g),p,4))
+            self.assertIn('cells',cache.window(g,position(g,410,350),4))
+        finally:
+            closed.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+
     def test_native_pivot_includes_tangent_cells_and_unknowns(self):
         for yaw in (0,1.13,-.72):
             g=grid(200,190,yaw)
@@ -123,12 +148,17 @@ class CropTests(unittest.TestCase):
 NODE_PARITY = r"""
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
-const {unpackGrid} = require('./follow_runner.js');
+const {unpackGrid,prepareWindow} = require('./follow_runner.js');
 const {createWaypointPlanner} = require('./web/map.js');
 const layout = require('./geometry.json');
 const fixtures=JSON.parse(fs.readFileSync(0,'utf8'));
 for (const {source,local,pose,obstacles=[]} of fixtures) {
   const full = unpackGrid(source), crop = unpackGrid(local);
+  const cached={...local,prepared:prepareWindow(local)};
+  delete cached.cells;
+  assert.deepEqual(unpackGrid(cached),crop);
+  assert.throws(()=>unpackGrid({...cached,id:local.id+1}));
+  assert.throws(()=>unpackGrid({...cached,prepared:{...cached.prepared,bytes:'eA=='}}));
   assert.equal(crop.step,full.step);
   assert.equal(crop.detail,full.detail);
   const [x0,y0]=local.crop_offset, stride=local.stride;

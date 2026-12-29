@@ -4,6 +4,23 @@ const assert=require('node:assert/strict');
 const {getPeopleMap,createPersonFollower,createWaypointPlanner}=require('./web/map.js');
 const layout=require('./geometry.json');
 
+test('raw camera cadence selects the measured wheel pose in the corrected map frame',async()=>{
+  global.window={savedMaps:{navigationBlocked:false},personFollow:{active:()=>true,fastTurn:()=>false},
+    botboxUwb:{read:()=>({meters:2,age:15,estimateMeters:2,radialMps:1})}};
+  global.routePacketAge=stamp=>10100-stamp;
+  for(const periodMs of [33,50,67]){
+    const sample=(stamp,angle,shift)=>({drive:{level:1,rpm:[-5,5]},mapping:{id:1,pose:[0,0,angle+shift],
+      odom_pose:[0,0,angle],wheels_online:true,pose_stamp_ms:stamp,odom_stamp_ms:stamp,reset:{ticket:1}}});
+    const feed={authoritative:true,history:[sample(10000,0,0),sample(10050,.03,.04),sample(10075,.045,.04)],
+      camera:{frame:1,periodMs,boxes:Object.assign([[.38,.05,.62,.96,.95]],{poseMs:10060})}};
+    const result=await getPeopleMap({aborted:false},feed,layout,true);
+    const point=result.raw[0], offset=Math.floor(periodMs/2);
+    assert(Math.abs(point.imageYaw-(.04+.0006*(60-offset)))<1e-8);
+    assert(Math.abs(point.captureRange-(2-(40+offset)/1000))<1e-8);
+    assert.equal(result.stamp,10060);
+  }
+});
+
 // The same camera -> association -> Follow -> clearance path as the runner,
 // with independent synthetic clocks and no camera or drive connection.
 function setup(){
