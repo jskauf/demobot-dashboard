@@ -32,7 +32,11 @@ class Framing(unittest.TestCase):
     def test_coalesced_requests(self):
         self.a.sendall(packet(b'')+packet(b'next'))
         self.assertEqual(self.read(),({'op':'snapshot'},b''))
+        self.assertLessEqual(self.reader.wait_us,self.reader.first_us)
+        buffered = bool(self.reader.pending)
         self.assertEqual(self.read(),({'op':'snapshot'},b'next'))
+        if buffered:
+            self.assertIsNone(self.reader.wait_us)
 
     def test_fragmented_request(self):
         payload=b'x'*24000

@@ -117,15 +117,18 @@ class FramedReader:
     def __init__(self):
         self.pending = b''
         self.first_us = 0
+        self.wait_us = None
 
     def read(self, sock, deadline, ceiling):
         packet = self.pending
         self.pending = b''
+        self.wait_us = None
         if not packet:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError('IPC deadline exceeded')
             sock.settimeout(left)
+            self.wait_us = time.monotonic_ns() // 1000
             packet = sock.recv(16384)
             if not packet:
                 raise EOFError
@@ -201,7 +204,8 @@ class Channel(socketserver.BaseRequestHandler):
                     # Local timestamps only. No user- or client-supplied
                     # timing data participates in authorization or expiry.
                     profile.active = False
-                    response = dict(response, first_us=reader.first_us, received_us=received//1000,
+                    response = dict(response, wait_us=reader.wait_us, first_us=reader.first_us,
+                                    received_us=received//1000,
                                     sample_lock_us=profile.lock_ns//1000,
                                     handler_cpu_us=(time.thread_time_ns()-start_cpu)//1000,
                                     ready_us=time.monotonic_ns()//1000)

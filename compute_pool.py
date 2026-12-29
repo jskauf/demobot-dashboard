@@ -35,11 +35,16 @@ if __name__ == '__main__':
 
 
 def prefer_control_core(tid=0):
-    """Bind only the specified control thread, never the planner or its process group."""
+    """Give both control endpoints the same pair of eligible CPUs on Linux.
+
+    Keep the core excluded from bulk work, plus one alternative. A waking
+    receiver can run while the sender is still returning from write(). Apply
+    only to the specified thread and never expand a restricted host mask.
+    """
     try:
-        cpus = set(os.sched_getaffinity(tid))
+        cpus = sorted(os.sched_getaffinity(tid))
         if len(cpus) >= 4:
-            os.sched_setaffinity(tid, {max(cpus)})
+            os.sched_setaffinity(tid, set(cpus[-2:]))
             return True
     except (AttributeError, OSError):
         pass

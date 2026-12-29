@@ -7,6 +7,16 @@ const net = require('node:net');
 // Subtract durations only. The two processes may use different epochs.
 const monoUs = () => Number(process.hrtime.bigint()/1000n);
 
+// Time spent executing the write on this thread, excluding descheduling.
+// Older runtimes still report wall time. Profiling must never fail a command.
+function threadUs() {
+  if (typeof process.threadCpuUsage !== 'function') return undefined;
+  try {
+    const {user,system}=process.threadCpuUsage();
+    return user+system;
+  } catch { return undefined; }
+}
+
 function scanKey(packet) {
   const s=packet?.lidar, reset=packet?.mapping?.reset;
   if (reset?.pending!==false || !Number.isSafeInteger(reset.ticket) || reset.ticket<0 ||
@@ -165,6 +175,7 @@ class RouteLink {
             }
           }
           if (stamps) {
+            stamps[op+'WaitUs']=header.wait_us;
             stamps[op+'FirstUs']=header.first_us;
             stamps[op+'HandlerCpuUs']=header.handler_cpu_us;
             stamps[op+'SampleLockUs']=header.sample_lock_us;
@@ -183,11 +194,16 @@ class RouteLink {
       if (!socket) conn.on('error', () => conn.destroy());
       conn.once('close', fail);
       conn.on('data', read);
+      const cpu=stamps && op==='command' ? threadUs() : undefined;
       if (stamps) stamps[op+'WriteUs']=monoUs();
       conn.write(request);
       // Time in the caller vs waiting for dispatch. Returning from write
       // only means queued locally, never delivery or motor acceptance.
       if (stamps) stamps[op+'WriteReturnUs']=monoUs();
+      if (cpu!==undefined) {
+        const elapsed=threadUs()-cpu;
+        if (Number.isFinite(elapsed) && elapsed>=0) stamps.commandWriteCpuUs=elapsed;
+      }
     });
   }
 }

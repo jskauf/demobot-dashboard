@@ -92,6 +92,7 @@ class LocalRunner(fixture.Startup):
         self.assertGreaterEqual(r['previousWorkUs'],0)
         self.assertGreaterEqual(r['skippedSlots'],0)
         for op in ('snapshot','command'):
+            self.assertLessEqual(r[op+'WaitUs'],r[op+'FirstUs'])
             self.assertLessEqual(r[op+'FirstUs'],r[op+'ReceivedUs'])
             self.assertGreaterEqual(r[op+'HandlerCpuUs'],0)
             self.assertEqual(r[op+'OutsideUs']+r[op+'ReadyUs']-r[op+'ReceivedUs'],

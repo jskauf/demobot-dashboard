@@ -321,8 +321,8 @@ class RouteService:
                 if first_report and self.control_path and data['running']:
                     first_report = False
                     if proc is self.proc and not self.cancelled and proc.poll() is None:
-                        # Both control endpoints alternate work and local I/O.
-                        # Pin only this already-started child main thread.
+                        # Let the sender and receiver run concurrently. Only
+                        # change this already-started child main thread.
                         prefer_control_core(proc.pid)
                         shorten_control_slice(proc.pid)
                 with self.lock:

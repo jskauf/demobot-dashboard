@@ -45,14 +45,14 @@ class BackgroundTests(TestCase):
             self.assertEqual(bus.channel_delay(),{})
             self.assertEqual(read.call_count,2)
 
-    def test_route_connection_uses_the_core_left_out_of_bulk_workers(self):
+    def test_control_endpoints_have_two_choices_in_the_existing_mask(self):
         with patch.object(pool.os,'sched_getaffinity',create=True,return_value={2,4,5,7}), \
              patch.object(pool.os,'sched_setaffinity',create=True) as setter:
             self.assertTrue(pool.prefer_control_core())
-            setter.assert_called_once_with(0,{7})
+            setter.assert_called_once_with(0,{5,7})
             setter.reset_mock()
             self.assertTrue(pool.prefer_control_core(112))
-            setter.assert_called_once_with(112,{7})
+            setter.assert_called_once_with(112,{5,7})
             setter.side_effect = OSError()
             self.assertFalse(pool.prefer_control_core())
         with patch.object(pool.os,'sched_getaffinity',create=True,return_value={1,2,3}), \
@@ -60,6 +60,15 @@ class BackgroundTests(TestCase):
             self.assertFalse(pool.prefer_control_core())
             setter.assert_not_called()
 
+
+    def test_control_and_bulk_share_one_cpu_on_a_four_core_pi(self):
+        with patch.object(pool.os,'sched_getaffinity',create=True,return_value={0,1,2,3}), \
+             patch.object(pool.os,'sched_setaffinity',create=True) as setter:
+            self.assertTrue(pool.limit_background())
+            setter.assert_called_once_with(0,{0,1,2})
+            setter.reset_mock()
+            self.assertTrue(pool.prefer_control_core())
+            setter.assert_called_once_with(0,{2,3})
 
 class ControlSliceTests(TestCase):
     def fake(self, runtime=2100000, policy=0, flags=0, denied=False):
