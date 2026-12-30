@@ -83,18 +83,18 @@ test('a subtle error never grants forward travel inside the holding distance',()
   const d=constrained();
   for(const a of [.02,.04,.05,.06,.065,.065]) assert.ok(d.tick(a)[0]>0,d.status().reason);
   for(const rpm of [[12,12],[0,0],[0,0],[0,0]]) {
-    assert.equal(d.tick(.065,{rpm,meters:1.4})[0],0);
+    assert.equal(d.tick(.065,{rpm,meters:1.1})[0],0);
   }
 });
 test('a straight correction keeps the moving hysteresis until the approach budget runs out',()=>{
   const d=constrained();
   for(const a of [.02,.04,.05,.06,.065,.065]) assert.ok(d.tick(a)[0]>0,d.status().reason);
-  // The remaining budget at 1.85 m is between the 17 cm continuation
+  // The remaining budget at 1.20 m is between the 17 cm continuation
   // threshold and the 32 cm needed to start a new approach.
-  for (const meters of [2.2,1.95,1.88,1.85]) {
+  for (const meters of [2.2,1.85,1.5,1.24,1.2]) {
     const [v,w]=d.tick(.065,{meters});
     assert.ok(v>0,d.status().reason);
     assert.equal(w,0);
   }
-  assert.equal(d.tick(.065,{meters:1.7})[0],0);
+  assert.equal(d.tick(.065,{meters:1.1})[0],0);
 });

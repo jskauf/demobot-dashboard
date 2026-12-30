@@ -7,7 +7,7 @@ const layout = require('./geometry.json');
 // Exercise the same synchronous planner and dispatch acknowledgements as the
 // Pi worker. Prescribe a relative image trajectory to isolate controller steps.
 // Wheel targets below are an idealized feedback model, not measured travel.
-function replay() {
+function replay(geometry=layout) {
   const planner = createWaypointPlanner();
   planner.prepare({id:1,width:400,height:400,step:.02,origin:[-4,-4,0],
     free:new Uint8Array(160000).fill(1)},true);
@@ -21,7 +21,7 @@ function replay() {
       lidar:{id:Math.floor(t/100),stamp:(Math.floor(t/100)*100-55)/1000,
         points:[...hits,...Array.from({length:50},(_,i)=>[i-25,4])]}};
   }
-  f.start(telemetry(),layout,1);
+  f.start(telemetry(),geometry,1);
   return function step(degrees,{frame=true,meters=2.65,near=meters,hits=[],ms=25}={}) {
     t+=ms;
     const step=ms*.001*2*Math.PI*layout.wheel_radius_m/60;
@@ -29,7 +29,7 @@ function replay() {
     pose=[pose[0]+travel*Math.cos(pose[2]),pose[1]+travel*Math.sin(pose[2]),
       pose[2]+(rpm[1]-rpm[0])*step/layout.wheel_track_m];
     range={at:t-10,age:10,height:80,spacing:13,epoch:'1',near,latest:meters,meters};
-    f.update(telemetry(hits),layout,1);
+    f.update(telemetry(hits),geometry,1);
     if (frame) {
       const x=.5-degrees*Math.PI/180*685/1280;
       const point=tagPersonPoint([[x-.07,0,x+.07,.99,.98]],pose,range);
@@ -42,7 +42,7 @@ function replay() {
     const wheels=[(v+.6*w)*40,(v-.6*w)*40];
     rpm=wheels.map(Math.round);
     f.dispatch(v,w,t,t+120);
-    return {v,w,wheels,state:f.status()};
+    return {v,w,wheels,state:f.status(),pose};
   };
 }
 
@@ -85,13 +85,35 @@ test('a moving curve stops immediately for a new obstacle or close tag',()=>{
 
 test('a gradual approach tapers into a hold without creeping forward',()=>{
   const step=replay();
+  const front=Math.max(...layout.footprint.map(p=>p[0]));
   let prior;
-  for(let ms=25;ms<=3400;ms+=25) {
-    const meters=2.7-1.12*Math.min(1,Math.max(0,(ms-650)/2600));
+  for(let ms=25;ms<=4700;ms+=25) {
+    const meters=2.7-1.65*Math.min(1,Math.max(0,(ms-650)/3900));
     const out=step(0,{meters,frame:ms%50===25});
     if(ms>650) assert.ok(40*Math.abs(out.v-prior.v)<2.5);
-    if(meters<1.75) assert.equal(out.v,0);
+    if(meters<front+1) assert.equal(out.v,0);
     prior=out;
   }
   assert.equal(prior.state.reason,'Holding distance');
+});
+
+for (const extension of [0,.08]) test('tagged Follow holds 1 m from the front and resumes at 1.15 m, extension '+extension,()=>{
+  const geometry={...layout,footprint:layout.footprint.map(([x,y])=>[x>0?x+extension:x,y])};
+  const front=Math.max(...geometry.footprint.map(p=>p[0]));
+  const step=replay(geometry);
+  // Close the loop on simulated wheel travel toward a stationary wearer.
+  let meters=2.6, out;
+  for(let i=0;i<800;i++) {
+    out=step(0,{meters,frame:i%2===0});
+    meters=2.6-out.pose[0];
+    if(out.state.reason==='Holding distance') break;
+  }
+  assert.equal(out.state.reason,'Holding distance');
+  assert.ok(Math.abs(meters-front-1)<.01,meters-front);
+  for (const gap of [1,1.05,1.14,1.10,1.149]) {
+    for(let i=0;i<6;i++) assert.equal(step(0,{meters:front+gap}).v,0);
+  }
+  for(let i=0;i<6;i++) out=step(0,{meters:front+1.16});
+  assert.ok(out.v>0);
+  assert.deepEqual(step(0,{meters:front+1.16,near:.949}).wheels,[0,0]);
 });

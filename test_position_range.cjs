@@ -147,7 +147,9 @@ test('the Follow dot smooths an outward step while the next inward report can st
     cells:deflateSync(Buffer.alloc(200*200)).toString('base64')};
   const step=makeRunner(), results=[];
   for(let i=0;i<17;i++){
-    const t=10000+i*50, b=Math.floor(i/4), cm=[240,240,450,155,100][b];
+    // 136 cm slant at 80 cm height projects to 1.10 m from the axle,
+    // inside the 1 m front gap but still outside the 95 cm radio brake.
+    const t=10000+i*50, b=Math.floor(i/4), cm=[240,240,450,136,100][b];
     const out=await step({seq:i+1,mono:t,enabled:true,generation:1,after:0,layout,spacing:13,height:80,
       grid:i===0?grid:null,
       radio:{epoch:'tag',link_generation:0,now:t,online:[1,2],rows:pair(t-15-50*(i%4),b,cm)},
@@ -160,7 +162,7 @@ test('the Follow dot smooths an outward step while the next inward report can st
   }
   assert.ok(results[7].v>0 && results[11].v>0);
   assert.ok(Math.abs(results[8].target.x-results[7].target.x)<.11);
-  assert.ok(results[12].positionMeters>2 && results[12].near<1.4);
+  assert.ok(results[12].positionMeters>2 && results[12].near>.95 && results[12].near<1.12);
   assert.deepEqual([results[12].v,results[12].w],[0,0]);
   assert.deepEqual([results[16].v,results[16].w],[0,0]);
   assert.match(results[16].reason,/too close/i);

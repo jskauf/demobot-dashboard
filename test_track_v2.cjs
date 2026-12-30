@@ -102,7 +102,7 @@ test('ambiguous detections need an unambiguous continuation before steering',()=
 test('50 ms control ticks ease both ways and always defer to an immediate proximity brake',()=>{
   const f=fixture(),profile=[];
   for(let i=0;i<13;i++) {
-    f.tick(50,i<9?2.8:2.06); f.detect(.5);
+    f.tick(50,i<9?2.8:1.4); f.detect(.5);
     const [v,w]=f.command();
     assert.equal(w,0);
     const previous=profile.at(-1)??0;
@@ -111,7 +111,7 @@ test('50 ms control ticks ease both ways and always defer to an immediate proxim
   }
   assert.equal(profile[8],.52);
   assert.ok(profile[8]>profile[9] && profile[9]>profile[10] && profile[10]>profile[11]);
-  f.tick(50,2.06,.82); f.detect(.5);
+  f.tick(50,1.4,.82); f.detect(.5);
   assert.deepEqual(f.command(),[0,0]);
 });
 

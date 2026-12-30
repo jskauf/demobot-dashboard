@@ -1063,6 +1063,11 @@ const followResponse = Object.freeze({
 });
 
 const followTurnMax = followResponse.turnRPM / (followResponse.mediumRPM * followResponse.turnGain);
+// Tagged Follow measures the horizontal gap from the front of the footprint
+// to the wearer's projected tag. The planner works in the axle frame and
+// holds once the remaining step falls below its minimum travel budget.
+const followGap = Object.freeze({front:1.00, hysteresis:.15, minStep:.17});
+const followStartStep = followGap.minStep + followGap.hysteresis;
 
 // Fade the forward component before the first approach boundary. The side
 // offset can be the binding constraint even at a small camera angle.
@@ -1083,7 +1088,7 @@ function blendSpeed(load, budget, aim) {
   // Use the existing start/continue hysteresis band to ease into a hold.
   // Keep the last straight crawl measurable by integer-RPM wheel feedback.
   const crawl = 2 / followResponse.mediumRPM;
-  const nearCap = crawl + (.52-crawl)*smoothFraction((budget-.17)/(.32-.17));
+  const nearCap = crawl + (.52-crawl)*smoothFraction((budget-followGap.minStep)/followGap.hysteresis);
   const angleCap = .52*smoothFraction((1-load)/.80);
   return Math.min(Math.max(aim ? 0 : crawl,angleCap),nearCap);
 }
@@ -4857,8 +4862,12 @@ async function getPeopleMap(signal, feed, layout, requireTag=false, localPreview
 
 // A short-lived moving waypoint. Every control tick must continually
 // confirm both sight and clearance, independent of the preview frame rate.
-function followSpacing(target) { return 1.50 + Math.max(0,target.radius-.35); }
 function createPersonFollower({requestPlan, now, wallClock, readRange}) {
+  let frontOffset;
+  function followSpacing(point) {
+    return readRange ? frontOffset + followGap.front - followGap.minStep
+      : 1.50 + Math.max(0,point.radius-.35);
+  }
   let intent = null, lastMode = null, settleAt = null;
   const route = createRouteController({requestPlan:q=>requestPlan({...q,...intent}), now, wallClock, directOnly:true});
   let active = false, target = null, updated = 0, deadline = 0, ticket, waitingGrid = null;
@@ -4971,6 +4980,10 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     if (!id || !m?.pose || !m.wheels_online || m.reset?.pending || !geometry ||
         !data.drive?.armed || ![0,1].includes(data.drive.level) || !data.drive.rpm?.every(n => n === 0))
       throw new Error('Park and arm web controls');
+    if (readRange) {
+      frontOffset = Math.max(...geometry.footprint.map(p=>p[0]));
+      if (!Number.isFinite(frontOffset) || frontOffset<=0) throw Error('Invalid robot footprint');
+    }
     level = data.drive.level;
     route.beginFollowSession();
     motionHold=lastRange=tagBrake=pivotReceipt=null;
@@ -5183,7 +5196,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
             boxCount===1 && q.uwb?.epoch===target.uwb?.epoch &&
             current.drive.rpm.every(n=>n===0) && dist(target,q)<.15 &&
             dist(points[0],q)<.10 && Math.abs(q.uwb.meters-target.uwb.meters)<.10 &&
-            q.uwb.meters >= .95 && q.uwb.meters < followSpacing(q)+.32 &&
+            q.uwb.meters >= .95 && q.uwb.meters < followSpacing(q)+followStartStep &&
             Math.abs(angleDiff(cameraAim(q),lastPose[2]))<=.057) {
           reason = 'Holding distance';
           gap.parkedUntil = t + Math.min(380,460-Math.max(age,0));
@@ -5372,9 +5385,14 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     const aim = Math.abs(error) > (intent?.aim ? .028 : .057) ? Math.sign(error) : 0;
     const spacing = followSpacing(target);
     const projected = r*Math.cos(floorAngle);
-    // A single low packet must still stop an unsafe approach, but positive
-    // speed follows the averaged dot rather than alternating receiver values.
-    const room = readRange ? Math.min(projected,liveRange.latest*Math.cos(floorAngle)+.10) : projected;
+    // Keep the 10 cm noise allowance at a distance. Fade it out before
+    // the restart band so a lagging average cannot drive through the gap.
+    let room = projected;
+    if (readRange) {
+      const latest = liveRange.latest*Math.cos(floorAngle);
+      const allowance = Math.min(.10,Math.max(0,latest-spacing-followStartStep));
+      room = Math.min(projected,latest+allowance);
+    }
     const budget = Math.min(.85,Math.max(0,room-spacing));
     const observedAngle=angleDiff(Math.atan2(dy,dx),lastPose[2]);
     const approach = approachEnvelope(observedAngle,floorAngle,observedError,error,r);
@@ -5430,7 +5448,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange}) {
     }
     const movingForward = segment && intent?.advance>0 && (!intent.aim ||
       ['advance','track','forward'].includes(route.status().maneuver));
-    const advance = budget >= (movingForward ? .17 : .32) && allowApproach ? budget : 0;
+    const advance = budget >= (movingForward ? followGap.minStep : followStartStep) && allowApproach ? budget : 0;
     if (!aim && !advance) {
       route.stop('Holding distance');
       segment = intent = null;

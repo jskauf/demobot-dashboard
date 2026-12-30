@@ -129,8 +129,8 @@ test('only fresh zero measured after a prior brake can save the second settling 
   for(const args of [{},{rpm:[1,0]},{rpmAge:171},{ms:270,rpmAge:240},{age:180},{hits:[[0,.25]]}]) {
     const s=scenario(true);
     assert.ok(s.tick()[0]>0);
-    assert.deepEqual(s.tick(0,{rpm:[9,9],meters:1.45}),[0,0]);
-    const out=s.tick(.09,{meters:1.45,ms:160,...args});
+    assert.deepEqual(s.tick(0,{rpm:[9,9],meters:1.10}),[0,0]);
+    const out=s.tick(.09,{meters:1.10,ms:160,...args});
     if (!Object.keys(args).length) assert.ok(out[0]===0 && out[1]<0,s.status().reason);
     else assert.deepEqual(out,[0,0],JSON.stringify(args));
   }
