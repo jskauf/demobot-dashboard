@@ -231,6 +231,40 @@
       </section>
     </div>
 
+    <section id="wifiHealth" class="card wifi-card" aria-labelledby="wifiHeading">
+      <div class="card-head">
+        <h2 id="wifiHeading">Wi-Fi health</h2>
+        <span id="wifiNetwork"></span>
+        <span class="tag" id="wifiState" data-state="waiting">Connecting</span>
+      </div>
+      <div class="wifi-grid">
+        <div class="wifi-stat">
+          <span>Signal</span>
+          <strong id="wifiSignal">—</strong>
+          <canvas id="wifiSignalLine" aria-label="Wi-Fi signal in dBm over the last minute" role="img"></canvas>
+        </div>
+        <div class="wifi-stat" title="Round trip from this Mac to BotBox, including the Wi-Fi read">
+          <span>Round trip</span>
+          <strong id="wifiLatency">—</strong>
+          <canvas id="wifiLatencyLine" aria-label="Round trip in milliseconds over the last minute" role="img"></canvas>
+        </div>
+        <div class="wifi-stat" title="Actual traffic across the BotBox Wi-Fi interface">
+          <span>Live traffic</span>
+          <div>↑ Send <b id="wifiTx">—</b></div>
+          <div>↓ Receive <b id="wifiRx">—</b></div>
+        </div>
+        <div class="wifi-stat" title="Negotiated Wi-Fi radio rates between BotBox and its access point">
+          <span>Wi-Fi link speed</span>
+          <div>↑ Send <b id="wifiTxLink">—</b></div>
+          <div>↓ Receive <b id="wifiRxLink">—</b></div>
+        </div>
+      </div>
+      <div class="card-foot">
+        <span>BotBox · Last 60 seconds</span>
+        <span id="wifiFailures" title="Transmissions that reached the Wi-Fi retry limit">Failed sends/s —</span>
+      </div>
+    </section>
+
     <details class="ros card">
       <summary>ROS 2 topics <span id="topicCount"></span></summary>
       <div id="topics"></div>

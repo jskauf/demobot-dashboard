@@ -1526,3 +1526,92 @@ connectTelemetry();
 connectDrive();
 pollDrive();
 connectCamera();
+
+// A shared Mac-side sampler reads passive counters, independently of drive
+// telemetry. These indicators are for display only.
+function wifiStatus(sample, rtt) {
+  if (!sample || sample.unavailable) return ['No fresh data', 'waiting'];
+  if (!sample.connected) return ['Disconnected', 'fault'];
+  if (rtt >= 500) return ['High latency', 'fault'];
+  if (sample.signal != null && sample.signal <= -75) return ['Weak signal', 'fault'];
+  if (sample.failed >= 1) return ['Send failures', 'waiting'];
+  if (rtt >= 150) return ['Elevated latency', 'waiting'];
+  if (sample.signal == null) return ['Signal unknown', 'waiting'];
+  return sample.signal <= -67 ? ['Fair signal', 'waiting'] : ['Good', 'live'];
+}
+
+function wifiRate(value, link=false) {
+  if (!Number.isFinite(value)) return '—';
+  if (!link && value > 0 && value < 1) return Math.round(value*1000) + ' kbps';
+  return Number(value.toFixed(link ? 1 : 2)) + ' Mbps';
+}
+
+function monitorWifi() {
+  const card = element('wifiHealth');
+  if (!card) return;
+  const history = [];
+  function plot(id, key, min, max, color, now) {
+    const canvas=element(id);
+    const w=canvas.clientWidth, h=canvas.clientHeight;
+    if (!w || !h) return;
+    const scale=Math.min(2,window.devicePixelRatio || 1);
+    canvas.width=Math.round(w*scale);
+    canvas.height=Math.round(h*scale);
+    const ctx=canvas.getContext('2d');
+    ctx.scale(scale,scale);
+    ctx.strokeStyle='#273943';
+    ctx.lineWidth=1;
+    for (const y of [3,h/2,h-3]) {
+      ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();
+    }
+    ctx.strokeStyle=ctx.fillStyle=color;
+    ctx.lineWidth=1.8;
+    ctx.lineJoin='round';
+    let last;
+    for (const row of history) {
+      if (!Number.isFinite(row[key])) {last=null;continue;}
+      const x=3+(w-6)*(1-(now-row.time)/60000);
+      const y=h-3-(h-6)*Math.max(0,Math.min(1,(row[key]-min)/(max-min)));
+      if (last && row.time-last.time<2500) {
+        ctx.beginPath();ctx.moveTo(last.x,last.y);ctx.lineTo(x,y);ctx.stroke();
+      }
+      last={x,y,time:row.time};
+    }
+    if (last) {ctx.beginPath();ctx.arc(last.x,last.y,2.6,0,2*Math.PI);ctx.fill();}
+  }
+  function render(data) {
+    const now=performance.now();
+    const [status,tone]=wifiStatus(data?.wifi,data?.rtt);
+    const s=data?.wifi?.connected ? data.wifi : {};
+    const band=s.frequency>=5925?'6 GHz':s.frequency>=4900?'5 GHz':s.frequency?'2.4 GHz':'';
+    display('wifiNetwork',[s.ssid,band].filter(Boolean).join(' · '));
+    display('wifiState',status,tone);
+    display('wifiSignal',Number.isFinite(s.signal)?s.signal+' dBm':'—');
+    display('wifiLatency',Number.isFinite(data?.rtt)?data.rtt+' ms':'—');
+    for (const key of ['Tx','Rx','TxLink','RxLink']) {
+      display('wifi'+key,wifiRate(s[key[0].toLowerCase()+key.slice(1)],key.endsWith('Link')));
+    }
+    display('wifiFailures','Failed sends/s  '+(Number.isFinite(s.failed)?Number(s.failed.toFixed(1)):'—'));
+    history.push({time:now,signal:s.signal,rtt:data?.rtt});
+    while(history.length && history[0].time<now-60000) history.shift();
+    plot('wifiSignalLine','signal',-90,-30,'#78ebca',now);
+    plot('wifiLatencyLine','rtt',0,Math.max(150,...history.map(row=>row.rtt||0)),'#82baff',now);
+  }
+  let pending=false;
+  async function sample() {
+    if (document.hidden || pending) return;
+    pending=true;
+    try {
+      const result=await fetch('/api/wifi-health',{cache:'no-store',priority:'low',
+        headers:{'X-BotBox-Wifi':'1'},signal:AbortSignal.timeout(950)});
+      if (result.status===404) {card.hidden=true;clearInterval(timer);return;}
+      const data=result.status===200?await result.json():null;
+      render(data?.age<=2500?data:null);
+    } catch {render(null);}
+    finally {pending=false;}
+  }
+  const timer=setInterval(sample,1000);
+  document.addEventListener('visibilitychange',sample);
+  sample();
+}
+monitorWifi();

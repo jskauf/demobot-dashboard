@@ -34,3 +34,19 @@ controller, mapping or motor service restart is required.
 The CircuitLaunchFiber connection on BotBox uses NetworkManager Wi-Fi
 powersave value 2 (disabled). The previous setting was default. This is
 independent of the tunnels and may increase idle battery use.
+
+## Wi-Fi health
+
+Install wifi_health.py beside paced_video.py on BotBox. The Mac serves
+/api/wifi-health from one shared sampler. Only the dashboard's same-origin
+requests with X-BotBox-Wifi set to 1 activate it. Sampling stops after 10
+seconds without a viewer. The first SSH exchange warms the link and seeds
+the counters. After that the panel updates once per second and readings
+older than 2.5 seconds expire. The last minute of graphs lives in the page.
+
+Send and receive are from BotBox's perspective. Traffic is the change in
+wlan0 byte counters over the sample interval. Link speeds are radio rates,
+not an available-bandwidth estimate. Round trip is the time from the Mac
+requesting a sample to receiving it, including the Pi reading its radio.
+Failed sends use the kernel's wireless retry-limit counter. Health labels
+are display hints and do not change vehicle behavior.

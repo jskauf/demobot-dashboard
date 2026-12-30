@@ -189,12 +189,18 @@ func main() {
 		wg.Add(1)
 		go func() { defer wg.Done(); runLane(ctx, socket, ws) }()
 	}
+	wifi := &wifiMonitor{}
+	go wifi.run(ctx)
 	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 32768,
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if (r.Host != ln.Addr().String() && r.Host != "localhost:"+strconv.Itoa(*port)) || r.URL.IsAbs() ||
 				(r.Method != "GET" && r.Method != "HEAD" && r.Method != "POST") {
 				http.Error(w, "Invalid local request", 400)
+				return
+			}
+			if r.URL.Path == "/api/wifi-health" {
+				wifi.ServeHTTP(w, r)
 				return
 			}
 			if r.Method == "GET" && r.URL.Path == "/api/camera-stream" && r.Header.Get("X-BotBox-Video") == "2" && r.Header.Get("X-BotBox-Overlay") == "async" &&
