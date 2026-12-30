@@ -242,7 +242,9 @@ function makeRunner({supervised=false}={}) {
       const a=grant.detour,b=next?.detour;
       const sameLane=(!a && !b) || (a && b && a.side===b.side && a.aim===b.aim &&
         Math.hypot(a.point[0]-b.point[0],a.point[1]-b.point[1])<.001);
-      const approved=!!next && !!sameLane && next.kind===grant.kind && next.aim===grant.aim &&
+      const sameTrail=(!grant.trailGoal && !next?.trailGoal) ||
+        (grant.trailGoal && next?.trailGoal && grant.trailGoal.every((x,i)=>x===next.trailGoal[i]));
+      const approved=!!next && !!sameLane && !!sameTrail && next.kind===grant.kind && next.aim===grant.aim &&
         next.limited===grant.limited && next.d===grant.d && next.shortCurve===grant.shortCurve;
       return {active:true,approved,gridId:p.grid.id};
     }
@@ -347,10 +349,11 @@ function makeRunner({supervised=false}={}) {
     v=Math.min(v,.52-.6*Math.abs(w));
     if(!supervised && Math.abs(w)>.5)fastUntil=tick+850;
     const age=wall-s.stamp;
-    // A search is a fresh, stationary pivot grant on healthy empty images.
-    // A stale target never renews a forward command or appears on the map.
+    // A search needs a healthy empty frame. Only a freshly checked trail
+    // grant can translate. The original wearer stamp never gets renewed.
+    const searchMotion=s.tracing ? v>=0 && v<=.30 && lastPlan?.grant?.trailGoal : !v;
     const visionLease=s.searching ?
-      (supervised && !v && Math.abs(w)<=.24 && c?.boxes?.length===0 && c.frame===feed.lastFrame
+      (supervised && searchMotion && Math.abs(w)<=.24 && c?.boxes?.length===0 && c.frame===feed.lastFrame
         ? s.searchLease : 0) : Math.min(s.deadline-tick,408-age);
     const remaining=Math.floor(Math.min(150,visionLease,380-(current?.age??Infinity),
       430-(wall-m.pose_stamp_ms),430-(wall-1000*d.lidar.stamp),430-(wall-m.pose_received_ms)));
@@ -380,7 +383,8 @@ function makeRunner({supervised=false}={}) {
       vision:lastVision,...feed.appearance.diagnostics(),frame:feed.lastFrame,ageMs:s.stamp?age:null,radioAge:current?.age,
       maneuver:s.maneuver,bearingError:s.bearingError,steerError:s.steerError,preferStraight:s.preferStraight,
       wearerMps:s.wearerMps,wearerYawRate:s.wearerYawRate,steeringLead:s.steeringLead,
-      searching:s.searching,trailSize:s.trailSize,detour:s.detour,
+      searching:s.searching,tracing:s.tracing,trailProgress:s.trailProgress,
+      trailSize:s.trailSize,detour:s.detour,
       blocker,stepMeters:s.stepMeters,shortCurve:s.shortCurve,
       positionMeters:current?.positionMeters,positionMps:current?.positionMps,
       rangeUncertainty:current?.uncertaintyM,rangeJump:current?.jumpM,approachScale:current?.approachScale,

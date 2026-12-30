@@ -534,6 +534,7 @@ function createWaypointPlanner() {
       const report = item => { obstruction=item; };
       const grant = (kind,d=0,limited=false,shortCurve=false) => {
         const followStep={kind,origin,d,aim,limited,shortCurve};
+        if (request.trailGoal) followStep.trailGoal=request.trailGoal.slice();
         // A detour is a steering hint within the same checked short sweep.
         // It never grants a longer step or converts a straight move to a turn.
         if (kind==='track' && !limited && !shortCurve && request.pursuit) {
@@ -655,6 +656,16 @@ function createWaypointPlanner() {
         return '';
       };
       const clear = d => straightCorridor(origin,ahead(d+.13),false,report);
+      // Each trail step must fit a complete moving turn AND the swept
+      // disk up to the lookahead in the latest grid. Never fall back to
+      // a narrow, straight or partial grant during a camera occlusion.
+      if (request.trailGoal) {
+        const goal=request.trailGoal;
+        if (!request.tracking || !request.tag || !Array.isArray(goal) || goal.length!==2 ||
+            !goal.every(Number.isFinite) || distance(origin,goal)>1.8 ||
+            !arcClear(origin,goal,request.radius+.03,request.obstacles,request.remembered||[]))
+          return {error:'Path blocked · recorded turn'};
+      }
       // Cover every steering direction. Reserve 8 cm of center travel
       // and the same 13 cm stopping allowance as a straight approach.
       const sweep = .08 + .13;
@@ -662,6 +673,7 @@ function createWaypointPlanner() {
           ![...request.obstacles,...(request.remembered || [])].some(hit =>
             distance(origin,hit) <= request.radius+sweep+(hit[2]||0)))
         return grant('track',.08);
+      if (request.trailGoal) return {error:'Path blocked · recorded turn'};
       // A tight space may admit a short arc even if an unrestricted turn
       // would hit something. This is a distinct, speed-limited permission.
       // A new or recently occluded range return may be moving. Preserve
@@ -2009,6 +2021,16 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       const radius = Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055+.13;
       const obstacle=bodyHits.find(p=>Math.hypot(...p)<radius);
       if (obstacle) { hit(obstacle); return hold('Turn blocked · LiDAR'); }
+      if (intent.trailGoal || followStep.trailGoal) {
+        if (!intent.trailGoal || !followStep.trailGoal || !liveTurn || limited || shortCurve ||
+            approvedObservation!==observation || distance(intent.trailGoal,followStep.trailGoal)>.001 ||
+            now()-plannedAt>75 || !Number.isFinite(absError)) return hold(wait);
+        const yaw=intent.aim ? -intent.aim*Math.min(.24,Math.max(.07,absError*1.35)) : 0;
+        // Turn first at a sharp corner. The slow approach fades out before
+        // the robot can cut across the inside of a recorded bend.
+        const speed=.30*Math.max(0,Math.min(1,(.40-absError)/.25));
+        return checkedMotion(speed,yaw);
+      }
       // Reserve wheel speed for the turn we can actually send this tick.
       // Only a fully checked moving arc can blend the two components.
       const blend = liveTurn && !limited && intent.blend;
@@ -4994,8 +5016,8 @@ async function getPeopleMap(signal, feed, layout, requireTag=false, localPreview
 }
 
 
-// A short-lived moving waypoint. Every control tick must continually
-// confirm both sight and clearance, independent of the preview frame rate.
+// Follow uses verified positions. A lost wearer can only be approached on a
+// frozen bend in a supervised session with fresh empty camera exposures.
 function createPersonFollower({requestPlan, now, wallClock, readRange, allowSearch=false}) {
   let frontOffset;
   // World coordinates are useful only within one continuous, verified track.
@@ -5028,7 +5050,9 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
       imageX:point.imageX,heading:cameraAim(point),edge:edge ? side : 0};
     while (trail.length && stamp-trail[0].stamp>5000) trail.shift();
     if (!trail.length || distance(xy,trail.at(-1).xy)>.075) {
-      trail.push({xy,stamp});
+      // Freeze recovery points in odometry so a map revision cannot move
+      // the recorded path relative to the wheels.
+      trail.push({xy,stamp,at:transportPose(odom,lastPose,[...xy,0])});
       if (trail.length>64) trail.shift();
     }
   }
@@ -5146,7 +5170,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
       if (forward) forward.speed=Math.min(forward.speed,v);
       return;
     }
-    if (search && !w) cancelSearch();
+    if (search) cancelSearch();
     // Never coast on a rejected proposal. A fresh observation is needed
     // if the hold happened during a detection gap.
     if (dropout) awaitingCamera=true;
@@ -5252,9 +5276,56 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
     gridId = id;
     route.setGridId(id);
   }
-  // A verified wearer leaving the edge may trigger ONE small look toward
-  // that edge after braking. No search on an outage or identity conflict.
-  // Never extend the original target timestamp or grant forward motion.
+  // Only a coherent bend, not straight-line loss, a stationary wearer,
+  // or a lateral pass in front of the robot, can authorize trail recovery.
+  // Require an approach leg followed by an independently measured departure.
+  function recordedBend() {
+    const ref=lastFix;
+    if (!ref || ref.radio.age>=140 || !ref.radio.epoch ||
+        Math.min(ref.radio.near,ref.radio.latest,ref.radio.meters)<frontOffset+followGap.front+.15)
+      return null;
+    const rows=trail.filter(p=>ref.stamp-p.stamp<=4000);
+    if (rows.length<6 || ref.stamp-rows.at(-1).stamp>250 ||
+        ref.stamp-rows[0].stamp<400) return null;
+    const points=rows.map(p=>p.at.slice(0,2));
+    const end=transportPose(ref.odom,ref.pose,[...ref.xy,0]).slice(0,2);
+    points[points.length-1]=end;
+    // Drop points already passed. Keep the rest in capture order, never
+    // choose a later point just because it would shorten the route.
+    const origin=ref.odom, angle=(a,b)=>Math.atan2(b[1]-a[1],b[0]-a[0]);
+    while (points.length && (distance(origin,points[0])<.28 ||
+        Math.abs(angleDiff(angle(origin,points[0]),origin[2]))>1.1)) points.shift();
+    if (points.length<6 || distance(origin,points[0])>1.65) return null;
+    for (let i=1;i<points.length;i++) {
+      if (distance(points[i-1],points[i])>.28) return null;
+    }
+    const first=points[0];
+    for (let i=3;i<points.length-2;i++) {
+      const bend=points[i], incoming=angle(first,bend), outgoing=angle(bend,end);
+      const turn=angleDiff(outgoing,incoming);
+      if (Math.abs(turn)<.55 || Math.abs(turn)>1.95 ||
+          Math.abs(angleDiff(incoming,angle(origin,first)))>.45 ||
+          distance(first,bend)<.30 || distance(bend,end)<.25 ||
+          distance(end,first)<.45) continue;
+      // Reject loops, a single errant fix and paths that double back.
+      const follows=(from,to,heading)=>{
+        let far=0;
+        for (let j=from+1;j<=to;j++) {
+          const length=distance(points[from],points[j]);
+          const delta=angleDiff(angle(points[from],points[j]),heading);
+          const along=length*Math.cos(delta);
+          if (along<far-.06 || Math.abs(length*Math.sin(delta))>.14) return false;
+          far=Math.max(far,along);
+        }
+        return true;
+      };
+      if (follows(0,i,incoming) && follows(i,points.length-1,outgoing))
+        return {points,index:0,dir:Math.sign(turn),ref,travel:0,rotation:0};
+    }
+    return null;
+  }
+  // A verified edge exit without a bend still gets only one in-place
+  // look. Neither type of search renews the target or survives an outage.
   let search=null;
   function cancelSearch() {
     if (!search) return;
@@ -5267,11 +5338,14 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
     if (!allowSearch || !readRange || level!==1) return false;
     if (!search) {
       if (!locked || gap || dropout || sensorHold || motionHold || waitingGrid!==null ||
-          !lastFix?.edge || lastFix.stamp!==lastSeen || stamp-lastSeen>110 ||
+          !lastFix || lastFix.stamp!==lastSeen || stamp-lastSeen>110 ||
           observationAge()>=150 || wallClock()-stamp>=100) return false;
-      const dir=lastFix.edge;
+      const path=recordedBend(), dir=path?.dir || lastFix.edge;
+      if (!dir) return false;
       miss('ambiguous');
-      search={dir,stamp,frames:1,first:wallClock(),since:now(),end:now()+1450};
+      const since=now();
+      // Reserve the last 1.45 s for settling and the existing small look.
+      search={dir,path,stamp,frames:1,first:wallClock(),since,end:since+(path?16000:0)+1450};
     } else if (stamp-search.stamp>110 || wallClock()-stamp>=100) cancelSearch();
     else {
       search.frames++;
@@ -5279,7 +5353,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
     }
     return true;
   }
-  function searchTurn(t,radio) {
+  function searchCommand(t,radio) {
     const a=search, m=current.mapping, d=current.drive, scan=current.lidar, clock=wallClock();
     const brake=()=>{cancelSearch();return [0,0];};
     const times=[m.pose_stamp_ms,m.odom_stamp_ms,m.pose_received_ms,scan.stamp*1000,d.rpm_stamp_ms];
@@ -5289,13 +5363,16 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
         !times.every(x=>Number.isFinite(x) && clock>=x && clock-x<200) ||
         odom?.length!==3 || !odom.every(Number.isFinite)) return brake();
     if (!a.pose) {
+      if (a.path && t-a.since>700) return brake();
       reason='Waiting for wheels to stop';
       if (a.frames<3 || t-a.since<220 || Math.min(...times)<=a.first ||
           d.rpm.some(n=>n!==0)) return [0,0];
       a.pose=lastPose.slice();
       a.odom=odom.slice();
-      a.end=Math.min(a.end,t+900);
+      if (!a.path) a.end=Math.min(a.end,t+900);
     }
+    a.lease=Math.min(75,a.end-t,120-(clock-a.stamp),140-radio.age,200-(clock-Math.min(...times)));
+    if (a.path) return traceBend(a,odom,radio,brake);
     for (const [p,ref] of [[lastPose,a.pose],[odom,a.odom]]) {
       const yaw=a.dir*angleDiff(p[2],ref[2]);
       if (distance(p,ref)>.03 || yaw<-.035 || yaw>=.20) return brake();
@@ -5310,8 +5387,63 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
     const out=route.command(intent);
     if (!out || !route.status().running) return stop(route.status().reason || 'Search stopped');
     if (out[0] || !(out[1]*a.dir<0) || Math.abs(out[1])>.24) return brake();
-    a.lease=Math.min(75,a.end-t,120-(clock-a.stamp),140-radio.age,200-(clock-Math.min(...times)));
     reason='Looking toward last sighting';
+    return out;
+  }
+  function traceBend(a,odom,radio,brake) {
+    const path=a.path, {points,ref}=path;
+    const predicted=transportPose(ref.pose,ref.odom,odom);
+    const prior=path.prior || ref.odom;
+    path.travel+=distance(odom,prior);
+    path.rotation+=Math.abs(angleDiff(odom[2],prior[2]));
+    path.prior=odom.slice();
+    const separation=Math.min(radio.near,radio.latest,radio.meters);
+    if (path.rotation>=2.1 || distance(lastPose,predicted)>.075 ||
+        Math.abs(angleDiff(lastPose[2],predicted[2]))>.075 ||
+        separation<frontOffset+followGap.front+.08) return brake();
+    const last=points.length-1;
+    // Advance monotonically through nearby fixes. Look ahead a short
+    // distance along the polyline without jumping across a bend.
+    while (path.index<last && distance(odom,points[path.index])<.14) path.index++;
+    const reached=path.index===last && distance(odom,points[last])<.12;
+    const remaining=a.end-1450-now();
+    if (reached || remaining<=75 || path.travel>=1.65) {
+      // No extrapolation past the final observation. Brake and settle
+      // before one short look, still within the original time budget.
+      route.stop('Reached end of trail');
+      segment=intent=null;
+      a.path=a.pose=null;
+      a.first=wallClock();
+      a.since=now();
+      a.end=Math.min(a.end,now()+1450);
+      reason=reached?'Checking last sighting':'Looking around corner';
+      return [0,0];
+    }
+    const from=path.index ? points[path.index-1] : a.odom;
+    const point=points[path.index];
+    const heading=Math.atan2(point[1]-from[1],point[0]-from[0]);
+    const cross=(odom[1]-from[1])*Math.cos(heading)-(odom[0]-from[0])*Math.sin(heading);
+    if (Math.abs(cross)>.18) return brake();
+    let next=path.index, length=distance(odom,point);
+    while (next<last && length+distance(points[next],points[next+1])<=.29) {
+      length+=distance(points[next],points[next+1]);
+      next++;
+    }
+    const goal=transportPose(lastPose,odom,[...points[next],0]).slice(0,2);
+    const error=angleDiff(Math.atan2(goal[1]-lastPose[1],goal[0]-lastPose[0]),lastPose[2]);
+    if (!Number.isFinite(error) || Math.abs(error)>1.75) return brake();
+    const aim=Math.abs(error)>.035?Math.sign(error):0;
+    intent={trailGoal:goal,aim,error,observedError:error,tracking:true,tag:true,
+      advance:.30,allowApproach:true};
+    // Recheck the current scan, remembered obstacles and current map for
+    // every command, including when only the pose has changed.
+    segment=goal;
+    if (!route.status().running) route.start({goals:[goal],level});
+    else route.retarget(goal);
+    const out=route.command(intent);
+    if (!out || !route.status().running) return stop(route.status().reason || 'Trail stopped');
+    if (!out[0] && !out[1]) return brake();
+    reason='Following last seen path';
     return out;
   }
   // Waiting preserves the operator's Follow session, never a motion plan.
@@ -5636,7 +5768,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
       gap.parkedUntil = null;
       reason = 'Paused · looking for person';
     }
-    if (search) return searchTurn(t,liveRange);
+    if (search) return searchCommand(t,liveRange);
     if (!locked || gap) return [0,0];
     if (readRange && (!sameRangeSource(target.uwb,liveRange) ||
         !Number.isFinite(target.uwb.at) || target.uwb.at>t+1)) {
@@ -5894,13 +6026,14 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
       wearerMps, wearerYawRate, steeringLead,
       maneuver:route.status().maneuver, bearingError:intent?.observedError, steerError:intent?.error,
       searching:!!search?.pose, searchLease:search?.lease??0,
+      tracing:!!(search?.pose && search.path), trailProgress:search?.path?.travel,
       trailSize:trail.length, detour:route.status().detour,
       blocker:route.status().blocker,stepMeters:route.status().stepMeters,shortCurve:route.status().shortCurve,
       preferStraight:intent?.preferStraight,
       targetAgeMs:observationAge(),targetValid:!!(active && locked && !gap && !sensorHold &&
         now()<deadline && (!readRange || freshRange(lastRange??target.uwb,now()))),
-      motionBlocked:!!(motionHold || gap || sensorHold || waitingGrid!==null),
+      motionBlocked:!!(motionHold || (gap && !search?.pose) || sensorHold || waitingGrid!==null),
       readyAfterGrid:active && waitingGrid===null && heldForGrid && !sensorHold && !gap,
       stamp:lastSeen, deadline:dropout?.pivot ? dropout.until : deadline,
-      segment, paused:Boolean(motionHold || gap || sensorHold)})};
+      segment, paused:Boolean(motionHold || (gap && !search?.pose) || sensorHold)})};
 }
