@@ -242,3 +242,25 @@ test('delayed overlays retain their source frame for the map and expire independ
   ctx.driveOffset=0;
   assert.equal(unpack(detection).boxes,null);
 });
+
+test('one TCP burst drains late frames without forcing a resolution change',()=>{
+  const {ctx}=fixture();
+  ctx.driveOffset=0;
+  const state={late:0};
+  const old=Date.now()-400;
+  for (let t=100;t<110;t++) assert(ctx.videoOnTime(old,t,state));
+  assert(state.late>0);
+  assert(ctx.videoOnTime(Date.now(),115,state));
+  assert.equal(state.late,0);
+  assert(vm.runInContext("!limitedHD && cameraQuality==='hd'",ctx));
+});
+
+test('one long video stall can reconnect medium before falling back, telemetry always wins',()=>{
+  const {ctx}=fixture();
+  ctx.driveOffset=0;
+  ctx.reduceCameraQuality();
+  assert(!ctx.videoOnTime(Date.now()-850,1000,{late:0}));
+  assert.equal(vm.runInContext('cameraQuality',ctx),'medium');
+  assert(!ctx.videoOnTime(Date.now()-850,1700,{late:0}));
+  assert.equal(vm.runInContext('cameraQuality',ctx),'snapshot');
+});

@@ -1057,6 +1057,10 @@ let cameraQuality = 'hd';
 let healthySince = null;
 let limitedHD = false;
 let videoRetryAt = 0;
+let previousMediumStall = -Infinity;
+function noteCameraChange(cause) {
+  element('cameraResolution').title = cause;
+}
 let frameWindow = 0, frameCount = 0, displayedFPS = '';
 
 function videoOnTime(stamp, now, recent) {
@@ -1064,11 +1068,23 @@ function videoOnTime(stamp, now, recent) {
   // Read the capture time, since a tunnel can buffer a video stream even
   // when the separate drive and telemetry connections are healthy.
   const age = Date.now() + driveOffset - stamp;
-  recent.late = age > 250 ? recent.late + 1 : 0;
-  if (age <= 600 && recent.late < 3) return true;
+  if (age <= 250) {
+    recent.late = 0;
+    return true;
+  }
+  // A single delayed TCP read may release a burst of old JPEGs. Drain
+  // them without decoding. Count sustained delay in wall time as well.
+  if (!recent.late++) recent.since = now;
+  if (age <= 600 && (recent.late < 3 || now - recent.since < 85)) return true;
   if (cameraQuality === 'hd' && !limitedHD) limitedHD = true;
-  else reduceCameraQuality();
-  videoRetryAt = now + 10000;
+  else if (cameraQuality === 'medium') {
+    // Re-open once at the lowest streaming rate before resorting to
+    // snapshots. The independent telemetry limits still apply immediately.
+    if (now - previousMediumStall < 5000) reduceCameraQuality();
+    previousMediumStall = now;
+  } else reduceCameraQuality();
+  noteCameraChange('Video delayed by ' + Math.round(age) + ' ms');
+  videoRetryAt = now + (cameraQuality === 'snapshot' ? 0 : 10000);
   healthySince = null;
   resetCameraStream();
   return false;
@@ -1127,7 +1143,10 @@ function checkCameraQuality(now) {
       }
     }
   }
-  if (previous !== cameraQuality && cameraStream) resetCameraStream();
+  if (previous !== cameraQuality && cameraStream) {
+    if (lag >= 500) noteCameraChange('Telemetry delayed by ' + Math.round(lag) + ' ms');
+    resetCameraStream();
+  }
 }
 
 function parsePersonBoxes(json) {
@@ -1310,6 +1329,7 @@ async function connectCamera() {
           if (controller.signal.aborted) return;
           const stamp = newest.stamp = new DataView(newest.payload.buffer, newest.payload.byteOffset, newest.payload.length).getFloat64(0);
           if (!videoOnTime(stamp, performance.now(), recent)) return;
+          if (recent.late) continue;
           newest.payload = newest.payload.subarray(8);
         }
         const {jpeg, boxes} = unpackCameraFrame(newest.payload, annotated, newest.id, newest.stamp);
@@ -1317,7 +1337,10 @@ async function connectCamera() {
       }
     }
   } catch {
-    if (!controller.signal.aborted) reduceCameraQuality();
+    if (!controller.signal.aborted) {
+      noteCameraChange('Camera stream interrupted');
+      reduceCameraQuality();
+    }
     renderPersonBoxes();
     // The most recent frame stays visible until the camera reconnects.
   } finally {
