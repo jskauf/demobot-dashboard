@@ -41,3 +41,58 @@ class TestDelivery(unittest.TestCase):
                 p.pending[i] = i*.07
                 p.ack(i, i*.07+.035)
             self.assertEqual(p.level, limit)
+
+
+class TestAdaptivePreview(unittest.TestCase):
+    def test_quality_reduces_before_resolution(self):
+        p = Pacer(3)
+        old = p.MODES[p.mode]
+        p.slow(1.)
+        self.assertEqual(p.MODES[p.mode][0], 640)
+        self.assertLess(p.MODES[p.mode][1], old[1])
+        p.slow(1.1)
+        self.assertEqual(p.level, 1)
+        p.slow(2.)
+        self.assertEqual(p.level, 0)
+
+    def test_deadline_skips_stalls_without_bursts(self):
+        p = Pacer(3)
+        self.assertAlmostEqual(p.deadline(0, .004), 1/p.FPS)
+        self.assertGreaterEqual(p.deadline(.05, .45), .45+.8/p.FPS)
+        self.assertGreaterEqual(p.deadline(0, 0, cpu=.036), .15)
+        self.assertGreaterEqual(p.deadline(0, 0, size=68000), .2)
+        p.mode, p.rtt = 0, .3
+        self.assertEqual(p.deadline(0, 0), .25)
+
+    def test_recovery_from_a_failed_hd_probe(self):
+        p = Pacer(3)
+        p.mode, p.probe_delay = 1, 45
+        p.slow(1.)
+        for i in range(30):
+            sent = 1.1 + i*.06
+            p.pending[i] = sent
+            p.ack(i, sent+.05)
+        self.assertEqual(p.level, 1)
+
+    def test_constrained_path(self):
+        # Representative byte counts for each JPEG mode, a 42 ms base
+        # round trip, and a serial bottleneck. No camera or motors needed.
+        for mbps in (2.5, 4, 6, 12):
+            p = Pacer(3)
+            now = link_free = 0.
+            pending, frames = [], []
+            while now < 30:
+                while pending and pending[0][0] <= now:
+                    ack, key = pending.pop(0)
+                    p.ack(key, ack)
+                size = 0
+                if p.ready(None, now):
+                    size = (7400, 14200, 17200, 21300, 37800, 61800)[p.mode]
+                    link_free = max(now, link_free) + size*8/mbps/1e6
+                    pending.append((link_free+.042, now))
+                    p.pending[now] = now
+                    frames.append(p.MODES[p.mode][0])
+                self.assertLessEqual(len(p.pending), 3)
+                now = p.deadline(now, now, size)
+            self.assertGreaterEqual(min(frames), 640)
+            self.assertTrue(15 <= len(frames)/30 <= 20)

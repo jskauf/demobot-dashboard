@@ -12,14 +12,20 @@ preserved so the Pi can check the original origin and ordered API arguments.
 * Standalone preview requests have an independent fallback connection.
 * Each current dashboard camera stream starts its own SSH session to the
   Pi's ~/.local/share/botbox-link/paced_video.py. It only reads the existing
-  public preview on the Pi's loopback interface. There is no new Pi listener.
-  This helper needs Python 3 and uses simplejpeg for the lowest resolution.
+  public JPEG endpoint on the Pi's loopback interface. There is no new Pi listener.
+  The sender scales and encodes each image once using simplejpeg with a Pillow
+  fallback. A separate worker fetches people overlays at most once every
+  150 ms and retains the original camera frame and timestamp.
 
 The Mac acknowledges each whole packet flushed to the local HTTP socket.
 That measures transport, not browser decoding. At most three packets can
-be outstanding per session. Frames that run out of credits are discarded
-on the Pi. The Pi adapts among 320, 640, 960 and 1280 px width, up to the
-viewer's cap. The browser independently checks capture time and telemetry.
+be outstanding per session. The Pi waits for acknowledgments
+between deadlines and skips capture when all three credits are in use.
+A single 17.5 FPS clock limits catch-up after a stall. The sender starts
+at 640×360, changes JPEG quality first and allows higher resolutions on
+stable links. A 320×180 fallback and slower cadence protect controls if
+congestion persists. Per-mode byte budgets and a 24% encoder-thread CPU
+budget can also reduce preview cadence. The browser independently checks capture time and telemetry.
 The link cannot guarantee coverage or any minimum rate.
 
 Run tests with go test ./... and python3 -m unittest test_paced_video here,
