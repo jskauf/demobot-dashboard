@@ -289,8 +289,12 @@ class RouteService:
             return
         pose,odom = packet.get('pose'),packet.get('odom_pose')
         home,first,wheel = (arrival.get(k) for k in ('startPose','pose','odomPose'))
-        if not all(isinstance(v,(tuple,list)) and len(v)==3 and all(math.isfinite(x) for x in v)
-                   for v in (home,first,wheel,pose,odom)):
+
+        def valid_pose(v):
+            return (isinstance(v, (tuple, list)) and len(v) == 3
+                    and all(type(x) in (float, int) and math.isfinite(x) for x in v))
+
+        if not all(map(valid_pose, (home, first, wheel, pose, odom))):
             return
         values = dict(routeId=route_id, time_ms=round(time.time()*1000),
                       arrivalCm=round(100*math.dist(first[:2],home[:2]),2),
@@ -307,8 +311,18 @@ class RouteService:
                 except Exception as exc:
                     check = dict(state='inconclusive', reason='View unavailable', error=type(exc).__name__)
             with self.lock:
-                if self.state is not arrival or self.proc or self.cancelled or not self.settled_read(ticket):
+                if self.state is not arrival or self.proc or self.cancelled:
                     return
+                current = self.settled_read(ticket)
+                if not current or not valid_pose(current.get('odom_pose')) or not valid_pose(current.get('pose')):
+                    return
+                # Reciprocal fits happen off-lock. Never affirm a pose that
+                # changed materially during the comparison.
+                if (math.dist(current['odom_pose'][:2], wheel[:2]) > .005
+                        or abs(math.remainder(current['odom_pose'][2]-wheel[2], math.tau)) > math.radians(.6)
+                        or math.dist(current['pose'][:2], pose[:2]) > .015
+                        or abs(math.remainder(current['pose'][2]-pose[2], math.tau)) > math.radians(1)):
+                    check = dict(state='inconclusive', reason='Position changed during verification')
                 values['homeCheck'] = self.state['homeCheck'] = {
                     **check, 'arrivalCm': values['arrivalCm'], 'settledCm': values['settledCm'],
                     'settledDeg': values['settledDeg']}

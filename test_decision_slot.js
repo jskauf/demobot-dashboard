@@ -150,3 +150,60 @@ test('broken, stale, reset or racing drive feedback requires one fresh socket re
   feedback(drive).h.writeUInt32LE(16385,4);fallback();
   feedback(drive);changeDrive();fallback();
 });
+
+test('sonar replacement is coherent with feedback and never extends a reading', t=>{
+  const {reader,data,write,feedback}=fixture(t);
+  data.ultrasonic=null; data._sonarBlock=2;
+  data.drive=null; data._driveBlock=1;
+  const original=fs.readSync;
+  const offset=2000028+28+16384;
+  let h,raw,race=false;
+  t.mock.method(fs,'readSync',(fd,b,off,n,pos)=>{
+    if (pos>=offset) return (pos===offset?h:raw).copy(b,off,0,n);
+    if (race && pos===2000056) h.writeUInt32LE(2);
+    return original(fd,b,off,n,pos);
+  });
+  function bank(ticket=7,age=0,life=950000) {
+    const now=BigInt(monoUs()-age);
+    h=Buffer.alloc(28);
+    raw=Buffer.from(JSON.stringify({ticket,ultrasonic:bankData}));
+    h.writeUInt32LE(1);h.writeUInt32LE(raw.length,4);h.writeUInt32LE(crc32(raw),8);
+    h.writeBigUInt64LE(now,12);h.writeBigUInt64LE(now+BigInt(life),20);
+  }
+  const bankData={0:{id:55,state:'out_of_range'},1:{id:62,state:'live',meters:.33}};
+  const read=()=>reader.latest(7,{});
+  write();feedback({armed:true});bank();
+  assert.deepEqual(read().ultrasonic,bankData);
+  bankData[1]={id:63,state:'live',meters:.04};bank();
+  assert.equal(read().ultrasonic[1].meters,.04);
+  bank(8);assert.equal(read(),null);
+  bank(7,5000,2000);assert.equal(read(),null);
+  bank(7,0,950001);assert.equal(read(),null);
+  bank();raw[0]^=1;assert.equal(read(),null);
+  bank();race=true;assert.equal(read(),null);
+});
+
+test('retry at most once on a racing publication and never delay a stop miss',async t=>{
+  const {reader,write}=fixture(t);
+  const link=new RouteLink('unused');
+  let calls=0;
+  link.call=()=>{calls++;return 'socket';};
+  function invalidate(reason) {
+    const {header}=write();
+    header.fill(0);header.write(reason,4);
+  }
+  invalidate('map_pose');
+  const stamps={};
+  const waiting=link.snapshot(reader,7,260,stamps);
+  write();
+  assert.equal((await waiting).drive.armed,true);
+  assert.equal(stamps.sharedRetry,'map_pose');
+  assert.equal(stamps.sharedMiss,undefined);
+  assert.equal(calls,0);
+  invalidate('floor');
+  assert.equal(await link.snapshot(reader,7,260,{}),'socket');
+  assert.equal(calls,1);
+  invalidate('ultrasonic_stop');
+  assert.equal(link.snapshot(reader,7,260,{}),'socket');
+  assert.equal(calls,2);
+});

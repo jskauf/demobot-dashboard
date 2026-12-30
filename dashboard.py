@@ -79,7 +79,7 @@ floor_frames = queue.Queue(maxsize=1)
 empty_floor = Edits()
 floor_edits = empty_floor
 pose_history = deque(maxlen=math.ceil(.6 / POSE_PERIOD))  # Preserve the LiDAR alignment window.
-home_history = deque(maxlen=5)
+home_history = deque(maxlen=12)
 routes = RouteService(ROOT, drive_lock, lambda ticket: settled_sample(ticket),
                       lambda ticket: home_view(ticket))
 motor_link = MotorLink()
@@ -141,6 +141,11 @@ def record(key, value, *, odom_gap=()):
         if (key == 'drive_status' and routes.decision_slot and routes.proc is not None
                 and not routes.cancelled and not routes.state.get('voiceMove') and not map_reset['pending']):
             routes.decision_slot.publish_drive(value, map_reset['ticket'], stamp)
+        elif (key.startswith('ultrasonic_') and key != 'ultrasonic_stop'
+              and routes.decision_slot and routes.proc is not None and not routes.cancelled
+              and not routes.state.get('voiceMove') and not map_reset['pending']):
+            routes.decision_slot.publish_sonar(samples, channels, key, (sequence+1, stamp, value),
+                                               map_reset['ticket'])
         elif key in ('map', 'map_pose', 'trajectory', 'drive_status', 'ros', 'lidar') or key.startswith('ultrasonic_'):
             invalidate_decision(key)
         sequence += 1
@@ -1041,6 +1046,7 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
         history = tuple(pose_history)
         reset = map_reset.copy()
         split_drive = decision and profile.builder is not None and profile.builder.capture(reset['pending'])
+        split_sonar = decision and profile.builder is not None and profile.builder.split_sonar
     reset = {key: reset[key] for key in ('ticket', 'pending', 'error')}
     def latest(key, age=3, *, diagnostic=False):
         sample_id, stamp, value = view.get(key, (0,0,None))
@@ -1055,7 +1061,7 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
     trajectory_id, _ = latest('trajectory', math.inf)
     _, pose = latest('map_pose', 4)
     drive_status = None if split_drive else latest('drive_status', DRIVE_MAX_AGE)[1]
-    readings = [latest(f'ultrasonic_{ch}', SONAR_MAX_AGE) for ch in channels]
+    readings = [] if split_sonar else [latest(f'ultrasonic_{ch}', SONAR_MAX_AGE) for ch in channels]
     sonar = latest('ultrasonic_stop',math.inf)[1] or ''
     if reset['pending']:
         map_id = 0
@@ -1115,7 +1121,8 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
                 proof['pivot_clearance'] = dict(id=map_id, ticket=reset['ticket'], center=pose['pose'][:2],
                     radius=radius, poseMs=pose['pose_stamp_ms'], scanId=lidar_id,
                     gridAgeMs=math.ceil((captured-published)*1000))
-        return dict(clock_ms=clock_ms, lidar=lidar_data, ultrasonic=ultrasonic,
+        return dict(clock_ms=clock_ms, lidar=lidar_data, ultrasonic=None if split_sonar else ultrasonic,
+                    **({'_sonarBlock':len(channels)} if split_sonar else {}),
                     **({'_driveBlock':1} if split_drive else {}),
                     ultrasonic_stop=sonar, drive=drive_status, ros={'online':bool(ros and ros.get('online'))},
                     load=latest('route_load', diagnostic=True)[1],

@@ -1,6 +1,6 @@
 'use strict';
 
-const { Worker, isMainThread, parentPort } = require('node:worker_threads');
+const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
 const { gridHeader, decodeGrid } = require('./route_grid.js');
 const { createRouteTrace } = require('./route_trace.js');
 const readline = require('node:readline');
@@ -91,13 +91,18 @@ function voiceMoveIssue(route, sample, lastMotion, now) {
 
 async function plannerThread() {
   const planner = createWaypointPlanner();
+  const revision = workerData?.revision;
   let loadedId = null, cached = null, activated = false;
   parentPort.on('message', async ({type, request}) => {
     try {
       if (type === 'warm') {
         const packet = await readGrid(true);
         if (activated) return;
-        const grid = decodeGrid(gridHeader(packet));
+        const tile = gridHeader(packet);
+        const obsolete = () => revision && Atomics.load(revision, 0) > BigInt(tile.id);
+        if (obsolete()) return;
+        const grid = decodeGrid(tile, obsolete);
+        if (!grid || obsolete()) return;
         planner.prepare(grid);
         cached = {packet, grid};
       } else if (type === 'grid') {
@@ -107,16 +112,18 @@ async function plannerThread() {
         if (tile.instance !== request.instance || tile.ticket !== request.ticket ||
             !Number.isSafeInteger(request.id) || request.id <= 0 || tile.id < request.id)
           throw Error('Map reset or revision changed');
-        if (tile.id > request.id) {
-          parentPort.postMessage({type:'superseded'});
-          return;
-        }
+        // Telemetry can advance while the socket read is outstanding. Only
+        // consume the exact revision it now names, within the same ticket.
+        const obsolete = () => revision ? Atomics.load(revision, 0) !== BigInt(tile.id) : tile.id !== request.id;
+        const discard = () => parentPort.postMessage({type:'superseded'});
+        if (obsolete()) return discard();
         // A new read must match every byte of the prewarmed snapshot,
         // including the instance, reset, revision, geometry and cell data.
         const started = performance.now();
         const gridCacheHit = Boolean(cached?.packet.equals(packet));
-        const grid = gridCacheHit ? cached.grid : decodeGrid(tile);
+        const grid = gridCacheHit ? cached.grid : decodeGrid(tile, obsolete);
         cached = null;
+        if (!grid || obsolete()) return discard();
         const gridBuildMs = Math.round(performance.now() - started);
         // Send the verified cells immediately. This worker finishes the cost
         // grid synchronously before it can process a plan for this revision.
@@ -236,7 +243,9 @@ function waypointIntervals() {
 function run() {
   const input = readline.createInterface({input: process.stdin, terminal: false});
   const workerStarted = performance.now();
-  const planner = new Worker(__filename);
+  // One worker per route/reset. Preserve the full safe integer ID range.
+  const revision = new BigInt64Array(new SharedArrayBuffer(BigInt64Array.BYTES_PER_ELEMENT));
+  const planner = new Worker(__filename, {workerData:{revision}});
   const timing = {runtimeInitMs};
   const countInterval = waypointIntervals();
   planner.once('online', () => { timing.workerInitMs = Math.round(performance.now()-workerStarted); });
@@ -364,7 +373,10 @@ function run() {
   }
 
   function requestGrid() {
-    if (loadingGrid || !latest?.mapping?.id || latest.mapping.id === gridId) return;
+    const id = latest?.mapping?.id;
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    Atomics.store(revision, 0, BigInt(id));
+    if (loadingGrid || id === gridId) return;
     loadingGrid = true;
     gridTiming.gridRequestedId=latest.mapping.id;
     gridTiming.gridRequestedUs=monoUs();
@@ -382,8 +394,14 @@ function run() {
       loadingGrid = false;
       // A newer pose revision may have arrived during decompression.
       // Do not restart the mismatch deadline while waiting for the next read.
-      if (message.type === 'superseded' || message.id !== latest.mapping?.id ||
-          message.ticket !== latest.mapping.reset?.ticket || latest.mapping.reset?.pending) return;
+      if (latest.mapping?.reset?.ticket !== resetTicket || latest.mapping.reset.pending) return;
+      if (message.type === 'superseded' || message.id !== latest.mapping.id) {
+        // Start immediately on an observed advance. If the server is ahead
+        // of telemetry, wait for the next tick rather than busy-polling it.
+        if (latest.mapping.id > gridTiming.gridRequestedId) requestGrid();
+        return;
+      }
+      if (message.ticket !== resetTicket) return;
       gridLoadMs = gridMismatchAt === null ? null : Math.round(performance.now()-gridMismatchAt);
       timing.startToGridMs ??= Date.now()-route.startedMs;
       timing.gridCacheHit = message.gridCacheHit;
@@ -432,6 +450,7 @@ function run() {
           return;
         }
         if (latest.mapping?.reset?.pending || latest.mapping?.reset?.ticket !== resetTicket ||
+            (latest.mapping.id && (!Number.isSafeInteger(latest.mapping.id) || latest.mapping.id < 0)) ||
             (gridId !== null && latest.mapping.id < gridId)) {
           void finish('Map reset');
           return;

@@ -31,6 +31,9 @@ const SLOT_HEADER = 28;
 const SLOT_LIFETIME_US = 25000;
 const DRIVE_OFFSET = SLOT_HEADER + 2000000;
 const DRIVE_LIFETIME_US = 1100000;
+const SONAR_OFFSET = DRIVE_OFFSET + SLOT_HEADER + 16384;
+const SONAR_LIFETIME_US = 950000;
+const RETRYABLE = new Set(['map_pose','floor','lidar','changed_during_read']);
 const INVALIDATORS = new Set(['drive_status','map_pose','map','trajectory','ros','lidar',
   'ultrasonic','ultrasonic_stop','floor','reset','writer_error','changed']);
 function miss(stamps, reason) {
@@ -46,22 +49,26 @@ class DecisionReader {
     this.body = Buffer.alloc(16384);
     this.driveHeader = Buffer.alloc(SLOT_HEADER);
     this.driveBody = Buffer.alloc(16384);
+    this.sonarHeader = Buffer.alloc(SLOT_HEADER);
+    this.sonarBody = Buffer.alloc(4096);
   }
 
-  feedback(ticket) {
-    const h=this.driveHeader;
-    if (fs.readSync(this.fd,h,0,h.length,DRIVE_OFFSET)!==h.length || !h.readUInt32LE(0)) return null;
+  confirmed(h, offset) {
+    return fs.readSync(this.fd,this.confirm,0,h.length,offset)===h.length && h.equals(this.confirm);
+  }
+
+  block(ticket, key, offset, h, body, lifetime) {
+    if (fs.readSync(this.fd,h,0,h.length,offset)!==h.length || !h.readUInt32LE(0)) return null;
     const n=h.readUInt32LE(4), start=Number(h.readBigUInt64LE(12)), until=Number(h.readBigUInt64LE(20));
-    if (n<2 || n>this.driveBody.length || !Number.isSafeInteger(start) || !Number.isSafeInteger(until) ||
-        until<=start || until-start>DRIVE_LIFETIME_US) return null;
-    if (fs.readSync(this.fd,this.driveBody,0,n,DRIVE_OFFSET+SLOT_HEADER)!==n) return null;
-    const bytes=this.driveBody.subarray(0,n);
+    if (n<2 || n>body.length || !Number.isSafeInteger(start) || !Number.isSafeInteger(until) ||
+        until<=start || until-start>lifetime) return null;
+    if (fs.readSync(this.fd,body,0,n,offset+SLOT_HEADER)!==n) return null;
+    const bytes=body.subarray(0,n);
     if (crc32(bytes)!==h.readUInt32LE(8)) return null;
-    const packet=JSON.parse(bytes);
-    if (packet?.ticket!==ticket || !packet.drive || typeof packet.drive!=='object' ||
-        Array.isArray(packet.drive) || !Object.keys(packet.drive).length) return null;
-    if (fs.readSync(this.fd,this.confirm,0,h.length,DRIVE_OFFSET)!==h.length || !h.equals(this.confirm)) return null;
-    return {drive:packet.drive, start, until, n};
+    const packet=JSON.parse(bytes), data=packet?.[key];
+    if (packet?.ticket!==ticket || !data || typeof data!=='object' ||
+        Array.isArray(data) || !Object.keys(data).length) return null;
+    return {data, start, until, n};
   }
 
   latest(ticket, stamps) {
@@ -87,16 +94,30 @@ class DecisionReader {
       if (crc32(bytes)!==h.readUInt32LE(8)) return miss(stamps,'checksum');
       const value=JSON.parse(bytes);
       const reset=value.mapping?.reset, floor=value.mapping?.floor;
-      // Confirm the drive block inside the two base header reads. At the
-      // drive confirmation point both blocks must have been valid together.
-      let feedback;
+      // Nest the checks base -> sonar -> drive -> sonar -> base. All
+      // three must have been valid together at the inner confirmation.
+      let feedback, sonar;
+      if (value._sonarBlock!==undefined) {
+        if (value.ultrasonic!==null || !Number.isSafeInteger(value._sonarBlock) || value._sonarBlock<=0)
+          return miss(stamps,'invalid_format');
+        sonar=this.block(ticket,'ultrasonic',SONAR_OFFSET,this.sonarHeader,this.sonarBody,SONAR_LIFETIME_US);
+        if (!sonar || Object.keys(sonar.data).length!==value._sonarBlock) return miss(stamps,'ultrasonic');
+        for (let i=0;i<value._sonarBlock;i++) {
+          const reading=sonar.data[i];
+          if (!Number.isSafeInteger(reading?.id) || reading.id<=0 || !reading.state)
+            return miss(stamps,'ultrasonic');
+        }
+        value.ultrasonic=sonar.data;
+        delete value._sonarBlock;
+      }
       if (value._driveBlock!==undefined) {
         if (value._driveBlock!==1 || value.drive!==null) return miss(stamps,'invalid_format');
-        feedback=this.feedback(ticket);
-        if (!feedback) return miss(stamps,'drive_status');
-        value.drive=feedback.drive;
+        feedback=this.block(ticket,'drive',DRIVE_OFFSET,this.driveHeader,this.driveBody,DRIVE_LIFETIME_US);
+        if (!feedback || !this.confirmed(this.driveHeader, DRIVE_OFFSET)) return miss(stamps,'drive_status');
+        value.drive=feedback.data;
         delete value._driveBlock;
       }
+      if (sonar && !this.confirmed(this.sonarHeader, SONAR_OFFSET)) return miss(stamps,'ultrasonic');
       if (reset?.pending!==false || reset.ticket!==ticket || !value.mapping?.id ||
           !value.drive || !value.ros || !value.ultrasonic || !scanKey(value) ||
           !Array.isArray(value.lidar.points) || value.lidar.points.length!==value.lidar.count) return miss(stamps,'incomplete');
@@ -110,9 +131,13 @@ class DecisionReader {
         if (now<feedback.start || now>=feedback.until) return miss(stamps,'drive_expired');
         stamps.sharedDriveAgeUs=now-feedback.start;
       }
+      if (sonar) {
+        if (now<sonar.start || now>=sonar.until) return miss(stamps,'sonar_expired');
+        stamps.sharedSonarAgeUs=now-sonar.start;
+      }
       stamps.sharedSnapshot=true;
       stamps.sharedAgeUs=now-start;
-      stamps.snapshotBytes=n+(feedback?.n??0);
+      stamps.snapshotBytes=n+(feedback?.n??0)+(sonar?.n??0);
       return value;
     } catch {
       return miss(stamps,'read_error');
@@ -131,6 +156,19 @@ class RouteLink {
   snapshot(reader, ticket, timeout, stamps) {
     stamps.sharedSnapshot = false;
     const value = reader?.latest(ticket, stamps);
+    // Let one in-progress publication finish. Never wait on Stop, faults,
+    // missing inputs or expiration, and never reuse an earlier decision.
+    if (!value && reader && !stamps.sharedRetry && RETRYABLE.has(stamps.sharedMiss) && timeout>2) {
+      stamps.sharedRetry=stamps.sharedMiss;
+      delete stamps.sharedMiss;
+      const started=monoUs();
+      return new Promise(resolve=>setTimeout(resolve,1)).then(()=>{
+        const elapsed=monoUs()-started;
+        stamps.sharedRetryUs=elapsed;
+        if (elapsed>=timeout*1000) throw Error('Local controller timeout');
+        return this.snapshot(reader,ticket,timeout-Math.ceil(elapsed/1000),stamps);
+      });
+    }
     if (!value) return this.call('snapshot', {}, timeout, stamps);
     const key = scanKey(value);
     const same = this.scan && key.every((n,i)=>n===this.scan.key[i]);

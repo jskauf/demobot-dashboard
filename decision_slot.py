@@ -12,6 +12,7 @@ import threading
 import time
 import zlib
 
+from sonar_schedule import MAX_AGE as SONAR_MAX_AGE
 from control_bus import profile
 from onboard import snapshot_reply
 
@@ -24,6 +25,8 @@ RENEW_LEAD_US = LIFETIME_US // 5
 DRIVE_OFFSET = HEADER.size + LIMIT
 DRIVE_LIMIT = 16_384
 DRIVE_MAX_AGE = 1.1
+SONAR_OFFSET = DRIVE_OFFSET + HEADER.size + DRIVE_LIMIT
+SONAR_LIMIT = 4096
 # A zero sequence always forbids use. The rest of an invalid header may
 # name the last change so the route trace can separate misses by source.
 INVALID = bytes(4)
@@ -36,12 +39,14 @@ class DecisionSlot:
     def __init__(self):
         fd = os.memfd_create('botbox-decision', os.MFD_CLOEXEC)
         try:
-            os.ftruncate(fd, DRIVE_OFFSET + HEADER.size + DRIVE_LIMIT)
+            os.ftruncate(fd, SONAR_OFFSET + HEADER.size + SONAR_LIMIT)
             self.buffer = mmap.mmap(fd, 0)
             self.reader = os.open(f'/proc/self/fd/{fd}', os.O_RDONLY | os.O_CLOEXEC)
         finally:
             os.close(fd)
-        self.version = self.drive_version = 0
+        self.version = self.drive_version = self.sonar_version = 0
+        self.split_sonar = False
+        self.sonar_patches = 0
         self.split_drive = False
         self.builds = self.published = self.superseded = self.drive_patches = 0
         self.errors = self.invalidated_us = self.delay_us = self.build_us = 0
@@ -56,6 +61,7 @@ class DecisionSlot:
     def metrics(self):
         return dict(slotBuilds=self.builds, slotPublished=self.published, slotRenewals=self.renewals,
                     slotSuperseded=self.superseded, slotDriveWrites=self.drive_patches,
+                    slotSonarWrites=self.sonar_patches,
                     slotErrors=self.errors, slotDelayUs=self.delay_us, slotBuildUs=self.build_us)
 
     def publish_drive(self, value, ticket, stamp):
@@ -89,6 +95,44 @@ class DecisionSlot:
         self.buffer[p:p+4] = header[:4]
         self.drive_patches += 1
 
+    def publish_sonar(self, samples, channels, key, update, ticket):
+        """Publish a whole bank under the sample lock, before replacing the input.
+        The oldest individual reading bounds the lifetime of the whole bank.
+        Missing or expired data goes through ordinary telemetry instead.
+        """
+        p = SONAR_OFFSET
+        self.buffer[p:p+4] = INVALID
+        self.sonar_version += 1
+        start = int(update[1] * 1e6)
+        bank = {}
+        until = start + int(SONAR_MAX_AGE * 1e6)
+        try:
+            for ch in channels:
+                name = f'ultrasonic_{ch}'
+                sid, stamp, reading = update if key == name else samples.get(name, (0, 0, None))
+                until = min(until, int((stamp + SONAR_MAX_AGE) * 1e6))
+                if not sid or not isinstance(reading, dict) or not reading or until <= start:
+                    self.invalidate('ultrasonic', refresh=True)
+                    return
+                bank[str(ch)] = dict(reading, id=sid)
+            body = json.dumps(dict(ticket=ticket, ultrasonic=bank), separators=(',',':'),
+                              allow_nan=False).encode()
+            if len(body) > SONAR_LIMIT:
+                raise ValueError('oversized sonar bank')
+            header = HEADER.pack(1 + self.sonar_version % 0xffffffff, len(body),
+                                 zlib.crc32(body), start, until)
+        except (ValueError, TypeError, OverflowError, struct.error):
+            self.errors += 1
+            self.invalidate('ultrasonic', refresh=True)
+            return
+        if not self.split_sonar:
+            self.invalidate('ultrasonic', refresh=True)
+            self.split_sonar = True
+        self.buffer[p+HEADER.size:p+HEADER.size+len(body)] = body
+        self.buffer[p+4:p+HEADER.size] = header[4:]
+        self.buffer[p:p+4] = header[:4]
+        self.sonar_patches += 1
+
     def invalidate(self, source='changed', *, refresh=False):
         # Never assemble a snapshot on the sensor or command thread.
         self.buffer[:4] = INVALID
@@ -97,6 +141,9 @@ class DecisionSlot:
         if source in ('drive_status', 'reset', 'writer_error'):
             self.buffer[DRIVE_OFFSET:DRIVE_OFFSET+4] = INVALID
             self.split_drive = False
+        if source.startswith('ultrasonic') or source in ('reset', 'writer_error'):
+            self.buffer[SONAR_OFFSET:SONAR_OFFSET+4] = INVALID
+            self.split_sonar = False
         if refresh and not self.invalidated_us:
             self.invalidated_us = time.monotonic_ns() // 1000
         elif not refresh:

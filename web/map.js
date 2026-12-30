@@ -434,6 +434,22 @@ function createWaypointPlanner() {
       }
       return true;
     }
+    // Grid joins near the axle can flip the steering bearing between plans.
+    // Look past only the short prefix of the active waypoint leg. Require
+    // the preferred lane and the full padded pivot disk at both ends and
+    // throughout the shortcut, including live hits and blind-sector memory.
+    function smoothDeparture(leg, finalGap = preferredSideGap) {
+      if (!request.allowPartial || request.directOnly || request.exitRequired ||
+          !request.footprint || !pivotOrigin || leg.length < 2) return;
+      const from = request.pose;
+      let i = 0;
+      while (i < leg.length-1 && distance(from,leg[i]) <= request.radius/3) i++;
+      if (!i || distance(from,leg[i]) <= request.radius/3) return;
+      const gap = i === leg.length-1 ? finalGap : preferredSideGap;
+      if (straightCorridor(from,leg[i],false,null,gap) &&
+          arcClear(from,leg[i],request.radius+.03,request.obstacles,memory))
+        leg.splice(0,i);
+    }
     // A straight sweep proves feasibility, not that the shortcut is the
     // best route. Compare against the normal inflated turning-disk path
     // before cutting close to a wall. This is worker-only, never a new
@@ -453,6 +469,7 @@ function createWaypointPlanner() {
       if (start.center) leg.unshift(start.center);
       if (goal.center) leg.push(goal.center);
       leg.push(point);
+      if (first) smoothDeparture(leg,margin);
       // Use the same first corner as the controller. Validate the actual
       // world-space joins, including current and remembered LiDAR returns.
       while (leg.length>1 && distance(from,leg[0])<=.065) leg.shift();
@@ -802,6 +819,7 @@ function createWaypointPlanner() {
       if (start.center) leg.unshift(start.center);
       if (goal.center) leg.push(goal.center);
       leg.push(destination);
+      if (n===0) smoothDeparture(leg);
       legs.push(leg);
       straight.push(false);
       segmentStart = destination;
@@ -3300,6 +3318,17 @@ if (typeof module !== 'undefined' && module.exports) {
         }
       }
       const unseen = state.routeId && state.routeId !== latestRouteId;
+      // The parked scan check arrives several seconds after the final route event.
+      // Only update the matching completion message, without restoring old goals.
+      let completion = state.reason;
+      if (finished && completion === 'Returned to start' && state.homeCheck) {
+        const check = state.homeCheck;
+        const detail = check.state === 'agrees' ? 'LiDAR agrees' :
+          check.state === 'review' ? 'Check position' : 'LiDAR check inconclusive';
+        const offset = Number.isFinite(check.scanCm) ? ' · ' + check.scanCm.toFixed(1) + ' cm from start' : '';
+        completion += ' · ' + detail + offset;
+        if (!unseen && !running && !editing && guardMessage === state.reason) guardMessage = completion;
+      }
       if (state.routeId) latestRouteId = state.routeId;
       if (!state.running && !running && !(unseen && !editing && !goals.length && state.goals?.length)) {
         routeControls();
@@ -3330,7 +3359,7 @@ if (typeof module !== 'undefined' && module.exports) {
       loopToStart = Boolean(state.loopToStart);
       // A new loop returns to where this run starts. A paused loop keeps its original anchor.
       startPose = finished ? null : state.startPose || null;
-      guardMessage = state.reason || (running ? 'Navigating' : 'Route stopped');
+      guardMessage = completion || (running ? 'Navigating' : 'Route stopped');
       if (homeTrip?.id && running) guardMessage = (homeTrip.voice ? 'Voice move · ' : 'Coming home · ') + guardMessage;
       if (!running) { invalidateRoute(); planRoute(); }
       routeControls();

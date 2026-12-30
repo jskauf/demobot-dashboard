@@ -190,3 +190,36 @@ test('an existing bend resists small clearance changes and releases in open spac
   assert(planner.plan({...q,obstacles:[[1,-.46]],keepBend:true}).straight[0]);
   assert(planner.plan({...q,keepBend:true}).straight[0]);
 });
+
+test('a short steering corner can be bypassed without changing the waypoint or a required exit',()=>{
+  const {planner,q}=setup();
+  q.obstacles=[[.49,-.13]];
+  const raw=planner.plan({...q,exitRequired:true}).legs[0];
+  const [near,next]=raw;
+  assert.ok(Math.hypot(...near)>.065 && Math.hypot(...near)<radius/3);
+  assert.ok(Math.hypot(...next)>.3);
+  const plan=planner.plan(q);
+  assert.deepEqual(plan.legs[0],raw.slice(1));
+  assert.deepEqual(plan.legs[0].at(-1),goal);
+  assert.equal(plan.straight[0],false);
+  assert.deepEqual(plan.pivotOrigin,start.slice(0,2));
+  assert.deepEqual(planner.plan({...q,allowPartial:false}).legs[0],raw);
+});
+
+test('keep the short corner if the wider lane or next pivot is not proved clear',()=>{
+  const {planner,q}=setup();
+  q.obstacles=[[.49,-.13]];
+  const raw=planner.plan({...q,exitRequired:true}).legs[0];
+  const next=raw[1];
+  // The first hit clips the preferred lane behind the axle. The second
+  // overlaps the next turn disk once the observation radius is included.
+  for(const key of ['remembered','obstacles']) {
+    for(const hit of [[-.52,-.15],[-.34,.54,.10]]) {
+      const req={...q,[key]:[...q[key],hit]};
+      assert.ok(planner.checkStraight({...req,goals:[next]}));
+      const plan=planner.plan(req);
+      assert.ok(plan.pivotOrigin);
+      assert.deepEqual(plan.legs[0],raw);
+    }
+  }
+});

@@ -23,17 +23,17 @@ function gridHeader(packet) {
   return {...g, compressed:packet.subarray(end+1)};
 }
 
-function decodeGrid(g) {
+function decodeGrid(g, superseded) {
   const size = g.width*g.height;
   const {buffer, engine} = inflateSync(g.compressed, {maxOutputLength:size, info:true});
   check(buffer.length === size && engine.bytesWritten === g.compressed.length, 'cell count');
-  return nativeGrid(buffer, g);
+  return nativeGrid(buffer, g, superseded);
 }
 
 // Exact equivalent of gridFromPixels for dashboard.map_image's palette.
 // Native rows already run from the ROS origin upward. Values 0..16 have
 // red >= 155, 17..100 are occupied, and 101..255 map to unknown red 18.
-function nativeGrid(raw, {width:w, height:h, resolution:r, id, origin}) {
+function nativeGrid(raw, {width:w, height:h, resolution:r, id, origin}, superseded) {
   const stride = Math.ceil(Math.max(w,h)/640);
   const width = Math.floor(w/stride), height = Math.floor(h/stride);
   const detail = r === .01 && stride <= 4 ? stride : 1;
@@ -58,16 +58,26 @@ function nativeGrid(raw, {width:w, height:h, resolution:r, id, origin}) {
     return true;
   }
   for (let gy=0; gy<height; gy++) for (let gx=0; gx<width; gx++) {
+    // The planner worker cannot receive queued messages during this pass.
+    // Check the shared revision at row boundaries. Never return partial cells.
+    if (!gx && !(gy & 7) && superseded?.()) return null;
     const index = gy*width+gx, base = gy*stride*w+gx*stride;
-    // The large saved floor is mostly unknown 5x5 blocks. Skip a block
-    // only after checking every byte. None can be a solitary pinhole.
-    if (stride === 5 && raw[base] === 255) {
+    // Most of a large floor is uniformly free or unknown. Two overlapping
+    // words per row check every byte for strides 4..8. A uniform unknown
+    // block cannot contain a solitary pinhole. Mixed blocks take the full path.
+    if (stride >= 4 && stride <= 8 && (raw[base] === 255 || raw[base] === 0)) {
+      const word = raw[base] ? 0xffffffff : 0;
       let full = true;
-      for (let j=0; j<5; j++) {
+      for (let j=0; j<stride; j++) {
         const start = base+j*w;
-        if (raw.readUInt32LE(start) !== 0xffffffff || raw[start+4] !== 255) { full=false; break; }
+        if (raw.readUInt32LE(start) !== word || raw.readUInt32LE(start+stride-4) !== word) {
+          full=false; break;
+        }
       }
-      if (full) { free[index]=0; unknown[index]=1; continue; }
+      if (full) {
+        if (word) { free[index]=0; unknown[index]=(1 << (detail*detail))-1; }
+        continue;
+      }
     }
     let mask = 0;
     block: for (let j=0; j<stride; j++) for (let k=0; k<stride; k++) {

@@ -15,7 +15,7 @@ GEOMETRY = json.loads((ROOT/'geometry.json').read_text())
 ZERO = (0., 0., 0.)
 
 
-def rows(t=10, actual=ZERO, estimate=ZERO, sides=True, wall=1.6):
+def rows(t=10, actual=ZERO, estimate=ZERO, sides=True, wall=1.6, count=5):
     # Intersect beams from the real mount with three sides of a room.
     x, y, yaw = actual
     mount = GEOMETRY['lidar']
@@ -29,7 +29,7 @@ def rows(t=10, actual=ZERO, estimate=ZERO, sides=True, wall=1.6):
             distance = min(distance, ((.8 if angle > 0 else -1.1)-y)/math.sin(angle))
         points.append([(-i/2)%360, distance, 9])
     result = []
-    for i in range(5):
+    for i in range(count):
         now = t+i*.1
         stamp = round(1000*now)
         result.append((7, dict(stamp=now, period=.1, slot_count=720, points=points),
@@ -39,8 +39,8 @@ def rows(t=10, actual=ZERO, estimate=ZERO, sides=True, wall=1.6):
     return result
 
 
-def view(t=10, **kw):
-    return parked_view(rows(t, **kw), 7, t+.5, GEOMETRY)
+def view(t=10, count=12, **kw):
+    return parked_view(rows(t, count=count, **kw), 7, t+count*.1, GEOMETRY)
 
 
 class ParkedViews(unittest.TestCase):
@@ -95,10 +95,42 @@ class ParkedViews(unittest.TestCase):
         self.assertAlmostEqual(check['scanCm'], 2.6, delta=.3)
 
     def test_moving_surface_does_not_disappear_in_a_pooled_cloud(self):
-        data = rows(20)
-        data[2] = rows(20, wall=3.)[2]
-        end = parked_view(data, 7, 20.5, GEOMETRY)
+        data = rows(20, count=12)
+        data[4:8] = rows(20, wall=3., count=12)[4:8]
+        end = parked_view(data, 7, 21.2, GEOMETRY)
         self.assertEqual(compare_home(view(), end, 7, ZERO, ZERO)['state'], 'inconclusive')
+
+    def test_independent_windows_required(self):
+        check = compare_home(view(), view(20,count=5), 7, ZERO, ZERO)
+        self.assertEqual(check['state'], 'inconclusive')
+        for n in (6, 8, 9, 12):
+            check = compare_home(view(), view(20,count=n), 7, ZERO, ZERO)
+            self.assertEqual(check['state'], 'agrees')
+            self.assertEqual(check['groups'], min(3, n//3))
+            self.assertEqual(check['sweeps'], n)
+            self.assertEqual(check['spreadCm'], 0.)
+
+    def test_opposite_signed_offsets_do_not_confirm_same_radius(self):
+        data = rows(20, actual=(.011, 0., 0.), count=8)
+        # Keep wheel odometry stationary but shift the observed surfaces.
+        for i, row in enumerate(rows(20, actual=(-.011, 0., 0.), count=8)):
+            if i >= 4:
+                data[i] = (7, row[1], *data[i][2:])
+        end = parked_view(data, 7, 20.8, GEOMETRY)
+        check = compare_home(view(), end, 7, ZERO, ZERO)
+        self.assertEqual(check['state'], 'inconclusive')
+        self.assertGreater(check['spreadCm'], 1.5)
+        self.assertNotIn('scanCm', check)
+
+    def test_a_review_cannot_be_averaged_away(self):
+        data = rows(20, actual=(.01, 0., 0.), count=12)
+        for i, row in enumerate(rows(20, actual=(.02, 0., 0.), count=12)):
+            if i >= 8:
+                data[i] = (7, row[1], *data[i][2:])
+        end = parked_view(data, 7, 21.2, GEOMETRY)
+        check = compare_home(view(), end, 7, ZERO, ZERO)
+        self.assertEqual(check['state'], 'review')
+        self.assertLess(check['differenceCm'], 1.5)
 
     def test_review_when_only_the_settled_map_is_outside(self):
         estimate = (.054, 0., 0.)
@@ -163,6 +195,18 @@ class PassiveObserver(unittest.TestCase):
             self.s.settled_check('loop',7)
         self.assertEqual(self.s.state,dict(routeId='other'))
         log.assert_not_called()
+
+    @patch('builtins.print')
+    def test_reject_incomplete_packet_during_fit(self, log):
+        self.feedback.side_effect = [self.feedback.return_value, dict(pose=ZERO)]
+        self.s.settled_check('loop',7)
+        self.assertNotIn('homeCheck',self.s.state)
+
+    @patch('builtins.print')
+    def test_reject_correction_during_fit(self, log):
+        self.feedback.side_effect = [self.feedback.return_value, dict(pose=(.025,0,0), odom_pose=ZERO)]
+        self.s.settled_check('loop',7)
+        self.assertEqual(self.s.state['homeCheck']['state'],'inconclusive')
 
     @patch('builtins.print')
     def test_refuse_to_fit_after_wheels_moved(self, log):

@@ -67,6 +67,37 @@ class SharedDecisions(unittest.TestCase):
             self.assertEqual(self.region.buffer[slot.DRIVE_OFFSET:slot.DRIVE_OFFSET+4], slot.INVALID)
             self.assertFalse(self.region.split_drive)
 
+    def test_sonar_independent_updates_expire_at_oldest_reading_and_stop_invalidates(self):
+        d = self.dashboard()
+        with patch.object(d.routes,'proc',object()), patch.object(d.routes,'cancelled',False), patch.object(d.routes,'state',{}):
+            for ch in d.channels:
+                d.record(f'ultrasonic_{ch}', dict(state='live',meters=.4))
+            self.assertTrue(self.region.prepare(d))
+            before = self.header()
+            d.record('ultrasonic_3', dict(state='live', meters=.05))
+            self.assertEqual(before, self.header())
+            self.assertFalse(self.region.wake.is_set())
+            off = slot.SONAR_OFFSET
+            seq,size,crc,_,expiry = slot.HEADER.unpack_from(self.region.buffer,off)
+            self.assertTrue(seq)
+            self.assertEqual(expiry, int((d.samples['ultrasonic_0'][1] + slot.SONAR_MAX_AGE)*1e6))
+            raw = os.pread(self.region.reader, size, off + slot.HEADER.size)
+            self.assertEqual(zlib.crc32(raw), crc)
+            normal = json.loads(slot.snapshot_reply(d,None)[1])
+            self.assertNotIn('_sonarBlock', normal)
+            self.assertEqual(json.loads(raw), dict(ticket=2, ultrasonic=normal['ultrasonic']))
+            self.assertEqual(normal['ultrasonic']['3']['meters'], .05)
+            d.record('ultrasonic_stop', 'blocked')
+            self.assertEqual(self.header()[0], 0)
+            self.assertFalse(self.region.split_sonar)
+            self.assertEqual(self.region.buffer[off:off+4], slot.INVALID)
+            self.assertTrue(self.region.prepare(d))
+            _,_,reading = d.samples['ultrasonic_0']
+            d.samples['ultrasonic_0'] = (3, time.monotonic()-2, reading)
+            d.record('ultrasonic_2', dict(state='live', meters=.42))
+            self.assertFalse(self.region.split_sonar)
+            self.assertEqual(self.header()[0], 0)
+
     def test_invalid_drive_cannot_leave_a_previous_publication_live(self):
         d = self.dashboard()
         with patch.object(d.routes,'proc',object()), patch.object(d.routes,'cancelled',False), \

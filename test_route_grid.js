@@ -187,3 +187,49 @@ test('moving an occupied pixel inside the same coarse cell revokes a prior grant
   controller.setGridId(85,blocked);
   assert.equal(controller.status().legs.length,0);
 });
+
+test('coalescing drops an obsolete revision during the native pass without returning partial cells',()=>{
+  const tile=gridHeader(packet(Buffer.alloc(4800),{width:48,height:100}));
+  let polls=0;
+  assert.equal(decodeGrid(tile,()=>++polls===3),null);
+  assert.equal(polls,3);
+  assert.deepEqual(decodeGrid(tile,()=>false),decodeGrid(tile));
+});
+
+test('a newer in-flight packet must match the shared revision, reset and instance',async t=>{
+  const revision=new BigInt64Array(new SharedArrayBuffer(8));
+  // Same revision sequence as the delayed startup. Include high bits in
+  // the second sequence to catch accidental truncation to 32 bits.
+  let response, observed;
+  const server=http.createServer((req,res)=>{
+    Atomics.store(revision,0,BigInt(observed));
+    res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':response.length});
+    res.end(response);
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const worker=new Worker(require.resolve('./route_runner.js'),{workerData:{revision},env:{...process.env,
+    BOTBOX_CONTROL_SOCKET:'',BOTBOX_DASHBOARD_URL:'http://127.0.0.1:'+server.address().port}});
+  t.after(async()=>{await worker.terminate();server.close()});
+  async function exchange(id, received, latest, extra={}) {
+    observed=latest;
+    response=packet(undefined,{id:received,...extra});
+    Atomics.store(revision,0,BigInt(id));
+    const reply=once(worker,'message',{signal:AbortSignal.timeout(4000)});
+    worker.postMessage({type:'grid',request:{...meta,id}});
+    return (await reply)[0];
+  }
+  for (const shift of [0,2**40]) {
+    const a=559767+shift, b=a+100, c=b+100;
+    assert.equal((await exchange(a,a,b)).type,'superseded');
+    assert.equal((await exchange(a,b,a)).type,'superseded');
+    const reply=await exchange(b,c,c);
+    assert.equal(reply.type,'grid',reply.reason);
+    assert.equal(reply.id,c);
+    assert.deepEqual(reply.grid.free,new Uint8Array(256).fill(1));
+    assert.equal((await exchange(b,c,c,{ticket:6})).type,'error');
+    assert.equal((await exchange(b,c,c,{instance:'b'.repeat(32)})).type,'error');
+    assert.equal((await exchange(b,a,c)).type,'error');
+    assert.equal((await exchange(b,b,b+2**32)).type,'superseded');
+  }
+});

@@ -1,5 +1,6 @@
 """Read-only comparison of the parked LiDAR views at the ends of a loop."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import combinations
 import math
 
 import numpy as np
@@ -50,7 +51,7 @@ def parked_view(rows, ticket, now, geometry):
     return View(ticket, last, tuple(reversed(scans)), geometry) if len(scans) >= 3 else None
 
 
-def _cloud(view):
+def _sweeps(view):
     mount = view.geometry['lidar']
     groups = []
     for scan in view.scans:
@@ -68,7 +69,12 @@ def _cloud(view):
         if (np.mean(first.query(group)[0] < .04) < .70 or
                 np.mean(cKDTree(group).query(groups[0])[0] < .04) < .70):
             return None
-    return np.vstack(groups)
+    return groups
+
+
+def _cloud(view):
+    groups = _sweeps(view)
+    return np.vstack(groups) if groups else None
 
 
 def _rotation(angle):
@@ -113,7 +119,7 @@ def _fit(reference, probe, seed):
 _DIRECTIONS = np.array([(math.cos(i*math.pi/8), math.sin(i*math.pi/8)) for i in range(16)])
 
 
-def compare_clouds(a, b, home, settled):
+def compare_clouds(a, b, home, settled, *, include_transform=False):
     """Estimate the offset in the start frame, with reciprocal matching."""
     seed = np.r_[(np.array(settled[:2])-home[:2]) @ _rotation(-home[2]),
                  math.remainder(settled[2]-home[2], math.tau)]
@@ -129,9 +135,12 @@ def compare_clouds(a, b, home, settled):
     review = (radius > .05 or abs(x[2]) > math.radians(5)
               or not _near(seed, (0, 0, 0), .05, math.radians(5))
               or not _near(x, seed, .015, math.radians(1)))
-    return dict(state='review' if review else 'agrees', scanCm=round(100*radius, 2),
-                scanDeg=round(math.degrees(abs(x[2])), 2), differenceCm=round(100*delta, 2),
-                overlap=round(min(forward[1], backward[1]), 3))
+    result = dict(state='review' if review else 'agrees', scanCm=round(100*radius, 2),
+                  scanDeg=round(math.degrees(abs(x[2])), 2), differenceCm=round(100*delta, 2),
+                  overlap=round(min(forward[1], backward[1]), 3))
+    if include_transform:
+        result['transform'] = x
+    return result
 
 
 def compare_home(before, after, ticket, home, settled):
@@ -140,4 +149,36 @@ def compare_home(before, after, ticket, home, settled):
             or not _near(after.pose, settled, .02, .02)
             or before.scans[-1]['stamp'] >= after.scans[0]['stamp']):
         return dict(state='inconclusive', reason='No matching pair of parked views')
-    return compare_clouds(_cloud(before), _cloud(after), home, settled)
+    # Match non-overlapping return windows to the same pre-drive reference.
+    # Keep the original reference size and test stability across *all* return
+    # sweeps before splitting, so a changing surface cannot hide at a boundary.
+    count = len(after.scans)
+    groups = min(3, count // 3)
+    stats = dict(groups=groups, sweeps=count)
+    if groups < 2:
+        return dict(state='inconclusive', reason='Need two parked scan groups', **stats)
+    reference = _cloud(replace(before, scans=before.scans[-5:]))
+    sweeps = _sweeps(after)
+    if reference is None or sweeps is None:
+        return dict(state='inconclusive', reason='Unstable or incomplete parked view', **stats)
+
+    checks = []
+    for i in range(groups):
+        points = np.vstack(sweeps[i*count//groups:(i+1)*count//groups])
+        check = compare_clouds(reference, points, home, settled, include_transform=True)
+        if check['state'] == 'inconclusive':
+            return {**check, **stats}
+        checks.append(check)
+    # Compare signed transforms. Two offsets of equal magnitude may actually
+    # be on opposite sides of Home. Use the reciprocal-fit limits here too.
+    pairs = list(combinations([c['transform'] for c in checks], 2))
+    stats.update(spreadCm=round(100*max(math.dist(a[:2], b[:2]) for a, b in pairs), 2),
+                 spreadDeg=round(math.degrees(max(abs(math.remainder(a[2]-b[2], math.tau))
+                                                  for a, b in pairs)), 2))
+    if any(not _near(a, b, .015, math.radians(1)) for a, b in pairs):
+        return dict(state='inconclusive', reason='Parked scan groups disagree', **stats)
+    # Report typical distances but retain a review from any single fit.
+    return dict(state='review' if any(c['state'] == 'review' for c in checks) else 'agrees',
+                overlap=min(c['overlap'] for c in checks),
+                **{key: round(float(np.median([c[key] for c in checks])), 2)
+                   for key in ('scanCm', 'scanDeg', 'differenceCm')}, **stats)
