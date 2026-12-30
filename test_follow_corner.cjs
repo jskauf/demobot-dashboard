@@ -8,7 +8,7 @@ const layout=require('./geometry.json');
 // Run the production supervisor protocol with simulated differential wheels.
 // Walk along x then around the corner in y. Once hidden, only empty exposures,
 // a tag distance and the robot's own sensors reach the worker.
-async function corner(side=1,fault='',until=1220,offset=0) {
+async function corner(side=1,fault='',until=2280,offset=0) {
   const step=makeRunner({supervised:true}), rows=[], trace=[];
   const cells=Buffer.alloc(400*400);
   // Inside corner of an L-shaped passage. A diagonal shortcut would
@@ -23,33 +23,38 @@ async function corner(side=1,fault='',until=1220,offset=0) {
   let dispatch,x=0,y=0,yaw=0,camera;
   for(let i=1;i<=until;i++) {
     const t=20000+i*25, f=Math.floor(i*.75), dt=.025;
+    const full=fault.startsWith('full');
+    const inject=i>=(full?1310:fault==='lateOwner'?720:fault.startsWith('sweep')?970:152);
     const v=dispatch?.v||0,w=dispatch?.w||0;
     const rpm=[Math.round(40*(v+.6*w)),Math.round(40*(v-.6*w))];
     const scale=2*Math.PI*layout.wheel_radius_m/60*(fault==='slow' && i>=120 ? .40 : 1);
     x+=dt*scale*(rpm[0]+rpm[1])*.5*Math.cos(yaw);
     y+=dt*scale*(rpm[0]+rpm[1])*.5*Math.sin(yaw);
-    yaw+=dt*scale*(rpm[1]-rpm[0])/layout.wheel_track_m;
-    const lost=i>=120, inject=i>=(fault==='lateOwner'?720:fault.startsWith('sweep')?970:152);
+    const rotation=inject && fault==='fullReverse' ? -1 : inject && fault==='fullSlow' ? .55 : 1;
+    yaw+=rotation*dt*scale*(rpm[1]-rpm[0])/layout.wheel_track_m;
+    const lost=i>=120;
     const px=offset+1.03+Math.min(.42,Math.max(0,i-16)*.008);
     const py=fault==='straight'?0:side*Math.min(2.25,Math.max(0,(i-70)*.011));
     const r=Math.hypot(px-x,py-y);
     const cm=inject && fault==='near'?133:Math.round(Math.hypot(r,.8)*100);
-    if (!inject || fault!=='radio') rows.push([t-3,1,i,cm],[t-2,2,i,cm]);
-    const back=inject && ['owner','other','lateOwner','sweepOwner','sweepOther'].includes(fault);
-    if (!camera || (f+1!==camera.frame && !(inject && fault==='freeze'))) {
+    if (!inject || !['radio','fullRadio'].includes(fault)) rows.push([t-3,1,i,cm],[t-2,2,i,cm]);
+    const back=inject && ['owner','other','lateOwner','sweepOwner','sweepOther','fullOwner','fullOther'].includes(fault);
+    if (!camera || (f+1!==camera.frame && !(inject && ['freeze','fullFreeze'].includes(fault)))) {
       const a=back?0:Math.atan2(py-y,px-x)-yaw;
       const center=(602-685*a*(1+.048*a*a))/1280;
       const boxes=lost && !back?[]:[[center-.085,.02,center+.085,.96,.96]];
-      camera={frame:f+1,periodMs:33,stamp:t-35,boxes,reid:boxes.map(()=>back&&['other','sweepOther'].includes(fault)?other:owner)};
+      camera={frame:f+1,periodMs:33,stamp:t-35,boxes,reid:boxes.map(()=>back&&['other','sweepOther','fullOther'].includes(fault)?other:owner)};
     }
     const points=Array.from({length:50},(_,j)=>[j-25,4,47]);
-    if (inject && ['hit','sweepHit'].includes(fault)) points.push([0,.37,47]);
-    const pose=[x+(inject && fault==='shift' ? .10 : 0),y,yaw];
+    if (inject && ['hit','sweepHit','fullHit'].includes(fault)) points.push([0,.37,47]);
+    const wrapped=Math.atan2(Math.sin(yaw),Math.cos(yaw));
+    const pose=[x+(inject && fault==='shift' ? .10 : 0),y,
+      wrapped+(inject && fault==='fullMapJump' ? .10 : 0)];
     if (inject && fault==='reject') dispatch={...dispatch,v:0,w:0};
-    const o=await step({mono:t,seq:i,dispatch,enabled:!(inject&&fault==='pause'),generation:1,after:0,layout,spacing:13,height:80,
+    const o=await step({mono:t,seq:i,dispatch,enabled:!(inject&&['pause','fullPause'].includes(fault)),generation:1,after:0,layout,spacing:13,height:80,
       grid:i===1?grid:null,radio:{epoch:'live',now:t,online:[1,2],rows:rows.slice(-96)},camera,
       sensors:{clock_ms:t,ros:{online:true},drive:{level:1,armed:true,online:true,rpm,rpm_stamp_ms:t-15,rpm_sample_id:i},
-        mapping:{id:1,reset:{ticket:1},pose,odom_pose:[x,y,yaw],odom_stamp_ms:t-30,pose_stamp_ms:t-30,
+        mapping:{id:1,reset:{ticket:1},pose,odom_pose:[x,y,wrapped],odom_stamp_ms:t-30,pose_stamp_ms:t-30,
           pose_received_ms:t-20,wheels_online:true},lidar:{id:i,stamp:(t-60)/1000,points}}});
     trace[i]={...o,x,y,yaw};
     assert(o.active,i+' '+o.reason);
@@ -58,7 +63,7 @@ async function corner(side=1,fault='',until=1220,offset=0) {
   return trace;
 }
 
-test('Follow finishes either measured bend, sweeps both ways, then holds the arrival heading',async()=>{
+test('Follow finishes either bend, looks both ways and turns once through wrapped headings',async()=>{
   for (const side of [1,-1]) {
     const r=await corner(side), lost=r.slice(120);
     assert(r[119].trailSize>=6);
@@ -78,12 +83,18 @@ test('Follow finishes either measured bend, sweeps both ways, then holds the arr
     assert(arrived>760 && side*r[arrived].y>.35 && r[arrived].x>1.4);
     const finish=r.slice(arrived), heading=r[arrived].yaw;
     assert(finish.every(o=>!o.v && !o.tracing));
-    for (const leg of [1,2,3]) {
+    for (const leg of [1,2,3,4]) {
       const turns=finish.filter(o=>o.searchLeg===leg);
       assert(turns.length>9 && turns.slice(0,9).every(o=>!o.w));
       assert(turns.some(o=>o.searching && Math.sign(o.w)*side===(leg===2?1:-1)));
     }
-    assert(Math.abs(r.at(-1).yaw-heading)<.035);
+    const spin=finish.filter(o=>o.searchLeg===4);
+    const fullAngle=side*(r.at(-1).yaw-spin[0].yaw);
+    assert(Math.abs(fullAngle-2*Math.PI)<.015);
+    assert(Math.abs(side*(r.at(-1).yaw-heading)-2*Math.PI)<.035);
+    assert(spin.at(-1).searchDegrees>358 && spin.at(-1).searchDegrees<360);
+    assert(spin.every(o=>!o.w || (o.w*side<0 && Math.abs(o.w)<=.24 && o.remaining<=75)));
+    assert(finish.slice(finish.indexOf(spin.at(-1))+1).every(o=>!o.v&&!o.w&&!o.searchLeg));
     assert(r.slice(-40).every(o=>!o.v&&!o.w&&!o.searching));
   }
 });
@@ -119,7 +130,7 @@ test('first box brakes and only verified original wearer resumes ordinary pursui
 
 test('a longer approach and bend get a larger fixed budget with rolling clearance checks',async()=>{
   const short=await corner(1,'',135);
-  const long=await corner(1,'',1650,1.38);
+  const long=await corner(1,'',2630,1.38);
   const trail=long.slice(120).filter(o=>o.tracing);
   assert(trail.length>1000 && trail[0].trailLength>2.8);
   assert(trail[0].trailBudgetMs>short[120].trailBudgetMs+8000);
@@ -145,4 +156,28 @@ test('the end sweep brakes for new obstacles and needs the original wearer to re
     if (fault==='sweepOwner') assert(r.at(-1).target && r.at(-1).v>0);
     else assert(r.slice(971).every(o=>!o.v&&!o.w&&!o.searching&&!o.target));
   }
+});
+
+test('the full turn stops on a new box and only resumes Follow for the original wearer',async()=>{
+  for(const fault of ['fullOwner','fullOther']) {
+    const r=await corner(1,fault,1370);
+    assert(r[1309].searchLeg===4 && r[1309].w<0);
+    assert(r.slice(1311,1313).every(o=>!o.v&&!o.w&&!o.searching&&!o.target));
+    if(fault==='fullOwner') assert(r.at(-1).target && r.at(-1).v>0);
+    else assert(r.slice(1311).every(o=>!o.v&&!o.w&&!o.target));
+  }
+});
+test('a full turn cannot restart after a live fault or a reversal',async()=>{
+  for(const fault of ['fullHit','fullMapJump','fullPause','fullRadio','fullFreeze','fullReverse']) {
+    const r=await corner(1,fault,1410);
+    assert(r[1309].searchLeg===4 && r[1309].w<0,fault);
+    const first=['fullRadio','fullFreeze','fullReverse'].includes(fault)?1316:1310;
+    assert(r.slice(first).every(o=>!o.v&&!o.w&&!o.searchLeg),fault);
+  }
+});
+test('a slow full turn hits a fixed deadline and never starts another turn',async()=>{
+  const r=await corner(1,'fullSlow',2700);
+  const spin=r.filter(o=>o?.searchLeg===4);
+  assert(spin.length && spin.at(-1).searchDegrees>180 && spin.at(-1).searchDegrees<330);
+  assert(r.slice(-200).every(o=>!o.v&&!o.w&&!o.searchLeg));
 });

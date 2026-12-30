@@ -5396,8 +5396,30 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
     }
     a.lease=Math.min(75,a.end-t,120-(clock-a.stamp),140-radio.age,200-(clock-Math.min(...times)));
     if (a.path) return traceBend(a,odom,radio,brake);
-    let dir=a.dir;
-    if (a.sweep) {
+    let dir=a.dir, demand=.18;
+    if (a.sweep?.spin) {
+      // One complete revolution after the quick sweep has returned to
+      // center. Count signed increments, since both pose streams can wrap
+      // at +/-pi. Never convert a reversal into additional forward progress.
+      const sweep=a.sweep, spin=sweep.spin;
+      const step=dir*angleDiff(odom[2],spin.odomYaw??a.odom[2]);
+      const mappedStep=dir*angleDiff(lastPose[2],spin.mapYaw??a.pose[2]);
+      spin.odomYaw=odom[2];
+      spin.mapYaw=lastPose[2];
+      spin.angle+=step;
+      spin.mapped+=mappedStep;
+      const progress=Math.max(spin.angle,spin.mapped);
+      if (!Number.isFinite(progress) || distance(odom,sweep.odom)>.03 ||
+          distance(lastPose,sweep.pose)>.03 || Math.abs(spin.angle-spin.mapped)>.075 ||
+          Math.max(Math.abs(step),Math.abs(mappedStep))>.12 ||
+          spin.angle<spin.peak-.035) return brake();
+      spin.peak=Math.max(spin.peak,spin.angle);
+      const left=2*Math.PI-progress;
+      // Stop on the first estimate to complete the turn. No second
+      // attempt until the wearer has been verified again on a new path.
+      if (left<=.01) return brake();
+      demand=Math.min(.22,left);
+    } else if (a.sweep) {
       const sweep=a.sweep, goal=sweep.goals[sweep.index];
       const yaw=a.dir*angleDiff(odom[2],sweep.odom[2]);
       const mapped=a.dir*angleDiff(lastPose[2],sweep.pose[2]);
@@ -5407,7 +5429,12 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
           Math.abs(yaw-mapped)>.075 || Math.max(Math.abs(yaw),Math.abs(mapped))>.47 ||
           dir*angleDiff(odom[2],a.odom[2])<-.035) return brake();
       if (sign*(goal-yaw)<=.015 || sign*(goal-mapped)<=.015) {
-        if (++sweep.index===sweep.goals.length) return brake();
+        if (++sweep.index===sweep.goals.length) {
+          // The only entry to a full search is a completed quick look.
+          // Start a single fixed deadline, including the brake below.
+          sweep.spin={angle:0,mapped:0,peak:0};
+          a.end=t+700+Math.ceil(1250*2*Math.PI/trailTurnRate);
+        }
         // Never reverse a motor command until fresh wheel feedback shows
         // a complete stop and a new unrestricted pivot has been granted.
         route.stop('Settling search turn');
@@ -5423,7 +5450,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
       if (distance(p,ref)>.03 || yaw<-.035 || yaw>=.20) return brake();
     }
     intent={search:true,tag:true,tracking:false,advance:0,allowApproach:false,
-      error:dir*.18,aim:dir,observedError:dir*.18,turnCap:0};
+      error:dir*demand,aim:dir,observedError:dir*demand,turnCap:0};
     if (!segment) {
       segment=lastPose.slice(0,2);
       route.start({goals:[segment],level});
@@ -5432,7 +5459,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
     const out=route.command(intent);
     if (!out || !route.status().running) return stop(route.status().reason || 'Search stopped');
     if (out[0] || !(out[1]*dir<0) || Math.abs(out[1])>.24) return brake();
-    reason='Looking toward last sighting';
+    reason=a.sweep?.spin?'Searching 360° for wearer':'Looking toward last sighting';
     return out;
   }
   function traceBend(a,odom,radio,brake) {
@@ -6088,6 +6115,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
       trailLength:search?.path?.meters, trailBudgetMs:search?.path?.budgetMs,
       trailRemaining:search?.path ? Math.max(0,search.path.meters-search.path.best) : undefined,
       searchLeg:search?.sweep ? search.sweep.index+1 : undefined,
+      searchDegrees:search?.sweep?.spin ? search.sweep.spin.angle*180/Math.PI : undefined,
       trailSize:trail.length, detour:route.status().detour,
       blocker:route.status().blocker,stepMeters:route.status().stepMeters,shortCurve:route.status().shortCurve,
       preferStraight:intent?.preferStraight,
