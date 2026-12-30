@@ -6,6 +6,8 @@ const returnGoal = Object.freeze({pivot: .02, aim: .03, radius: .05, heading: Ma
 
 // This script also runs as the map's planning worker.
 const preferredSideGap = .18;
+// Reserve the smaller margin only for a verified, straight-only crossing.
+const passageSideGap = .10;
 
 // Preserve native extents only at wall edges on downsampled 1 cm maps.
 // A zero entry means the entire non-free tile stays blocked. Unknown-only
@@ -372,9 +374,10 @@ function createWaypointPlanner() {
     // its centre. Keep the coarse A* grid, live guards, voice and Follow
     // unchanged. An ambiguous or incomplete block has no such refinement.
     const stride = Math.round(step/.01);
-    let coarseOnly=false;
+    let passageSweep=false;
+    let projectedHits;
     function nativeSquare(x,y,i) {
-      if (coarseOnly || !request.allowPartial || request.directOnly || checkStraightOnly ||
+      if (passageSweep || !request.allowPartial || request.directOnly || checkStraightOnly ||
           i<0 || !map.single?.[i] || map.unknown?.[i] || stride<2 ||
           stride>15 || Math.abs(step-.01*stride)>1e-9) return null;
       const bit=map.single[i]-1;
@@ -476,7 +479,7 @@ function createWaypointPlanner() {
       const cellProjection = (Math.abs(ux) + Math.abs(uy)) / 2;
       for (let y = Math.floor(my - ey); y <= Math.floor(my + ey); y++) {
         for (let x = Math.floor(mx - ex); x <= Math.floor(mx + ex); x++) {
-          const i = index([x, y]);
+          const i = x>=0 && x<w && y>=0 && y<h ? y*w+x : -1;
           if (i >= 0 && map.free[i]) continue;
           const dx = x + 0.5 - mx, dy = y + 0.5 - my;
           // The rectangular sweep has square rear corners that extend past
@@ -486,6 +489,19 @@ function createWaypointPlanner() {
               (Math.hypot(x+.5-ax,y+.5-ay)-Math.SQRT1_2)*step > request.radius) continue;
           if (Math.abs(dx * ux + dy * uy) <= half + cellProjection &&
               Math.abs(dy * ux - dx * uy) <= side + cellProjection) {
+            // Project the entire occupied bounding rectangle, including any
+            // unknown pixels. An incomplete edge table keeps the full cell.
+            const e=(passageSweep || checkStraightOnly==='passage') && i>=0 &&
+              stride>=4 && stride<=7 && step===stride*.01 &&
+              map.edges?.length===map.free.length && map.edges[i];
+            if (e) {
+              const left=e&15,right=(e>>4)&15,bottom=(e>>8)&15,top=(e>>12)&15;
+              const sx=dx+(left-right)/(2*stride),sy=dy+(bottom-top)/(2*stride);
+              const rx=.5-(left+right)/(2*stride), ry=.5-(bottom+top)/(2*stride);
+              if (rx>0 && ry>0 &&
+                  (Math.abs(sx*ux+sy*uy)>half+Math.abs(ux)*rx+Math.abs(uy)*ry+1e-9 ||
+                   Math.abs(sy*ux-sx*uy)>side+Math.abs(uy)*rx+Math.abs(ux)*ry+1e-9)) continue;
+            }
             const square=nativeSquare(x,y,i);
             if (square) {
               // A lone native pixel outside the already verified hard
@@ -502,8 +518,13 @@ function createWaypointPlanner() {
           }
         }
       }
-      for (const hit of [...request.obstacles, ...(request.remembered || [])]) {
-        const [x, y] = gridPoint(hit);
+      // Reuse projections only within this request. A fresh scan always
+      // gets its own live and remembered hits, even on an unchanged grid.
+      projectedHits ??= [...request.obstacles, ...(request.remembered || [])].map(hit=>{
+        const [x,y]=gridPoint(hit);
+        return {x,y,hit};
+      });
+      for (const {x,y,hit} of projectedHits) {
         const along = (x - ax) * ux + (y - ay) * uy;
         const across = Math.abs((y - ay) * ux - (x - ax) * uy);
         if ((along >= back && along <= front && across <= side) ||
@@ -596,9 +617,16 @@ function createWaypointPlanner() {
               (checkStraightOnly==='passage' || Math.abs(Math.atan2(lateral,along)) <= .05))) return false;
         const end=[x+c*along,y+s*along];
         const stop=[x+c*(along+.05),y+s*(along+.05)];
+        if (checkStraightOnly==='passage') {
+          // The controller brakes before the bend. Check the earliest
+          // stopping point too, including any blind-sector observations.
+          const early=[end[0]-c*.065,end[1]-s*.065];
+          if (blocker(early,.03) || request.remembered.some(hit=>
+              distance(hit,early)<=request.radius+.03+(hit[2]||0))) return false;
+        }
         return !blocker(end,.03) && !usedDetail &&
           !request.remembered.some(hit => Math.hypot(end[0]-hit[0],end[1]-hit[1]) <= request.radius+.03+(hit[2]||0)) &&
-          straightCorridor(request.pose,stop,true);
+          straightCorridor(request.pose,stop,true,null,checkStraightOnly==='passage' ? passageSideGap : 0);
       }
       return !blocker(request.pose, .03) && !blocker(target) &&
         straightCorridor(request.pose, target) && !usedDetail;
@@ -825,7 +853,7 @@ function createWaypointPlanner() {
     // suggest a straight segment, but no guide cell grants motion. Validate
     // the actual padded rectangle, turn disks and all current observations.
     function passageLeg(from, start, target, goal, normal) {
-      if (!normal || !request.allowPartial || !pivotOrigin || request.exitRequired ||
+      if (!normal || !request.allowPartial || request.exitRequired || goal.center ||
           !request.footprint?.length || goal.reason || !map.edges || step<.025) return null;
       const length = leg => {
         let sum=0, a=from;
@@ -850,39 +878,91 @@ function createWaypointPlanner() {
       const guide=search(start.index,goal.index,18000,{w,h,open:lane,guide:true});
       if (!guide || guide.length>640 || !worthwhile((guide.length-1)*step)) return null;
       const turnAt=p=>!blocker(p,.03) && !rememberedAt(p) && !usedDetail;
-      if (!turnAt(from) || !turnAt(target)) return null;
-      const nodes=[from];
+      // The actual start was checked separately for pivotOrigin. A start
+      // without that disk must prove a zero-yaw exit below.
+      if (!turnAt(target)) return null;
+      const nodes=[from], cells=[start.index];
       for(let j=1;j<guide.length-1;j++) {
         if (!open[guide[j]]) continue;
         const p=world(guide[j]);
         if (distance(p,nodes.at(-1))<.14 || distance(p,target)<.14 || !turnAt(p)) continue;
         nodes.push(p);
+        cells.push(guide[j]);
       }
+      // For approaches where the guide leaves the pivotable region, sample
+      // both sides of the centreline. These are proposals only. Keep the
+      // same clearance tests at every possible turn.
+      const banks=[], entrances=[];
+      for (let k=1;k<nodes.length;k++) {
+        if (distance(nodes[k-1],nodes[k])>.4) entrances.push(nodes[k-1],nodes[k]);
+      }
+      for(let i=1;i<nodes.length;i++) {
+        const at=nodes[i], far=nodes[Math.min(i+1,nodes.length-1)], before=nodes[i-1];
+        const head=Math.atan2(far[1]-before[1],far[0]-before[0]);
+        const bank=[cells[i]];
+        const near=entrances.some(p=>distance(at,p)<.65);
+        if (near) for(const sign of [-1,1]) for(let n=1;n<=3;n++) {
+          const p=[at[0]-sign*Math.sin(head)*n*step,at[1]+sign*Math.cos(head)*n*step];
+          const k=index(cell(p));
+          if(open[k]&&turnAt(world(k))&&!bank.includes(k)) bank.push(k);
+        }
+        banks.push(bank);
+      }
+      nodes.length=cells.length=1;
+      for(const bank of banks)for(const k of bank){nodes.push(world(k));cells.push(k);}
       nodes.push(target);
-      const leg=[];
-      // Work back from the destination. A greedy shortcut can miss the
-      // last valid place to line up before a doorway.
+      cells.push(goal.index);
+      // Score backwards. Open spans keep normal steering and the wider
+      // margin. Charge extra for lining up, straight-only distance and each
+      // loss of side clearance, even if a diagonal would be shorter.
       const last=nodes.length-1, next=new Int32Array(nodes.length).fill(-1);
+      const costs=new Float64Array(nodes.length).fill(Infinity);
+      const narrow=new Uint8Array(nodes.length);
+      costs[last]=0;
       let probes=0;
       for(let i=last-1;i>=0;i--) {
         for (let j=last;j>i;j--) {
-          if (j!==last && next[j]<0) continue;
-          if (distance(nodes[i],nodes[j])>2.45) continue;
-          if (++probes>1200) return null;
-          if (straightCorridor(nodes[i],nodes[j],true)) {next[i]=j;break;}
+          if (!Number.isFinite(costs[j])) continue;
+          const a=nodes[i], b=nodes[j], d=distance(a,b);
+          if (d<.12) continue;
+          const cost=d+costs[j]+.12;
+          if (cost>=costs[i]) continue;
+          // A grid join can offset the start cell. It supplies no steering
+          // permission from the real axle. Require an actual straight exit.
+          const needsExit=!i && (!pivotOrigin || start.center);
+          const broad=!needsExit && visible(cells[i],cells[j],full);
+          if (!broad && (d>2.45 || cost+d+1>=costs[i])) continue;
+          if (++probes>10000) return null;
+          let gap=preferredSideGap;
+          if (!straightCorridor(a,b,true,null,gap)) {
+            if (broad) continue;
+            for (gap-=.02;gap>=passageSideGap-1e-9;gap-=.02) {
+              if (straightCorridor(a,b,true,null,gap)) break;
+            }
+            if (gap<passageSideGap-1e-9) continue;
+          }
+          const total=cost+(broad ? 0 : d+1+30*(preferredSideGap-gap));
+          if (total>=costs[i]) continue;
+          if (needsExit && !plan({...request,goals:[b]},'passage')) continue;
+          if (!broad) {
+            const ux=(b[0]-a[0])/d, uy=(b[1]-a[1])/d;
+            if (!turnAt([b[0]-.065*ux,b[1]-.065*uy]) ||
+                !straightCorridor(a,[b[0]+.05*ux,b[1]+.05*uy],true,null,passageSideGap)) continue;
+          }
+          costs[i]=total;
+          next[i]=j;
+          narrow[i]=!broad;
         }
       }
       if (next[0]<0) return null;
-      for(let i=0;i<last;) {
-        let j=next[i];
-        // Join open stretches only when a complete pivot disk fits along them.
-        while (j<last && arcClear(nodes[i],nodes[next[j]],request.radius+.03,request.obstacles,memory) &&
-            straightCorridor(nodes[i],nodes[next[j]],true)) j=next[j];
-        leg.push(nodes[j]);
-        i=j;
+      const leg=[];
+      let entry=-1;
+      for(let i=0;i<last;i=next[i]) {
+        if (narrow[i] && entry<0) entry=leg.length;
+        leg.push(nodes[next[i]]);
       }
       if (!worthwhile(length(leg))) return null;
-      return leg;
+      return {leg,entry};
     }
     // Only a waypoint route can approach a blocked goal. Keep the real goal
     // intact so each replan tries it first. Search the robot's component of
@@ -1041,14 +1121,15 @@ function createWaypointPlanner() {
       let path = goal.reason ? null : search(start.index, goal.index);
       if (n===0) {
         const detail=usedDetail;
-        coarseOnly=true;
+        passageSweep=true;
         const via=passageLeg(segmentStart,start,point,goal,path);
-        coarseOnly=false;
+        passageSweep=false;
         usedDetail=detail;
         if (via) {
           obstruction=null;
-          passageInfo={passage:true,constrained:!arcClear(segmentStart,via[0],request.radius+.03,request.obstacles,memory)};
-          legs.push(via);
+          passageInfo=via.entry===0 ? {passage:true,constrained:true} :
+            via.entry>0 ? {passageEntry:via.entry} : {};
+          legs.push(via.leg);
           straight.push(false);
           start=goal;
           segmentStart=point;
@@ -1422,7 +1503,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   const memoryCell = .08;
   let lastMemoryScan = null;
   let routeCost = null, crossing = null, requestedScan = null;
-  let passage=false, constrained=false, transit=null;
+  let passage=false, constrained=false, transit=null, passageEntry=-1;
   const routeTargets = () => loopToStart && startPose ? [...goals, startPose] : goals;
   function stopRoute(reason) {
     if (!running) return;
@@ -1647,6 +1728,24 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     verifier.prepare(grid,true);
     return verifier.checkExit({pose,goals:[target],footprint:layout.footprint,radius,obstacles,remembered});
   }
+  // Only continue an already rolling Slow crossing during one grid transfer.
+  // Never start, turn, renew or accelerate on a pending revision. Charge
+  // elapsed time and wheel travel to the last fully matched observation.
+  function passageTransfer(target) {
+    const p=lastProgress, proof=p?.passage, m=sensorData.mapping, d=sensorData.drive;
+    const tick=now();
+    if (!transit || !proof || !constrained || p.goal!==nextGoal || p.mode!=='driving' ||
+        !freshCorrectionData(false) || !scanOdom(sensorData) || sensorData.ultrasonic_stop ||
+        !Number.isSafeInteger(m.id) || m.id<=mapId || proof.grid!==mapId ||
+        (proof.pending!==null && proof.pending!==m.id) || proof.ticket!==m.reset.ticket ||
+        distance(proof.target,target)>1e-6 || distance(pose,target)<.15 ||
+        !(tick-proof.at>=0 && tick-proof.at<=150 && tick-p.at<=75) ||
+        !(m.odom_stamp_ms>=proof.stamp && distance(proof.odom,m.odom_pose)<=.02) ||
+        !d.rpm.every(r=>r>0) || !(Math.abs(wallClock()-d.rpm_stamp_ms)<=200)) return null;
+    const drift=frameShift(proof,m.odom_pose);
+    if (!(drift.meters<=.01 && drift.radians<=.01)) return null;
+    return {...proof,pending:m.id};
+  }
   function recheckStraight(candidate, target = legs[0]?.[0]) {
     if (directOnly || exitOnly || !straightLeg || legs[0]?.length !== 1 || !candidate?.free || !pose ||
         usedDetail || candidate.step < .0099 || !Number.isFinite(candidate.step) ||
@@ -1702,7 +1801,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // A coarse free-cell comparison cannot detect changes within a mixed cell.
     // Require a new plan if turning clearance depended on native pixels.
     const current = running && !usedDetail && layout && now() - plannedAt <= 1200 && !holdReason && legs.length;
-    let carry = current && legClearanceUnchanged(grid, nextGrid, pose, legs[0],
+    // In a committed passage only the first straight segment may run.
+    // Its exit and swept footprint are rechecked on every control tick.
+    const activeLeg=constrained && transit && current ? legs[0].slice(0,1) : legs[0];
+    let carry = current && legClearanceUnchanged(grid, nextGrid, pose, activeLeg,
       Math.max(...layout.footprint.map(p => Math.hypot(...p))) + 0.055);
     // A change inside the broad comparison margin can be outside the actual
     // straight sweep. Revalidate both the sweep and the complete pivot disk.
@@ -1757,6 +1859,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   function invalidateRoute() {
     generation++;
     passage=constrained=false;
+    passageEntry=-1;
     pending = false;
     awaitingReplan = false;
     followStep = null;
@@ -2047,6 +2150,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     reviewDetour(data);
     passage=data.passage===true && !directOnly && !voiceMove;
+    passageEntry=data.passageEntry ?? -1;
     constrained=passage && data.constrained===true;
     if (data.pivotOrigin && !data.continuing) transit=null;
     legs = data.legs || [];
@@ -2940,13 +3044,24 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         return pauseForExitCheck();
       }
     }
-    const corner = passage ? legs[0][0] :
-      legs[0].find((point, i, leg) => distance(pose, point) > 0.065 || i === leg.length - 1);
+    const cornerIndex=passage ? 0 :
+      legs[0].findIndex((point, i, leg) => distance(pose, point) > 0.065 || i === leg.length - 1);
+    // A preview beyond the entrance never grants steering into the gap.
+    // Require a new plan from the actual approach pose before entering it.
+    if (passageEntry>0 && cornerIndex>=passageEntry) {
+      guardMessage='Holding · verifying passage entrance';
+      if (!pending) { invalidateRoute(); planRoute(); }
+      return pauseForExitCheck();
+    }
+    const corner=legs[0][cornerIndex];
     if (!corner) { guardMessage = 'Holding · route has no next point'; return [0, 0]; }
     const angle = closing ? 0 : aligningStart ? headingError : angleDiff(Math.atan2(corner[1] - pose[1], corner[0] - pose[0]), pose[2]);
     let turn = aligningStart || Math.abs(angle) > (straightLeg ? .05 : .30);
+    let transfer=null;
     if (passage) {
-      const ready=grid?.free && sensorData.mapping.id===mapId && now()-plannedAt<=450;
+      const matched=sensorData.mapping.id===mapId;
+      if (!matched && !aligningStart) transfer=passageTransfer(corner);
+      const ready=grid?.free && (matched || transfer) && now()-plannedAt<=450;
       const footprint=layout.footprint, radius=Math.max(...footprint.map(p=>Math.hypot(...p)))+.055;
       const q={pose,goals:[corner],footprint,radius,obstacles,
         remembered:Array.from(detourHits.values(),hit=>hit.point)};
@@ -2955,7 +3070,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       if (constrained && !aligningStart)
         turn=!transit && !laneClear && Math.abs(angle)>Math.min(.045,.02/distance(pose,corner));
       if (!ready || distance(pose,corner)<=.065 ||
-          (turn && (!pivotOrigin || !verifier.checkPivot(q))) ||
+          (turn && (!matched || !pivotOrigin || !verifier.checkPivot(q))) ||
           (!turn && constrained && !laneClear)) {
         guardMessage='Holding · checking passage clearance';
         return pauseForExitCheck();
@@ -3102,7 +3217,15 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (turn) return checkedMotion(0, steering / speedRatio);
     if (constrained) {
       transit=legs[0];
-      return checkedMotion(Math.min(.40,distance(pose,corner)*1.75)/speedRatio,0);
+      const v=Math.min(.40,distance(pose,corner)*1.75,transfer?.speed ?? Infinity)/speedRatio;
+      const cmd=checkedMotion(v,0), m=sensorData.mapping;
+      if (cmd && lastProgress && scanOdom(sensorData) && freshCorrectionData(false)) {
+        lastProgress.passage=transfer ? {...transfer,speed:v} : {
+          at:now(),speed:v,target:corner.slice(),pose:pose.slice(),odom:m.odom_pose.slice(),
+          stamp:m.odom_stamp_ms,grid:mapId,ticket:m.reset.ticket,pending:null
+        };
+      }
+      return cmd;
     }
     if (exit) {
       exitWaitSince = null;
