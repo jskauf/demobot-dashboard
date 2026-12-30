@@ -11,7 +11,7 @@ function setup() {
     free:new Uint8Array(40000).fill(1),unknown:new Uint8Array(40000)};
   p.prepare(map);
   function observe({x=-.115,y=.12,wheel=.008,ms=100,rpm=[0,0],hit,estop=false,armed=true,
-      reset=false,same=false,old=false,sonar='',id=1}={}) {
+      reset=false,same=false,old=false,sonar='',id=1,review}={}) {
     now+=ms;
     const points=Array.from({length:60},(_,i)=>[i*6,3,47]);
     if (hit) points.push(hit);
@@ -19,7 +19,7 @@ function setup() {
     c.update({clock_ms:now,ros:{online:true},ultrasonic_stop:sonar,
       drive:{online:true,level:0,armed,estop,rpm,rpm_stamp_ms:now-15},
       lidar:{id:scan,stamp:(now-.5)/1000,points},
-      mapping:{id,pose:[x,y,0],odom_pose:[wheel,0,0],pose_stamp_ms:now-10,pose_received_ms:now,
+      mapping:{id,frame_review:review,pose:[x,y,0],odom_pose:[wheel,0,0],pose_stamp_ms:now-10,pose_received_ms:now,
         odom_stamp_ms:now-10,wheels_online:true,wheel_stamp_ms:old?9900:now-20,wheel_sample_id:scan,
         reset:{ticket:1,pending:reset}}},layout);
   }
@@ -98,4 +98,15 @@ test('a real timeout on unsettled scans never releases an old plan',()=>{
   for(let i=0;i<23;i++)assert.deepEqual(step({same:true}),[0,0]);
   assert.equal(step({same:true}),null);
   assert.match(c.status().reason,/map correction could not be verified/);
+});
+test('reviewed correction needs current wall proof, a settled blend and a replacement plan',()=>{
+  const {step,c}=setup();
+  const review={id:1,ok:false,settled:false};
+  for(let i=0;i<4;i++)assert.deepEqual(step({review}),[0,0]);
+  assert.match(c.status().reason,/current walls/);
+  assert.deepEqual(step({review:{...review,ok:true,checked:10550}}),[0,0]);
+  assert.deepEqual(step({review:{...review,ok:true,settled:true,checked:10200}}),[0,0]);
+  const ready={id:1,ok:true,settled:true,checked:10750};
+  assert.deepEqual(step({review:ready}),[0,0]);
+  assert.ok(step({review:ready}).some(Boolean));
 });

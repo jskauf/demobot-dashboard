@@ -23,6 +23,10 @@ def serve(sock):
     from compute_pool import limit_background
     limit_background()
     from live_position import LivePosition
+    from local_wall_vote import vote
+    from drift_review import project, fresh_frame
+    from map_matching import prepare_map
+    from correction_clock import WallVotes
     stopped = threading.Event()
     responses = []
     key = None
@@ -37,12 +41,19 @@ def serve(sock):
             msg, data = read_packet(sock, time.monotonic()+5, MAX_DATA)
             if msg['op']=='seed':
                 key = tuple(msg['key'])
-                reference, saved = json.loads(data)
+                reference, saved, preview = json.loads(data)
+                votes = WallVotes()
+                supplemental = None
                 # Prepare maps before requesting a fresh scan. No stale
                 # startup frame can contribute evidence or calibration.
                 monitor._reset(key)
                 packet = (False, {}, {}, {})
                 monitor._sample()
+                if preview and preview != reference and preview != saved:
+                    try:
+                        supplemental = prepare_map(preview)
+                    except (ValueError, OSError):
+                        log.warning('Optional saved SLAM raster unavailable')
                 monitor.review.drift = msg['drift']
                 sent = set()
                 send_packet(sock, dict(seeded=monitor.grid is not None))
@@ -58,6 +69,21 @@ def serve(sock):
                 added = list(extension.confirmed - sent)
                 sent.update(added)
             result = responses[-1] if responses else None
+            tile, pose, scan, geometry = packet
+            review = pose.get('frame_review')
+            if review and result and not result.get('drift') and tile:
+                frame = fresh_frame(pose, scan, geometry, time.time())
+                if (frame and round(frame.stamp*1000)==pose.get('pose_stamp_ms')==pose.get('odom_stamp_ms')
+                        and frame.stamp*1000 > review['stamp']):
+                    prior = project(*review['before'], frame.odom)
+                    check = vote(monitor.grid, extension.saved if extension else None,
+                                 supplemental, frame, prior)
+                    result['frameVote'] = check
+                    result['frameProof'] = votes.add(review['id'], frame, check)
+                else:
+                    votes.clear()
+            else:
+                votes.clear()
             payload = json.dumps([result, added], allow_nan=False,
                                  default=lambda value: value.item()).encode()
             send_packet(sock, dict(seq=msg['seq'], extension=extension is not None), payload)
@@ -66,7 +92,9 @@ def serve(sock):
 
 
 class PositionMonitor:
-    def __init__(self, context, snapshot, reference_loader, report, *, scan_event, extension_loader):
+    def __init__(self, context, snapshot, reference_loader, report, *, scan_event, extension_loader,
+                 preview_loader=None):
+        self.preview_loader = preview_loader
         self.context, self.snapshot, self.report = context, snapshot, report
         self.reference, self.extension, self.event = reference_loader, extension_loader, scan_event
         self.lock = threading.Lock()
@@ -111,7 +139,8 @@ class PositionMonitor:
 
     def _seed(self, key):
         saved = self.extension(key[1])
-        body = json.dumps([self.reference(key[1]),saved],allow_nan=False).encode()
+        preview = self.preview_loader(key[1]) if saved and self.preview_loader else None
+        body = json.dumps([self.reference(key[1]),saved,preview],allow_nan=False).encode()
         if len(body)>MAX_DATA:
             raise ValueError('Floor previews exceed position channel limit')
         self.sock.settimeout(5)

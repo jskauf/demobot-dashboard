@@ -5,6 +5,7 @@ import sys
 from control_bus import ADDRESS, Service, profile, channel_delay
 from motor_link import MotorLink
 from decision_slot import DRIVE_MAX_AGE
+from correction_clock import FrameReview
 import asyncio
 from base64 import b64decode, b64encode
 import binascii
@@ -80,6 +81,7 @@ floor_frames = queue.Queue(maxsize=1)
 empty_floor = Edits()
 floor_edits = empty_floor
 pose_history = deque(maxlen=math.ceil(.6 / POSE_PERIOD))  # Preserve the LiDAR alignment window.
+frame_review = FrameReview()
 home_history = deque(maxlen=12)
 routes = RouteService(ROOT, drive_lock, lambda ticket: settled_sample(ticket),
                       lambda ticket: home_view(ticket))
@@ -328,7 +330,8 @@ def start_localization():
     guard = PositionGuard(map_library, lambda: None if map_reset['pending'] else map_reset['ticket'],
                           suspend_for_position, stop_event)
     monitor = PositionMonitor(guard.context,localization_snapshot,map_library.reference_preview,
-                           guard.report, scan_event=scan_received, extension_loader=map_library.extension_preview)
+                           guard.report, scan_event=scan_received, extension_loader=map_library.extension_preview,
+                           preview_loader=map_library.preview)
     map_library.freeze_extension = monitor.freeze_extension
     monitor.start(stop_event)
 
@@ -1738,7 +1741,8 @@ class Handler(BaseHTTPRequestHandler):
         completed = data.get('reset_done')
         info = {'pose': pose, 'wheels_online': bool(data['wheels_online']), 'pose_received_ms': received}
         for key in ('pose_stamp_ms', 'map_odom_stamp_ms', 'pose_emitted_ms', 'odom_stamp_ms',
-                    'wheel_stamp_ms', 'wheel_sample_id'):
+                    'wheel_stamp_ms', 'wheel_sample_id', 'slam_scan_ms','slam_result_ms',
+                    'slam_latency_ms','slam_age_ms','slam_tf_seen_ms'):
             value = data.get(key)
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError('Invalid pose metadata')
@@ -1786,6 +1790,9 @@ class Handler(BaseHTTPRequestHandler):
                 if home is None and verified and 'map' in samples and pose and info['wheels_online']:
                     home = pose[:2]
                 info.update(home=home, home_ticket=current_ticket)
+                session = (data.get('map_bridge_instance'),map_library.active_id,current_ticket)
+                frame_review.update(session if verified and all(session[:2]) else None,
+                                    info, map_library.position_status, received)
                 gap = missed_odometry(data.get('missed_odometry'), previous.get('odom_stamp_ms'),
                                       info['odom_stamp_ms']) if previous.get('home_ticket') == current_ticket else ()
                 if routes.proc is not None and not routes.cancelled and not routes.state.get('voiceMove'):

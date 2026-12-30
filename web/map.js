@@ -1241,7 +1241,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   const progress = {driving: {amount: 0, elapsed: 0}, turning: {amount: 0, elapsed: 0}};
   let observation = 0, requestedObservation = -1, approvedObservation = -1;
   let holdReason = '', recoveryScan = null, recoveryPose = null, needsPoseRecovery = false;
-  let frameHold = null;
+  let frameHold = null, lastFrameReview = null;
   let grid = null, awaitingReplan = false;
   let steeringEstimate = null, pivotWait = null;
   let voiceMotion = null;
@@ -1322,6 +1322,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     lastProgress = pausedProgress = recoveryScan = recoveryPose = null;
     needsPoseRecovery = false;
     frameHold = null;
+    lastFrameReview = sensorData?.mapping?.frame_review?.id ?? null;
     if (!directOnly) {
       detourHits.clear();
       lastMemoryScan = null;
@@ -1564,6 +1565,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     pose = nextPose || null;
     if (running && !directOnly && !voiceMove)
       steeringEstimate=turnEstimate(steeringEstimate,data.mapping,wallClock());
+    const reviewed=data.mapping?.frame_review;
+    if (steeringEstimate && reviewed?.ok && reviewed.steering?.length===3 &&
+        reviewed.steering.every(Number.isFinite))
+      steeringEstimate={...steeringEstimate,pose:reviewed.steering.slice()};
     const hits = layout && data.lidar?.points ? projectScan(data, layout, pose, coverage) : {bodyHits: [], obstacles: []};
     bodyHits = hits.bodyHits;
     obstacles = hits.obstacles;
@@ -1826,9 +1831,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (!frameHold) {
       // Keep accumulated stall time. Neither the jump nor time spent braking
       // is evidence of progress. Repeated corrections cannot buy more drive time.
-      progress.driving.elapsed+=tick-lastProgress.at;
-      if (progress.driving.elapsed>1200) {
-        stopRoute('Route stopped · pose did not advance while driving');
+      const mode=lastProgress.mode;
+      progress[mode].elapsed+=tick-lastProgress.at;
+      if (progress[mode].elapsed>1200) {
+        stopRoute('Route stopped · pose did not advance while '+mode);
         return null;
       }
       frameHold={at:tick,wall:clock};
@@ -1837,6 +1843,13 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       invalidateRoute();
     }
     const h=frameHold;
+    const review=m.frame_review;
+    if (review && h.review!==review.id) {
+      h.review=review.id;
+      h.ref=null;
+      h.ready=false;
+      invalidateRoute();
+    }
     if (tick-h.at>=2400) {
       stopRoute('Route stopped · map correction could not be verified');
       return null;
@@ -1862,6 +1875,13 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (!ref) {
       h.ref={pose:pose.slice(),odom:m.odom_pose.slice(),stamp:m.pose_stamp_ms,
         wheel:m.wheel_stamp_ms,scan:lidar.id,laser:lidar.stamp};
+      return [0,0];
+    }
+    if (h.review!=null && (review?.id!==h.review || !review.ok || !review.settled ||
+        !(review.checked>h.wall && clock-review.checked>=-30 && clock-review.checked<=350))) {
+      guardMessage='Holding · confirming correction against current walls';
+      if (h.ready) invalidateRoute();
+      h.ready=false;
       return [0,0];
     }
     if (!h.ready) {
@@ -2487,7 +2507,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       planRoute();
     }
     lastHealthyAt = now();
-    if (!directOnly && !voiceMove && (frameHold || waypointFrameChanged())) {
+    const frameId=sensorData.mapping?.frame_review?.id;
+    const newReview=frameId!=null && frameId!==lastFrameReview;
+    if (frameId!=null) lastFrameReview=frameId;
+    if (!directOnly && !voiceMove && (frameHold || (newReview && lastProgress) || waypointFrameChanged())) {
       const hold=recoverWaypointFrame();
       if (hold!==false) return hold;
     }
@@ -2783,6 +2806,15 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // obstacle stop above always wins, including on a newly arrived scan.
     let speed = Math.min(.58, forward);
     let yaw = -angle * .75 / speedRatio;
+    if (!voiceMove && !directOnly && steeringEstimate && lastProgress?.mode==='driving' &&
+        !straightLeg && !exitRequired && distance(pose,corner)>.30) {
+      const p=steeringEstimate.pose;
+      const filtered=angleDiff(Math.atan2(corner[1]-p[1],corner[0]-p[0]),p[2]);
+      // Only soften an existing steering request. Never change its direction,
+      // increase speed, or initiate a turn from a filtered map position.
+      if (filtered*angle>0 && Math.abs(filtered)<Math.abs(angle))
+        yaw*=Math.max(.85,Math.abs(filtered/angle));
+    }
     if (straightLeg && !voiceMove && !directOnly && speed > .22 / speedRatio) {
       const side = Math.max(...layout.footprint.map(p => Math.abs(p[1])));
       let scale = 1;

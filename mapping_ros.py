@@ -19,7 +19,8 @@ import zlib
 import uuid
 
 from geometry_msgs.msg import TransformStamped, PoseWithCovarianceStamped
-from map_demand import MapDemand
+from map_demand import MapDemand, frontier_ahead
+from correction_clock import CorrectionClock
 from nav_msgs.msg import OccupancyGrid, Odometry
 import rclpy
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
@@ -252,6 +253,7 @@ class DemoBotMapping(Node):
         self.buffer = Buffer()
         self.odom = self.create_publisher(Odometry, '/demobot/odom', 10)
         self.map_demand = MapDemand()
+        self.correction_clock = CorrectionClock()
         self.grid_subscription = self.subscribe_grid(initial=True)
         self.grid_wheels, self.grid_bridge_ok = None, -math.inf
         self.create_subscription(PoseWithCovarianceStamped, '/pose', self.graph_changed,
@@ -423,14 +425,44 @@ class DemoBotMapping(Node):
     def graph_changed(self, message):
         # SLAM publishes a pose for accepted scans, independently of /map.
         self.map_demand.refresh = True
+        if message.header.frame_id != 'map' or self.reset_future is not None:
+            return
+        stamp = message.header.stamp
+        # Never block odometry to wait for TF. Missing history is unknown.
+        try:
+            tf = self.buffer.lookup_transform('odom', 'base_link', Time.from_msg(stamp)).transform
+        except TransformException:
+            return
+        p = message.pose.pose
+        self.correction_clock.observe(stamp_ms(stamp), round(time.time()*1000),
+            [p.position.x,p.position.y,get_yaw(p.orientation)],
+            [tf.translation.x,tf.translation.y,get_yaw(tf.rotation)])
 
     def check_map_demand(self):
         now = time.monotonic()
         healthy = (self.server_ticket is not None and self.map_signature is not None
                    and self.graph_op is None and self.reset_future is None and not self.reset_done
                    and now - self.grid_bridge_ok <= .35)
+
+        def frontier(direction):
+            # A zero-timeout lookup only when the bounded probe is due.
+            # Keep the ROS array in place regardless of the floor's size.
+            grid = self.latest_map
+            if grid is None:
+                return True
+            info = grid.info
+            origin = info.origin
+            try:
+                tf = self.buffer.lookup_transform('map', 'base_link', Time()).transform
+                return frontier_ahead(
+                    (info.resolution, get_yaw(origin.orientation), origin.position.x, origin.position.y,
+                     info.width, info.height, grid.data),
+                    (tf.translation.x, tf.translation.y, get_yaw(tf.rotation)), direction)
+            except (TransformException, ArithmeticError, ValueError, IndexError):
+                return True
+
         want = self.map_demand.needed(now, (self.server_ticket,self.grid_epoch),
-                                      self.grid_wheels, self.gyro, healthy)
+                                      self.grid_wheels, self.gyro, healthy, frontier=frontier)
         if want and self.grid_subscription is None:
             self.grid_subscription = self.subscribe_grid()
         elif (not want and self.grid_subscription is not None
@@ -536,6 +568,8 @@ class DemoBotMapping(Node):
 
     def invalidate_graph_cache(self):
         self.trail_decoder.clear()
+        self.correction_clock = CorrectionClock()
+        self.correction_clock.reset(round(time.time()*1000))
         self.grid_epoch += 1
         self.latest_map = self.pending_map = self.map_signature = None
         self.trajectory = None
@@ -693,6 +727,7 @@ class DemoBotMapping(Node):
                 'reset_done': self.reset_done, 'ticket': self.server_ticket}
         data.update(raw_odom_pose=[self.travel.raw_x,self.travel.raw_y,self.heading],
                     travel_bias=self.travel.used)
+        data.update(self.correction_clock.sample(map_odom, data['pose_emitted_ms']))
         if self.missed_odometry:
             data['missed_odometry'], self.missed_odometry = self.missed_odometry, []
         self.pose_future = self.io.submit(post_mapping, '/internal/mapping', data, .35)

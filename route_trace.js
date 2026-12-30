@@ -29,6 +29,8 @@ function record(data, state, meta, seq, dropped, stamp) {
     ...numbers(state, 'running nextGoal level loopToStart scanId mapId scanAgeMs planAgeMs poseAgeMs poseStampMs poseReceiptAgeMs poseEmittedMs mapOdomStampMs odomStampMs odomWheelSampleId odomWheelStampMs rpmSampleId rpmStampMs rpmAgeMs'),
     ...numbers(state, 'correctionAngle'),
     requestedMapId: Number.isSafeInteger(m?.id) ? m.id : null,
+    ...numbers(m, 'slam_scan_ms slam_result_ms slam_latency_ms slam_age_ms slam_tf_seen_ms'),
+    ...(m?.frame_review ? {frameReview:numbers(m.frame_review,'id stamp checked ok')} : {}),
     ...numbers(meta, 'controlIntervals controlMaxUs controlMisses50ms snapshotWriteReturnUs commandWriteReturnUs commandWriteCpuUs commandWaitUs snapshotWaitUs'),
     ...numbers(meta, 'schedulerDueUs schedulerStartUs previousWorkUs skippedSlots'),
     ...numbers(meta, 'snapshotSampleLockUs commandSampleLockUs snapshotFirstUs snapshotHandlerCpuUs snapshotPriorWriteUs commandFirstUs commandHandlerCpuUs commandPriorWriteUs'),

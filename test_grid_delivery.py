@@ -11,6 +11,9 @@ import unittest
 from unittest.mock import Mock
 import zlib
 
+from correction_clock import CorrectionClock
+from map_demand import MapDemand, frontier_ahead
+
 
 def grid(values=(-1, 0, 100, -1), x=0., sec=5):
     origin = NS(position=NS(x=x, y=-1.), orientation=NS(x=0., y=0., z=0., w=1.))
@@ -27,7 +30,9 @@ def bridge(post):
     cls.body = [n for n in cls.body if n.name != '__init__']
     tree.body = [n for n in tree.body if n is cls or
                  isinstance(n, ast.FunctionDef) and n.name in ('get_yaw', 'stamp_ms')]
-    env = dict(post_mapping=post, time=time, zlib=zlib, b64encode=b64encode, math=math)
+    env = dict(post_mapping=post, time=time, zlib=zlib, b64encode=b64encode, math=math,
+               CorrectionClock=CorrectionClock, frontier_ahead=frontier_ahead,
+               Time=Mock(), TransformException=RuntimeError)
     exec(compile(tree, str(src), 'exec'), env)
     b = env['DemoBotMapping']()
     b.server_ticket = 7
@@ -51,6 +56,43 @@ class GridDelivery(unittest.TestCase):
         work, *args = b.io.submit.call_args.args
         b.bulk_future.set_result(work(*args))
         b.deliver_bulk()
+
+    def test_grid_subscription_tracks_frontier_and_stop(self):
+        b = self.b
+        b.map_demand = MapDemand()
+        b.grid_subscription = object()
+        b.destroy_subscription = Mock(return_value=True)
+        b.subscribe_grid = Mock(return_value=object())
+        b.buffer = Mock()
+        pose = NS(translation=NS(x=.3,y=0),rotation=NS(x=0.,y=0.,z=0.,w=1.))
+        b.buffer.lookup_transform.return_value.transform = pose
+        b.gyro = None
+        b.grid_wheels = dict(armed=True,online=True,rpm=[12,12])
+
+        def check(want):
+            b.grid_bridge_ok = time.monotonic()
+            b.grid_wheels['rpm_mono_ms'] = b.grid_bridge_ok*1000
+            b.check_map_demand()
+            self.assertEqual(b.grid_subscription is not None, want)
+
+        first = grid(values=[0]*80000)
+        first.info.width, first.info.height = 400, 200
+        b.receive_map(first)
+        check(True)  # first upload still pending
+        self.complete()
+        b.map_demand.refresh = True
+        check(False)
+        self.assertIs(b.latest_map,first)
+        b.map_demand.next_probe = 0
+        pose.translation.x = 3
+        check(True)
+        # Do not lose the request until a replacement grid is acknowledged.
+        b.receive_map(first)
+        check(True)
+        self.complete()
+        check(False)
+        b.grid_wheels.update(armed=False,rpm=[0,0])
+        check(True)
 
     def test_async_coalescing_and_lossless_signed_grid(self):
         b = self.b

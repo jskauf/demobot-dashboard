@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 import math
 from pathlib import Path
+import threading
 import time
 from urllib.request import Request
 from control_bus import open_bridge as urlopen
@@ -14,9 +15,10 @@ from lidar_motion import deskew
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from rclpy.node import Node
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.time import Time
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage, LaserScan, Range, Temperature
 
 ROOT = Path(__file__).resolve().parent
@@ -40,9 +42,19 @@ class DemoBotSensors(Node):
             key: self.create_publisher(types.get(key, Range), topic, qos_profile_sensor_data)
             for key, topic in TOPICS.items()
         }
-        self.slam_scan = self.create_publisher(LaserScan, '/demobot/slam_scan', qos_profile_sensor_data)
+        # Expire queued mapping samples within one turn of the fastest scanner.
+        # No changes to the raw scan, proximity or controller delivery policies.
+        mapping_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
+                                 lifespan=Duration(nanoseconds=80_000_000))
+        self.slam_scan = self.create_publisher(LaserScan, '/demobot/slam_scan', mapping_qos)
         self.slam_inputs = {}
-        self.create_subscription(PoseWithCovarianceStamped, '/pose', self.slam_pose, qos_profile_sensor_data)
+        self.slam_lock = threading.Lock()
+        self.slam_latest_ns = self.slam_skipped = 0
+        # The two I/O callbacks can both be waiting in long polls. Keep pose
+        # timing independent and retain the middleware's original publication time.
+        self.pose_group = MutuallyExclusiveCallbackGroup()
+        self.create_subscription(PoseWithCovarianceStamped, '/pose', self.slam_pose,
+                                 qos_profile_sensor_data, callback_group=self.pose_group)
         self.corrected = 0
         self.seen = {}
         self.mapping_sweeps = MappingSweeps()
@@ -81,18 +93,33 @@ class DemoBotSensors(Node):
         except (OSError, ValueError, TypeError):
             pass
 
-    def slam_pose(self, message):
+    def slam_pose(self, message, info):
         # Only associate an actual map pose with an exact input timestamp.
         # The transform publisher also repeats and future-dates old results.
+        callback_ns = time.time_ns()
         stamp = message.header.stamp
         ns = stamp.sec*1_000_000_000 + stamp.nanosec
-        if message.header.frame_id != 'map' or ns not in self.slam_inputs:
+        if message.header.frame_id != 'map':
             return
-        sid, corrected = self.slam_inputs.pop(ns)
+        with self.slam_lock:
+            sample = self.slam_inputs.pop(ns, None)
+        if sample is None:
+            return
+        sid, corrected, sent_ns = sample
+        # Middleware source time belongs to the /pose publisher, while the
+        # header is the original scan midpoint. A missing DDS timestamp must
+        # not silently turn callback latency into solver latency.
+        source = (info.get('source_timestamp') if isinstance(info, dict)
+                  else getattr(info, 'source_timestamp', None))
+        valid = isinstance(source, int) and ns <= sent_ns <= source <= callback_ns
+        result_ms = f'{(source-ns)/1e6:.2f}' if valid else 'unknown'
+        dispatch_ms = f'{(callback_ns-source)/1e6:.2f}' if valid else 'unknown'
         p = message.pose.pose
         yaw = 2*math.atan2(p.orientation.z,p.orientation.w)
         self.get_logger().info(f'SLAM pose scan={sid} stamp_ns={ns} deskew={corrected} '
-                               f'pose=({p.position.x:.4f},{p.position.y:.4f},{yaw:.5f})')
+                               f'pose=({p.position.x:.4f},{p.position.y:.4f},{yaw:.5f}) '
+                               f'input_age_ms={(sent_ns-ns)/1e6:.2f} result_age_ms={result_ms} '
+                               f'dispatch_ms={dispatch_ms} callback_age_ms={(callback_ns-ns)/1e6:.2f}')
 
     @staticmethod
     def bin_scan(message, points, bins, adjusted=None):
@@ -170,9 +197,24 @@ class DemoBotSensors(Node):
                     message.ranges[i] = math.nan
                     message.intensities[i] = 0.
         ns = message.header.stamp.sec*1_000_000_000 + message.header.stamp.nanosec
-        self.slam_inputs[ns] = (scan['id'],bool(corrected))
-        if len(self.slam_inputs) > 96:
-            self.slam_inputs.pop(next(iter(self.slam_inputs)))
+        # The dashboard coalesces sensor updates. Check freshness again HERE
+        # after projection and deskew in case this thread was descheduled.
+        sent_ns = time.time_ns()
+        if ns <= self.slam_latest_ns or not 0 <= sent_ns-ns < 200_000_000:
+            self.slam_skipped += 1
+            self.mapping_sweeps.history.clear()
+            self.parked_anchor = None
+            if self.slam_skipped == 1 or self.slam_skipped % 100 == 0:
+                self.get_logger().warning(f'SLAM skipped stale or repeated input count={self.slam_skipped} '
+                                          f'scan={scan["id"]} age_ms={(sent_ns-ns)/1e6:.2f}')
+            return
+        self.slam_latest_ns = ns
+        with self.slam_lock:
+            self.slam_inputs[ns] = (scan['id'],bool(corrected),sent_ns)
+            # Metadata only. Cover the observed multi-second solve stalls
+            # even at 12 Hz without retaining any point clouds.
+            if len(self.slam_inputs) > 256:
+                self.slam_inputs.pop(next(iter(self.slam_inputs)))
         self.slam_scan.publish(message)
 
     def publish_range(self, channel, reading):
@@ -191,11 +233,6 @@ class DemoBotSensors(Node):
             with urlopen(request, timeout=.25) as response:
                 data = json.load(response)
             self.revision = data['revision']
-            now = time.monotonic()
-            if now - self.last_heartbeat > 2:
-                request = Request(DASHBOARD + '/internal/ros', data=b'', headers={'Authorization': f'Bearer {TOKEN}'})
-                with urlopen(request, timeout=.5):
-                    self.last_heartbeat = now
             lidar = data['lidar']
             if lidar['id'] and lidar['id'] != self.seen.get('lidar'):
                 self.publish_scan(lidar, data.get('slam_wall_restore') is True, data.get('steady'))
@@ -210,6 +247,11 @@ class DemoBotSensors(Node):
                     msg = Temperature()
                     msg.temperature = thermal[key + '_c']
                     self.publish(key, sample_id, msg, frame)
+            now = time.monotonic()
+            if now - self.last_heartbeat > 2:
+                request = Request(DASHBOARD + '/internal/ros', data=b'', headers={'Authorization': f'Bearer {TOKEN}'})
+                with urlopen(request, timeout=.5):
+                    self.last_heartbeat = now
         except (OSError, ValueError, KeyError):
             # Back off during dashboard startup or restart.
             time.sleep(.10)
@@ -217,7 +259,7 @@ class DemoBotSensors(Node):
 def main():
     rclpy.init()
     node = DemoBotSensors()
-    executor = MultiThreadedExecutor(num_threads=2)
+    executor = MultiThreadedExecutor(num_threads=3)
     executor.add_node(node)
     try:
         executor.spin()
