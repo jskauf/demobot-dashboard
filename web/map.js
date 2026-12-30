@@ -1241,6 +1241,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   const progress = {driving: {amount: 0, elapsed: 0}, turning: {amount: 0, elapsed: 0}};
   let observation = 0, requestedObservation = -1, approvedObservation = -1;
   let holdReason = '', recoveryScan = null, recoveryPose = null, needsPoseRecovery = false;
+  let frameHold = null;
   let grid = null, awaitingReplan = false;
   let steeringEstimate = null, pivotWait = null;
   let voiceMotion = null;
@@ -1320,6 +1321,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     lastHealthyAt = now();
     lastProgress = pausedProgress = recoveryScan = recoveryPose = null;
     needsPoseRecovery = false;
+    frameHold = null;
     if (!directOnly) {
       detourHits.clear();
       lastMemoryScan = null;
@@ -1712,6 +1714,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
   }
   function planRoute() {
+    if (frameHold && !frameHold.ready) return;
     if (side) return; // no waypoint steering or detours for a relative translation
     const targets = routeTargets();
     if (
@@ -1807,6 +1810,72 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   }
   function forwardDelta(a, b) {
     return (b[0] - a[0]) * Math.cos(a[2]) + (b[1] - a[1]) * Math.sin(a[2]);
+  }
+  // A delayed map->odom correction can span several controller ticks. Compare
+  // forward displacement in each frame at matched timestamps. Lateral changes
+  // still use the normal swept-path checks and verified rolling correction.
+  function waypointFrameChanged() {
+    const p=lastProgress, m=sensorData.mapping;
+    if (p?.mode!=='driving' || !p.odom || p.poseStamp!==p.odomStamp ||
+        !m.odom_pose || m.pose_stamp_ms!==m.odom_stamp_ms || m.pose_stamp_ms<=p.poseStamp) return false;
+    const ref=p.anchor && m.pose_stamp_ms-p.anchor.stamp<=150 ? p.anchor : p;
+    return Math.abs(forwardDelta(ref.pose,pose)-forwardDelta(ref.odom,m.odom_pose))>.03;
+  }
+  function recoverWaypointFrame() {
+    const tick=now(), clock=wallClock(), {mapping:m,drive,lidar}=sensorData;
+    if (!frameHold) {
+      // Keep accumulated stall time. Neither the jump nor time spent braking
+      // is evidence of progress. Repeated corrections cannot buy more drive time.
+      progress.driving.elapsed+=tick-lastProgress.at;
+      if (progress.driving.elapsed>1200) {
+        stopRoute('Route stopped · pose did not advance while driving');
+        return null;
+      }
+      frameHold={at:tick,wall:clock};
+      lastProgress=pausedProgress=centerWait=arrival=steeringEstimate=pivotWait=null;
+      pivotOrigin=null;
+      invalidateRoute();
+    }
+    const h=frameHold;
+    if (tick-h.at>=2400) {
+      stopRoute('Route stopped · map correction could not be verified');
+      return null;
+    }
+    guardMessage='Holding · checking map correction';
+    const fresh=(s,limit=300)=>Number.isFinite(s) && s>h.wall && clock-s>=-30 && clock-s<limit;
+    // Parked wheel reports can be 500 ms apart. Retain the stationary
+    // reference between them, but never resume on an aging report.
+    const stopped=drive.rpm?.length===2 && drive.rpm.every(v=>v===0) &&
+      fresh(drive.rpm_stamp_ms,800) && fresh(m.wheel_stamp_ms,800) &&
+      m.odom_pose?.length===3 && m.odom_pose.every(Number.isFinite) &&
+      fresh(m.pose_stamp_ms) && m.pose_stamp_ms===m.odom_stamp_ms &&
+      fresh(lidar.stamp*1000) && !sensorData.ultrasonic_stop;
+    const ref=h.ref;
+    if (!stopped || (ref && (distance(pose,ref.pose)>.01 || distance(m.odom_pose,ref.odom)>.01 ||
+        Math.abs(angleDiff(pose[2],ref.pose[2]))>.02 || Math.abs(angleDiff(m.odom_pose[2],ref.odom[2]))>.02))) {
+      if (h.ready) invalidateRoute();
+      h.ref=null;
+      h.ready=false;
+      return [0,0];
+    }
+    if (!fresh(drive.rpm_stamp_ms) || !fresh(m.wheel_stamp_ms)) return [0,0];
+    if (!ref) {
+      h.ref={pose:pose.slice(),odom:m.odom_pose.slice(),stamp:m.pose_stamp_ms,
+        wheel:m.wheel_stamp_ms,scan:lidar.id,laser:lidar.stamp};
+      return [0,0];
+    }
+    if (!h.ready) {
+      if (!(lidar.id>ref.scan && lidar.stamp>ref.laser && m.pose_stamp_ms>ref.stamp &&
+          m.wheel_stamp_ms>ref.wheel && m.id===mapId)) return [0,0];
+      h.ready=true;
+      invalidateRoute();
+      planRoute();
+      return [0,0];
+    }
+    if (m.id!==mapId || awaitingReplan || !Number.isFinite(plannedAt)) return [0,0];
+    frameHold=null;
+    guardMessage='';
+    return false;
   }
   function pauseForExitCheck() {
     if (exitRequired) {
@@ -1916,7 +1985,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     const waypoint = v>0 && !directOnly && !voiceMove && routeLevel===0 && !recapturingStart &&
       straightLeg && pivotOrigin && !correction && !exitRequired && legs[0]?.length===1 ? nextGoal : null;
-    lastProgress = {at: tick, pose: pose.slice(), ...motionMeasure(v,w),waypoint,arc,goal:nextGoal,
+    const anchor=!directOnly && !voiceMove && v && pose && m.odom_pose && m.pose_stamp_ms===m.odom_stamp_ms ?
+      (lastProgress?.anchor && m.pose_stamp_ms-lastProgress.anchor.stamp<150 ? lastProgress.anchor :
+        {pose:pose.slice(),odom:m.odom_pose.slice(),stamp:m.pose_stamp_ms}) : null;
+    lastProgress = {at: tick, pose: pose.slice(), ...motionMeasure(v,w),anchor,waypoint,arc,goal:nextGoal,
       rpmSample:sensorData.drive.rpm_sample_id, rpmStamp:sensorData.drive.rpm_stamp_ms,
       odom: m.odom_pose?.slice(), odomStamp: m.odom_stamp_ms, poseStamp: m.pose_stamp_ms,
       wheelSample: m.wheel_sample_id};
@@ -2379,6 +2451,11 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return null;
     }
     if (issue) {
+      if (frameHold) {
+        frameHold.ref=null;
+        frameHold.ready=false;
+        invalidateRoute();
+      }
       if (arrival) arrival.inside = null;
       centerWait = null;
       if (!holdReason) {
@@ -2410,6 +2487,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       planRoute();
     }
     lastHealthyAt = now();
+    if (!directOnly && !voiceMove && (frameHold || waypointFrameChanged())) {
+      const hold=recoverWaypointFrame();
+      if (hold!==false) return hold;
+    }
     if (directOnly) {
       // Refresh the short local sweep immediately on a corrected pose.
       // Asynchronous planners still hold zero until their reply arrives.
