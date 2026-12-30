@@ -1055,6 +1055,9 @@ let boxesExpiry;
 // arming, waypoint transitions and parking. Motion still gets tighter limits.
 let cameraQuality = 'hd';
 let healthySince = null;
+let pacedPreview = false;
+let snapshotHealth = 0;
+let lastSnapshotCheck = 0;
 let limitedHD = false;
 let videoRetryAt = 0;
 let previousMediumStall = -Infinity;
@@ -1071,6 +1074,16 @@ function videoOnTime(stamp, now, recent) {
   if (age <= 250) {
     recent.late = 0;
     return true;
+  }
+  // The SSH producer has its own bounded window and reduces the image
+  // size in place. Drain stale packets without reopening a TCP connection.
+  if (recent.paced) {
+    if (!recent.late++) recent.since = now;
+    if (now - recent.since < 1300) return true;
+    reduceCameraQuality();
+    noteCameraChange('Video delayed by ' + Math.round(age) + ' ms');
+    resetCameraStream();
+    return false;
   }
   // A single delayed TCP read may release a burst of old JPEGs. Drain
   // them without decoding. Count sustained delay in wall time as well.
@@ -1129,7 +1142,24 @@ function checkCameraQuality(now) {
   const packetAge = telemetryStamp && driveOffset !== null ? Date.now() + driveOffset - telemetryStamp : 0;
   const lag = Math.max(now - telemetryReceived, packetAge);
   const previous = cameraQuality;
-  if (lag >= (active ? 850 : 1500)) {
+  // Recover on evidence of fresh frames and timely sensor packets.
+  // A mild jitter sample reduces progress instead of restarting a long
+  // timer. The original hard telemetry limits always override recovery.
+  const recovering = pacedPreview && previous === 'snapshot';
+  if (recovering && lag < 500) {
+    const elapsed = Math.min(100, Math.max(0, now-lastSnapshotCheck));
+    const fresh = cameraReceived && now-cameraReceived < 950 && telemetryReceived;
+    snapshotHealth = fresh && lag <= 300 ? snapshotHealth + elapsed :
+      fresh ? Math.max(0, snapshotHealth - elapsed) : 0;
+    lastSnapshotCheck = now;
+    if (snapshotHealth >= 1000 && now >= videoRetryAt) {
+      // The paced sender always restarts small and probes upward itself.
+      cameraQuality = 'hd';
+      limitedHD = false;
+      snapshotHealth = 0;
+      healthySince = null;
+    }
+  } else if (lag >= (active ? 850 : 1500)) {
     cameraQuality = 'snapshot';
     healthySince = null;
   } else if (lag >= (active ? 500 : 750)) {
@@ -1151,6 +1181,9 @@ function checkCameraQuality(now) {
         healthySince = null;
       }
     }
+  }
+  if (!recovering || lag >= 500) {
+    snapshotHealth = lastSnapshotCheck = 0;
   }
   if (previous !== cameraQuality && cameraStream) {
     if (lag >= 500) noteCameraChange('Telemetry delayed by ' + Math.round(lag) + ' ms');
@@ -1288,7 +1321,10 @@ async function connectCamera() {
       if (!response.ok) throw new Error('Camera preview unavailable');
       if (response.status !== 204) {
         const boxes = parsePersonBoxes(response.headers.get('X-Person-Boxes'));
-        await showCameraFrame(Number(response.headers.get('X-Frame-Id')), await response.arrayBuffer(), boxes, controller.signal);
+        const stamp = Number(response.headers.get('X-Capture-Ms'));
+        const jpeg = await response.arrayBuffer();
+        if (stamp > 0 && driveOffset !== null && Date.now()+driveOffset-stamp > 250) return;
+        await showCameraFrame(Number(response.headers.get('X-Frame-Id')), jpeg, boxes, controller.signal);
       }
       // One low-priority frame in flight. Leave bandwidth for drive and telemetry
       // when the last frame took a long time or sensor packets have gone quiet.
@@ -1302,11 +1338,12 @@ async function connectCamera() {
     }
     const path = cameraQuality === 'medium' ? '/api/camera-stream?driving=1' : '/api/camera-stream';
     options.headers['X-BotBox-Video'] = '2';
-    if (peopleEnabled) options.headers['X-BotBox-Overlay'] = 'async';
+    options.headers['X-BotBox-Overlay'] = 'async';
     if (limitedHD) options.headers['X-BotBox-Limit'] = '1';
     const response = await fetch(path, options);
     const timed = response.headers.get('X-BotBox-Video') === '2';
-    const recent = {late: 0};
+    pacedPreview = timed && response.headers.get('X-BotBox-Paced') === '1';
+    const recent = {late: 0, paced: pacedPreview};
     const annotated = response.headers.get('X-BotBox-People') === '1';
     if (!response.ok || !response.body) throw new Error('Camera stream unavailable');
     const reader = response.body.getReader();

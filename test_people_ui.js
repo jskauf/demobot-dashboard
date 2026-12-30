@@ -273,3 +273,41 @@ test('one long video stall can reconnect medium before falling back, telemetry a
   stall(1700);
   assert.equal(vm.runInContext('cameraQuality',ctx),'snapshot');
 });
+
+test('paced preview drains a late batch without reconnecting while the producer adapts',()=>{
+  const {ctx}=fixture();
+  ctx.driveOffset=0;
+  const state={paced:true,late:0};
+  for(let i=0;i<10;i++) assert(ctx.videoOnTime(Date.now()-450,100+i*100,state));
+  assert.equal(state.late,10);
+  assert(ctx.videoOnTime(Date.now(),1100,state));
+  assert.equal(state.late,0);
+  assert.equal(vm.runInContext('cameraQuality',ctx),'hd');
+});
+
+test('paced snapshot recovery tolerates jitter but requires fresh sensor data and frames',()=>{
+  const {ctx}=fixture();
+  vm.runInContext("pacedPreview=true;cameraQuality='snapshot'",ctx);
+  const check=(t,lag)=>{ctx.telemetryReceived=t-lag;ctx.checkCameraQuality(t);};
+  for(let t=1000;t<3000;t+=100) check(t,50);
+  assert.equal(vm.runInContext('cameraQuality',ctx),'snapshot');
+  ctx.cameraReceived=2950;
+  for(let t=3000;t<3600;t+=100) check(t,50);
+  check(3600,900);
+  assert.equal(vm.runInContext('cameraQuality',ctx),'snapshot');
+  for(let t=3700;t<=5200;t+=100){
+    ctx.cameraReceived=t-50;check(t,t===4100?330:60);
+  }
+  assert.equal(vm.runInContext('cameraQuality',ctx),'hd');
+});
+
+test('old fallback images are discarded before rendering',async()=>{
+  const {ctx}=fixture();
+  ctx.driveOffset=0;
+  ctx.enabledHere=true;
+  ctx.performance.now=()=>1100;
+  ctx.response={ok:true,status:200,arrayBuffer:async()=>jpeg,
+    headers:new Headers({'X-Frame-Id':'42','X-Capture-Ms':String(Date.now()-700)})};
+  await ctx.connectCamera();
+  assert.equal(ctx.cameraFrame,0);
+});
