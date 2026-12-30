@@ -177,6 +177,19 @@ def wall_distances(grid, points, pose):
     ox, oy, yaw = grid['origin']
     center = (np.asarray(pose[:2]) - [ox, oy]) @ rotation(-yaw)
     cells = (points @ rotation(pose[2]-yaw) + center)/grid['res'] - .5
+    if 'wall_index' in grid:
+        # Reproduce order-1 sampling of the dense distance transform using
+        # just the four adjacent cells for each visible scan endpoint.
+        height, width = grid['free'].shape
+        inside = ((cells >= 0) & (cells <= [width-1, height-1])).all(axis=1)
+        result = np.full(len(points), np.inf)
+        base = np.floor(cells[inside])
+        x, y = (cells[inside]-base).T
+        corners = base[:, None, :] + [[0,0],[1,0],[0,1],[1,1]]
+        d = grid['wall_index'].query(corners)[0].astype(np.float32)*grid['res']
+        result[inside] = ((d[:,0]*(1-x)+d[:,1]*x)*(1-y) +
+                          (d[:,2]*(1-x)+d[:,3]*x)*y).astype(np.float32)
+        return result
     return map_coordinates(grid['distance'], cells.T[::-1], order=1, cval=np.inf)
 
 

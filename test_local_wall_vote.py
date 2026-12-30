@@ -9,7 +9,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 
 from drift_review import Frame
-from local_wall_vote import vote
+from local_wall_vote import vote, prepare_preview
 from map_matching import scan_points
 
 GEOMETRY = json.loads(Path(__file__).with_name('geometry.json').read_text())
@@ -29,6 +29,19 @@ def field(frame, pose, *, every=1, known=True):
 
 
 class WallVote(unittest.TestCase):
+    def test_sparse_distances_match_dense_for_edges_and_rotation(self):
+        from test_adaptive_floor import tile
+        from map_matching import prepare_map
+        from map_alignment import wall_distances
+        m=tile()
+        m['origin']=[-.1,-.25,.45]
+        dense, sparse=prepare_map(m),prepare_preview(m)
+        rng=np.random.default_rng(735)
+        points=rng.uniform(-3,3,size=(2000,2))
+        for p in ([.5,1,.12],[0,0,.8],[100.,0,0]):
+            np.testing.assert_allclose(wall_distances(dense,points,p),
+                                       wall_distances(sparse,points,p),atol=1e-6)
+
     @classmethod
     def setUpClass(cls):
         sweep = [[a, 1.27 + .33*math.sin(a*.75), 20] for a in range(0,360,2)]

@@ -6,11 +6,20 @@ This module never searches for a third pose or reads the live obstacle layer.
 """
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from map_alignment import sectors
 from map_library import valid_pose
-from map_matching import scan_points
+from map_matching import decode_map, scan_points
 from wall_check import ray_evidence, summarize
+
+
+def prepare_preview(tile):
+    """Index wall cells once. Only evaluate distances next to actual endpoints."""
+    free, occupied = decode_map(tile)
+    # The zero mask also lets ray_evidence distinguish occupied and unknown.
+    return dict(free=free, distance=~occupied, origin=tile['origin'], res=tile['resolution'],
+                wall_index=cKDTree(np.argwhere(occupied)[:, ::-1]))
 
 
 def _comparison(grid, points, proposed, previous, source):

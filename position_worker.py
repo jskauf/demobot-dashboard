@@ -23,9 +23,8 @@ def serve(sock):
     from compute_pool import limit_background
     limit_background()
     from live_position import LivePosition
-    from local_wall_vote import vote
+    from local_wall_vote import vote, prepare_preview
     from drift_review import project, fresh_frame
-    from map_matching import prepare_map
     from correction_clock import WallVotes
     stopped = threading.Event()
     responses = []
@@ -51,7 +50,7 @@ def serve(sock):
                 monitor._sample()
                 if preview and preview != reference and preview != saved:
                     try:
-                        supplemental = prepare_map(preview)
+                        supplemental = prepare_preview(preview)
                     except (ValueError, OSError):
                         log.warning('Optional saved SLAM raster unavailable')
                 monitor.review.drift = msg['drift']

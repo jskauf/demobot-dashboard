@@ -8,7 +8,7 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt
 
 
-def prepare_map(tile):
+def decode_map(tile):
     width, height = tile['width'], tile['height']
     if not (type(width) is int and type(height) is int and 0 < width <= 4096 and
             0 < height <= 4096 and width * height <= 12_582_912 and .0099 <= tile['resolution'] <= .2):
@@ -23,6 +23,11 @@ def prepare_map(tile):
     free = red >= 143
     if occupied.sum() < 10 or not free.any():
         raise ValueError('Saved map has too little known space')
+    return free, occupied
+
+
+def prepare_map(tile):
+    free, occupied = decode_map(tile)
     distances = distance_transform_edt(~occupied).astype(np.float32) * tile['resolution']
     return {'free': free, 'distance': distances, 'origin': tile['origin'], 'res': tile['resolution']}
 
