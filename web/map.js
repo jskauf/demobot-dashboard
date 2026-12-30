@@ -1321,6 +1321,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   const detourHits = new Map();
   const memoryCell = .08;
   let lastMemoryScan = null;
+  let routeCost = null, crossing = null, requestedScan = null;
   const routeTargets = () => loopToStart && startPose ? [...goals, startPose] : goals;
   function stopRoute(reason) {
     if (!running) return;
@@ -1387,6 +1388,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       startPose = params.startPose.slice();
     }
     routeLevel = params.level;
+    routeCost = crossing = requestedScan = null;
     bendGoal = null;
     steeringEstimate = pivotWait = null;
     running = true;
@@ -1663,26 +1665,39 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     plannedAt = -Infinity;
     planningAt = -Infinity;
   }
-  // Only negative evidence needs a stationary, well registered scan. A live
-  // return still blocks immediately, including while moving or braking.
+  // A live return blocks immediately. A moving scan can clear memory only
+  // with matched wheel odometry and a complete fan around the stored cell.
   function freeSpaceEvidence(polar) {
     const {lidar,drive,mapping:m} = sensorData;
     const stamp=lidar.stamp*1000, prev=lastMemoryScan, clock=wallClock();
-    const stationary = drive?.rpm?.length===2 && drive.rpm.every(r=>r===0) &&
+    const feedback = drive?.rpm?.length===2 && drive.rpm.every(Number.isFinite) &&
       clock-drive.rpm_stamp_ms>=0 && clock-drive.rpm_stamp_ms<=220;
-    lastMemoryScan={id:lidar.id,stamp,pose:pose.slice(),time:m.pose_stamp_ms,ticket:resetTicket,stationary};
+    const stationary = feedback && drive.rpm.every(r=>r===0);
+    const anchor=scanOdom(sensorData);
+    lastMemoryScan={id:lidar.id,stamp,pose:pose.slice(),time:m.pose_stamp_ms,ticket:resetTicket,
+      stationary,anchor,odom:m.odom_pose,feedback};
     if (!prev || !detourHits.size || !polar || sensingIssue() || m.reset?.pending ||
         prev.ticket!==resetTicket || stamp-prev.stamp<55 || stamp-prev.stamp>180 ||
         clock-stamp<0 || clock-stamp>220 || !(m.pose_stamp_ms>prev.time) ||
-        !stationary || (!directOnly && (!prev.stationary || exitRequired || holdReason ||
-          !pose.every(Number.isFinite) || !prev.pose.every(Number.isFinite))) ||
-        distance(prev.pose,pose)>.015 || Math.abs(angleDiff(prev.pose[2],pose[2]))>.025) return null;
+        !feedback || (!directOnly && (exitRequired || holdReason || frameHold ||
+          !pose.every(Number.isFinite) || !prev.pose.every(Number.isFinite)))) return null;
+    const moving = !stationary || (!directOnly && !prev.stationary);
+    let travel=0, yaw=0;
+    if (moving) {
+      if (directOnly || voiceMove || !prev.feedback || !prev.anchor || !anchor ||
+          !(lidar.period>=.055 && lidar.period<=.18) || sensorData.ultrasonic_stop ||
+          clock-m.pose_stamp_ms>220 || m.pose_stamp_ms>clock+30) return null;
+      const predicted=transportPose(prev.pose,prev.odom,m.odom_pose);
+      travel=distance(prev.anchor,anchor);
+      yaw=Math.abs(angleDiff(prev.anchor[2],anchor[2]));
+      if (travel>.05 || yaw>.09 || (travel<.0001 && yaw<.0001) || distance(predicted,pose)>.01 ||
+          Math.abs(angleDiff(predicted[2],pose[2]))>.01) return null;
+    } else if (distance(prev.pose,pose)>.015 || Math.abs(angleDiff(prev.pose[2],pose[2]))>.025) return null;
 
     // Scan timestamps refer to revolution midpoint. Interpolate the nearby
     // poses, never extrapolate through unobserved motion.
     const f=Math.max(0,Math.min(1,(stamp-prev.time)/(m.pose_stamp_ms-prev.time)));
-    if (Math.abs(stamp-(prev.time+f*(m.pose_stamp_ms-prev.time)))>50) return null;
-    const anchor=scanOdom(sensorData);
+    if (!moving && Math.abs(stamp-(prev.time+f*(m.pose_stamp_ms-prev.time)))>50) return null;
     if (lidar.timed && lidar.scan_ticket!==undefined && !anchor) return null;
     const measured=anchor ? scanMapPose(sensorData,pose) : [prev.pose[0]+f*(pose[0]-prev.pose[0]),prev.pose[1]+f*(pose[1]-prev.pose[1]),
       prev.pose[2]+f*angleDiff(pose[2],prev.pose[2])];
@@ -1706,7 +1721,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // angular threshold alone can require millimetre spacing near the axle.
     // Require repeated, independent sweeps and keep the legacy criterion
     // for untimed input, Follow, and any sweep without matched odometry.
-    const registered = !directOnly && !voiceMove && lidar.timed===true &&
+    const registered = !moving && !directOnly && !voiceMove && lidar.timed===true &&
       Number.isFinite(lidar.period) && lidar.period>=.055 && lidar.period<=.18 &&
       lidar.scan_ticket===resetTicket && anchor &&
       distance(prev.pose,pose)<.005 && Math.abs(angleDiff(prev.pose[2],pose[2]))<.01;
@@ -1715,12 +1730,18 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const previous = registered ? prev.fans || [] : [];
     const fans = registered ? [...previous.slice(-2),{origin,heading:measured[2],rays}] : [];
     lastMemoryScan.fans = fans;
-    return point=>{
+    // Each scan must see both sides. At different viewpoints project the
+    // beams into metres at the cell, never pool raw angles across motion.
+    const sweeps = moving || (registered && crossing) ? [...(prev.sweeps || []).slice(-4),
+      {origin,heading:measured[2],rays,travel,yaw,stamp:lidar.stamp}] : [];
+    lastMemoryScan.sweeps=sweeps;
+    return (point,hitStamp)=>{
       // Cover the entire quantized cell, plus registration uncertainty.
-      const pad=memoryCell/Math.SQRT2+.025;
       const dx=Math.round(point[0]/memoryCell)*memoryCell-origin[0];
       const dy=Math.round(point[1]/memoryCell)*memoryCell-origin[1];
       const d=Math.hypot(dx,dy);
+      // Include translation and beam sweep during a moving revolution.
+      const pad=memoryCell/Math.SQRT2+.025+travel+(d+Math.hypot(laser.x,laser.y))*yaw;
       if (!(d>.12+pad)) return false;
       const angle=wrap(laser.yaw_deg+(measured[2]-Math.atan2(dy,dx))*180/Math.PI);
       const half=Math.asin(pad/d)*180/Math.PI;
@@ -1737,6 +1758,45 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
           if (!samples[i+1] || samples[i+1][0]-a>limit) return false;
         }
         return false;
+      }
+      if (moving || (crossing && sweeps.length===5 && !bracket(rays,angle,1.25))) {
+        if (bracket(rays,angle,Math.min(1.25,Math.atan(.02/(d+pad))*180/Math.PI))) return true;
+        if (sweeps.length<5 || !(sweeps[0].stamp>hitStamp)) return false;
+        const offsets=[];
+        let crossed=0;
+        const cellPad=memoryCell/Math.SQRT2+.025;
+        for (const s of sweeps) {
+          const x=dx+origin[0]-s.origin[0], y=dy+origin[1]-s.origin[1];
+          const range=Math.hypot(x,y);
+          const margin=cellPad+s.travel+(range+Math.hypot(laser.x,laser.y))*s.yaw;
+          if (range<=.12+margin) return false;
+          const bearing=wrap(laser.yaw_deg+(s.heading-Math.atan2(y,x))*180/Math.PI);
+          const exact=wrap(laser.yaw_deg+(s.heading-Math.atan2(point[1]-s.origin[1],point[0]-s.origin[0]))*180/Math.PI);
+          const pointRange=distance(point,s.origin);
+          let nearest=Infinity;
+          const span=Math.asin(margin/range)*180/Math.PI;
+          let i=0;
+          while (i+1<s.rays.length && s.rays[i+1][0]<bearing-span) i++;
+          if (!s.rays.length || s.rays[i][0]>bearing-span) return false;
+          for (;;i++) {
+            const [a,r]=s.rays[i];
+            if (r<=range+margin+.005) return false;
+            nearest=Math.min(nearest,pointRange*Math.abs(Math.sin((a-exact)*Math.PI/180)));
+            offsets.push(range*Math.sin((a-bearing)*Math.PI/180));
+            if (a>=bearing+span) break;
+            if (!s.rays[i+1] || s.rays[i+1][0]-a>Math.min(5,180/Math.PI*Math.atan(memoryCell/range)))
+              return false;
+          }
+          if (nearest<=.01) crossed++;
+        }
+        // The complete fan above must be unobstructed on every sweep.
+        // Require either repeated passes through the actual hit (1 cm)
+        // or dense coverage across the entire cell. Each is ONE vote.
+        if (crossed>=4) return true;
+        offsets.sort((a,b)=>a-b);
+        for(let i=1;i<offsets.length;i++)
+          if (offsets[i-1]<cellPad && offsets[i]>-cellPad && offsets[i]-offsets[i-1]>memoryCell/4) return false;
+        return true;
       }
       if (bracket(rays,angle,1.25)) return true;
       if (fans.length!==3) return false;
@@ -1780,7 +1840,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       const clears=freeSpaceEvidence(polar);
       for (const [cell,hit] of detourHits) {
         if (hit.point[3]!=='LiDAR' || (directOnly && hit.point[2]) || cell.startsWith('prior:')) continue;
-        hit.clearScans=clears?.(hit.point) ? (hit.clearScans||0)+1 : 0;
+        hit.clearScans=clears?.(hit.point,hit.stamp) ? (hit.clearScans||0)+1 : 0;
         if (hit.clearScans>=3) detourHits.delete(cell);
       }
     }
@@ -1812,6 +1872,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     pending = true;
     planningAt = now();
     requestedObservation = observation;
+    requestedScan = {id:sensorData?.lidar?.id,stamp:sensorData?.lidar?.stamp};
     if (!directOnly && voiceMove) rememberObstacles(planningAt);
     const radius = Math.max(...layout.footprint.map(([x, y]) => Math.hypot(x, y))) + 0.055;
     requestPlan({
@@ -1828,6 +1889,47 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       footprint: axial?.sign===-1 ? layout.footprint.map(([x,y])=>[-x,y]) : layout.footprint,
     });
   }
+  // A newly obstructed aisle can turn one replan into an entire lap of
+  // the floor. Brake first and keep asking for the original waypoint.
+  // Keep only a cost reference, never a prior path or motion permission.
+  function reviewDetour(data) {
+    if (directOnly || voiceMove) return;
+    if (routeCost?.goal!==nextGoal) routeCost=crossing=null;
+    const leg=data.legs?.[0];
+    if (data.exitOnly || data.correction || exitRequired) {
+      // Constrained exits and frame recovery have their own stop/recheck rules.
+      routeCost=crossing=null;
+      return;
+    }
+    if (!leg?.length || data.error) {
+      if (crossing) crossing.votes=0;
+      return;
+    }
+    let length=0, a=pose;
+    for (const b of leg) {length+=distance(a,b);a=b;}
+    const tick=now();
+    if (!crossing && routeCost && tick-routeCost.at<1500 && !data.partial &&
+        length-routeCost.length>Math.max(1,.2*routeCost.length)) {
+      crossing={at:tick,original:routeCost.length,votes:0,scan:requestedScan};
+      return;
+    }
+    if (crossing) {
+      const s=requestedScan, h=crossing;
+      const fresh=s && s.id>h.scan?.id && s.stamp>h.scan?.stamp &&
+        wallClock()-s.stamp*1000>=0 && wallClock()-s.stamp*1000<300 &&
+        sensorData.mapping?.id===mapId && !sensingIssue() && !frameHold && !holdReason;
+      if (!fresh) {h.votes=0;return;}
+      const restored=!data.partial && length-h.original<=Math.max(.5,.10*h.original);
+      h.votes=restored===h.restored && s.stamp-h.scan.stamp<.6 ? h.votes+1 : 1;
+      h.restored=restored;
+      h.scan=s;
+      // A persistent blockage may use a freshly checked alternate. The
+      // timer alone cannot release the brake or authorize a cached route.
+      if (h.votes<2 || (!restored && planningAt-h.at<3500)) return;
+      crossing=null;
+    }
+    if (!data.partial) routeCost={goal:nextGoal,length,at:tick};
+  }
   function acceptPlan(data) {
     if (!running || data.generation !== generation || data.mapId !== mapId) return;
     pending = false;
@@ -1839,6 +1941,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       invalidateRoute();
       return;
     }
+    reviewDetour(data);
     legs = data.legs || [];
     if (sensorData?.mapping?.id===mapId) pivotWait=null;
     partial = data.partial || null;
@@ -2603,6 +2706,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return followCommand(intent);
     }
     if (side) return sideCommand();
+    if (crossing) {
+      guardMessage='Holding · checking for a crossing';
+      return pauseForExitCheck();
+    }
     const returning = loopToStart && nextGoal === goals.length;
     if (partial) {
       // Face the approach point, never the blocked target's final heading.

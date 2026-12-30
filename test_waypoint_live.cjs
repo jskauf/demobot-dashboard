@@ -33,6 +33,88 @@ function setup({initial=fan(),priorHits=[],voiceMove=false,goal=[1,0]}={}) {
 }
 const isNear=hits=>hits.some(([x,y])=>Math.abs(x-.361)<1e-6 && Math.abs(y+.009)<1e-6);
 
+function crossingFixture() {
+  let t=10000, id=0, request, gridId=1;
+  const c=createRouteController({now:()=>t,wallClock:()=>t,requestPlan:q=>{request=q}});
+  const grid={width:500,height:500,origin:[-5,-5,0],step:.02,free:new Uint8Array(250000).fill(1)};
+  const goal=[3,0], long=[[0,-2],[3,-2],goal];
+  function tick({x=0,points=fan(),repeat=false,estop=false,rpm=0,registered=true,revision=false}={}) {
+    t+=100;
+    if (!repeat) id++;
+    if (revision) gridId++;
+    const pose=[x,0,0];
+    c.update({clock_ms:t,ros:{online:true},drive:{armed:true,online:true,level:0,estop,
+      rpm:[rpm,rpm],rpm_stamp_ms:t-12},mapping:{id:gridId,pose,reset:{ticket:1},wheels_online:true,
+      pose_stamp_ms:t-30,pose_received_ms:t-10,odom_stamp_ms:t-30,odom_pose:pose},
+      lidar:{stamp:(t-50)/1000,id,period:.1,timed:registered,scan_odom:pose,scan_ticket:1,points}},layout);
+    c.setGridId(gridId,grid);
+  }
+  function plan(leg) {
+    if (!request) return;
+    c.acceptPlan({generation:request.generation,mapId:request.mapId,legs:[leg],
+      straight:[leg.length===1],pivotOrigin:[0,0]});
+    request=null;
+  }
+  tick();
+  c.start({goals:[goal],level:0});
+  plan([goal]);
+  assert.ok(c.command()[0]>0);
+  tick(); // The next scan is due for a 200 ms waypoint replan.
+  return {c,goal,long,tick,plan};
+}
+
+test('a crossing brakes before a big diversion and needs two fresh short plans to resume',()=>{
+  const {c,goal,long,tick,plan}=crossingFixture();
+  for (let i=0;i<10;i++) {
+    tick({revision:i===4,points:fan(1.7)});
+    plan(long);
+    assert.deepEqual(c.command(),[0,0]);
+  }
+  assert.match(c.status().reason,/crossing/);
+  tick({revision:true});plan([goal]);
+  assert.deepEqual(c.command(),[0,0]);
+  tick();tick();plan([goal]);
+  assert.ok(c.command()[0]>0);
+  assert.deepEqual(c.status().goals,[goal]);
+});
+
+test('a sustained blockage permits a checked detour then switches back to a freshly planned shorter route',()=>{
+  const {c,goal,long,tick,plan}=crossingFixture();
+  for(let i=0;i<36;i++) {
+    tick({points:fan(1.7)});plan(long);
+    assert.deepEqual(c.command(),[0,0]);
+  }
+  tick();tick({points:fan(1.7)});plan(long);
+  assert.ok(c.command()[1]);
+  tick();tick();plan([goal]);
+  assert.ok(c.command()[0]>0);
+});
+
+test('neither timeout nor replayed scans authorize a detour, Stop still wins',()=>{
+  const {c,long,tick,plan}=crossingFixture();
+  for (let i=0;i<42;i++) {
+    tick({repeat:i>1});plan(long);
+    assert.deepEqual(c.command(),[0,0]);
+  }
+  tick({estop:true});
+  assert.equal(c.command(),null);
+  assert.equal(c.status().running,false);
+});
+
+test('moving clearance needs matched odometry, clear independent rays and no intervening hit',()=>{
+  for(const kind of ['clear','occluded','untimed','repeat','invalid','still there']) {
+    const {c,tick}=crossingFixture();
+    tick({points:fan(.31)});
+    for(let i=1;i<=6;i++) {
+      const points=kind==='occluded'?fan(3,61):kind==='still there'?fan(.31):fan();
+      if (kind==='invalid') points[30][2]=0;
+      tick({x:i*.01,rpm:12,registered:kind!=='untimed',repeat:kind==='repeat',points});
+      if (i<3) assert.ok(c.nearbyReturns().length,kind);
+    }
+    assert.equal(c.nearbyReturns().length===0,kind==='clear',kind);
+  }
+});
+
 test('capture a fleeting waypoint hazard between requests, even while a plan is pending',()=>{
   const f=setup();
   const old=f.request();
