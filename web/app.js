@@ -1074,8 +1074,17 @@ function videoOnTime(stamp, now, recent) {
   }
   // A single delayed TCP read may release a burst of old JPEGs. Drain
   // them without decoding. Count sustained delay in wall time as well.
-  if (!recent.late++) recent.since = now;
-  if (age <= 600 && (recent.late < 3 || now - recent.since < 85)) return true;
+  if (!recent.late++) {
+    recent.since = now;
+    recent.initialAge = age;
+  }
+  // At a lower bitrate give the stream time to catch up. A 400 ms
+  // network stall followed by timely frames should cost only the gap.
+  // No late image reaches the decoder, even during this grace period.
+  const sustainedMs = cameraQuality === 'medium' ? 450 : limitedHD ? 260 : 85;
+  const catchingUp = age + 40 < recent.initialAge;
+  if (recent.late < 3 || now - recent.since < sustainedMs ||
+      (catchingUp && now - recent.since < 600)) return true;
   if (cameraQuality === 'hd' && !limitedHD) limitedHD = true;
   else if (cameraQuality === 'medium') {
     // Re-open once at the lowest streaming rate before resorting to

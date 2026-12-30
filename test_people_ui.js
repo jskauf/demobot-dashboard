@@ -259,8 +259,17 @@ test('one long video stall can reconnect medium before falling back, telemetry a
   const {ctx}=fixture();
   ctx.driveOffset=0;
   ctx.reduceCameraQuality();
-  assert(!ctx.videoOnTime(Date.now()-850,1000,{late:0}));
+  const burst={late:0};
+  for(const [t,age] of [[0,608],[80,440],[140,405],[210,300],[260,60]])
+    assert(ctx.videoOnTime(Date.now()-age,t,burst));
+  assert.equal(burst.late,0);
+  const stall=t=>{
+    const state={late:0};
+    for(const dt of [0,100,250,400]) assert(ctx.videoOnTime(Date.now()-850,t+dt,state));
+    assert(!ctx.videoOnTime(Date.now()-850,t+480,state));
+  };
+  stall(1000);
   assert.equal(vm.runInContext('cameraQuality',ctx),'medium');
-  assert(!ctx.videoOnTime(Date.now()-850,1700,{late:0}));
+  stall(1700);
   assert.equal(vm.runInContext('cameraQuality',ctx),'snapshot');
 });
