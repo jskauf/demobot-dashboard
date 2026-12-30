@@ -71,9 +71,9 @@ class BearingFeed:
                 continue
             processed = frame
             try:
-                descriptors = []
+                descriptors, torso = [], []
                 data = self.detector.boxes(jpeg, frame_id=frame, captured_ms=stamp,
-                                           bearing_only=True, descriptors=descriptors)
+                                           bearing_only=True, descriptors=descriptors, torso=torso)
                 rows = json.loads(data)
                 valid = isinstance(rows, list) and rows and isinstance(rows[-1], dict) and rows[-1].get('poseMs') == stamp
                 if valid:
@@ -93,6 +93,8 @@ class BearingFeed:
                         # Forward only through the private worker pipe. Video
                         # consumers receive the detector's stripped box bytes.
                         self.last['reid'] = descriptors
+                        if len(torso)==1 and len(descriptors)==1 and descriptors[0] and number(torso[0],0,1):
+                            self.last['torsoX'] = torso[0]
                     self.frames.append(stamp)
                     self.reason = 'boxes' if len(rows)>1 else 'empty'
                 else:

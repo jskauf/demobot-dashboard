@@ -176,6 +176,68 @@ def _probe_reid(infer):
     return round((time.monotonic()-started)*1000, 2)
 
 
+def _torso_center(box, people):
+    """One clipped detection and one independently detected skeleton only."""
+    if len(people) != 1:
+        return None
+    left, top, right, bottom, _ = box
+    a, b, c, d, score, joints = people[0]
+    common = max(0, min(right,c)-max(left,a))*max(0, min(bottom,d)-max(top,b))
+    union = (right-left)*(bottom-top) + (c-a)*(d-b) - common
+    if not (score >= .6 and common >= .5*union and len(joints) == 17):
+        return None
+
+    centers = []
+    # COCO left/right hips, then shoulders. Never guess the other side from
+    # a lone limb or use a keypoint in the letterbox or outside the crop.
+    for start in (11, 5):
+        pair = joints[start:start+2]
+        if not all(left < x < right and top < y < bottom and .65 <= conf <= 1
+                   for x, y, conf in pair):
+            continue
+        (x,y,_), (u,v,_) = pair
+        if abs(y-v) > .20*(bottom-top) or abs(x-u) < .05*(right-left):
+            continue
+        centers.append((x+u)/2)
+    if not centers or max(centers)-min(centers) > .20*(right-left):
+        return None
+    return round(sum(centers)/len(centers),4)
+
+
+class _TorsoProbe:
+    """Use spare detector time for a same-exposure pose check, never a queue."""
+    def __init__(self, infer, decode):
+        self.infer, self.decode = infer, decode
+        self.next_at = 0.
+
+    def read(self, started, boxes, descriptors, batch, w, h, left, top):
+        if len(boxes) != 1 or len(descriptors) != 1 or not descriptors[0]:
+            return None
+        x0,y0,x1,y1,score = boxes[0]
+        if score < .60 or min(x0,y0,1-x1,1-y1) > .02 or y1-y0 < .22:
+            return None
+        now = time.monotonic()
+        # Reserve half the inference deadline for this optional pass. The
+        # original box and ReID have already been made available to _serve.
+        if now < self.next_at or now-started >= INFERENCE_WAIT/2:
+            return None
+        try:
+            people = self.decode(self.infer(batch),w,h,left,top,threshold=.45)
+            center = _torso_center(boxes[0],people)
+        except Exception as error:
+            # A failed optional model must not restart detection or clear ReID.
+            self.next_at = time.monotonic()+5
+            print('Follow pose unavailable:', type(error).__name__, file=sys.stderr, flush=True)
+            return None
+        finished = time.monotonic()
+        if finished-started >= INFERENCE_WAIT:
+            self.next_at = finished+1.
+            return None
+        if center is None or finished-started > 1/30:
+            self.next_at = finished+.10
+        return center
+
+
 @contextmanager
 def detector(*, check_reid=False):
     os.environ['OPENBLAS_NUM_THREADS'] = '1'
@@ -199,11 +261,15 @@ def detector(*, check_reid=False):
                     return pipe.infer({name: batch})
             return run
 
-        localize = None
+        localize = torso = None
         detect_boxes = network(MODEL)
         if POSE_MODEL.is_file():
-            from pose_decoder import pose_people
-            localize = network(POSE_MODEL)
+            try:
+                from pose_decoder import pose_people
+                localize = network(POSE_MODEL)
+                torso = _TorsoProbe(localize, pose_people)
+            except Exception as error:
+                print('Pose unavailable:',type(error).__name__,file=sys.stderr,flush=True)
         reidentify = None
         if REID_MODEL.is_file() or check_reid:
             try:
@@ -227,6 +293,7 @@ def detector(*, check_reid=False):
                 print('OSNet unavailable:', type(error).__name__, file=sys.stderr, flush=True)
         batch = np.empty((1, SIZE, SIZE, 3), np.uint8)
         def detect(jpeg, partial=None, bearing_only=False, with_reid=False):
+            started = time.monotonic()
             stamp = round(time.time() * 1000)
             with Image.open(io.BytesIO(jpeg)) as img:
                 ratio = SIZE / max(img.size)
@@ -247,7 +314,12 @@ def detector(*, check_reid=False):
                     if partial is not None:
                         partial.extend(boxes + [dict(meta, reid=[None] * len(boxes))])
                     descriptors = _appearance(rgb, boxes, reidentify, meta, partial)
-                    return boxes + [dict(meta, reid=descriptors)]
+                    result = dict(meta, reid=descriptors)
+                    if torso is not None:
+                        center = torso.read(started,boxes,descriptors,batch,w,h,left,top)
+                        if center is not None:
+                            result['torsoX'] = center
+                    return boxes + [result]
                 if bearing_only or localize is None:
                     return rectangles
                 if partial is not None:
@@ -389,6 +461,7 @@ class _Frame:
     answer: bytes = b'null'
     reason: str = 'busy'
     vectors: tuple = ()
+    torso_x: float = None
 
     def current(self):
         stamp = self.key[1]
@@ -554,8 +627,12 @@ class People:
         if not isinstance(rows,list) or not rows or not isinstance(rows[-1],dict):
             raise ValueError('Invalid detection payload')
         reid = rows[-1].pop('reid', None)
+        center = rows[-1].pop('torsoX', None)
         if frame.private and isinstance(reid,list) and len(reid)==len(rows)-1:
             frame.vectors = tuple(_valid_descriptor(v) for v in reid)
+            if len(reid)==1 and frame.vectors[0] and type(center) in (int,float) and 0 < center < 1:
+                frame.torso_x = center
+                self._count('torsoHints')
         if None not in frame.key:
             rows[-1]['poseMs'] = frame.key[1]
         frame.answer = json.dumps(rows, separators=(',',':'), allow_nan=False).encode()
@@ -602,7 +679,7 @@ class People:
             if not more:
                 return
 
-    def boxes(self, jpeg, *, frame_id=None, captured_ms=None, bearing_only=False, descriptors=None):
+    def boxes(self, jpeg, *, frame_id=None, captured_ms=None, bearing_only=False, descriptors=None, torso=None):
         key = (frame_id,captured_ms)
         private = bearing_only and descriptors is not None
         frame = _Frame(jpeg,key,bearing_only,private,time.monotonic())
@@ -647,6 +724,8 @@ class People:
         self.reason = frame.reason
         if private and frame.answer != b'null':
             descriptors.extend(frame.vectors)
+            if torso is not None and frame.torso_x is not None:
+                torso.append(frame.torso_x)
         return frame.answer
 
 

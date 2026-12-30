@@ -17,6 +17,16 @@ The motor service reads one complete wheel pair per armed output slot. Full volt
 
 The ROS motion reader polls the local supervisor on a separate thread with one request in flight. The position timer takes the latest completed reply without waiting. Repeated wheel samples retain their acquisition times. Gyro data expires after 180 ms and wheel speed expires after 700 ms. Position updates between scans use odometry. They do not count as new LiDAR measurements or map corrections.
 
+## Tagged Follow behavior and rollout
+
+The nominal gap is 1.00 m from the front of the footprint. A stopped follower waits for an additional 15 cm before restarting. While moving, the controller estimates wearer speed from range change and wheel motion. It can lead a consistent outward change of bearing. An optional same-frame hip or shoulder center refines clipped images only after appearance verification. Without a usable pose model or joint pair, the box center remains the bearing source.
+
+In Medium, up to five seconds of verified positions can guide the next bend. The planner checks a short forward lane against current and remembered returns and the occupancy grid. If the direct lane is obstructed, a bounded local search can suggest a different direction. A detour still requires a complete moving sweep, slows the approach and cannot coast after loss. A close obstacle or a corner that would put the wearer out of view can still require a stop.
+
+In supervised Medium Follow, leaving the image at an edge can trigger one short look in that direction. The wheels must stop first. The turn needs fresh empty images, UWB, wheel feedback, odometry, LiDAR and an unrestricted pivot grant. It commands zero forward speed and ends at 0.20 rad of measured rotation or 900 ms of turning, whichever comes first. These are command thresholds. Physical stopping travel depends on the drive. The camera must confirm the original identity before pursuit resumes.
+
+Install the matching versions of web/map.js, follow_runner.js, follow_service.py and person_detector.py together. With the robot parked and disarmed, back up the map, check the existing OSNet and optional yolov8s_pose_h8.hef models, and verify camera, tag, pose and clearance data before any supervised movement. Compare camera age and control intervals against the previous build, especially on clipped frames. Check slow walking, stopping, a clear bend, both image edges and reacquisition with a second person. Review trailSize, detour, wearerMps, wearerYawRate, steeringLead and searching in the Follow trace.
+
 ## C1 speed control
 
 After testing the actual scanner, enable the tested modes in the device-local `lidar_rates.json` with `{"controller":"c1-serial","tested":["D","F"]}`. The reader checks the C1M1 model, firmware 1.02 and motor limits before sending serial RPM commands. An absent configuration or a mismatched sensor leaves the scanner at its native rate.

@@ -5,6 +5,7 @@ const {inflateSync,deflateSync}=require('node:zlib');
 const {createPersonFollower,createWaypointPlanner,getPeopleMap,gridFromPixels}=require('./web/map.js');
 const {trackingRange,createRangeSmoother}=require('./web/uwb.js');
 const reds=Uint8Array.from({length:256},(_,a)=>a>100?18:Math.round(177-1.37*a));
+const torsoHint=Symbol('same-frame torso');
 
 // One runner process per Follow session. Only this closure retains appearance
 // samples. Neither the public camera packet nor the planner needs descriptors.
@@ -142,6 +143,9 @@ function createAppearanceLock() {
     challenge=false;
     lastGood=stamp;
     status='matched';
+    // Keep all enrollment, crop scoring, association and rival checks on
+    // the original box. Only a verified wearer gets a steering refinement.
+    if(count>=3 && !multi && Number.isFinite(p.b[torsoHint])) p.b.torsoX=p.b[torsoHint];
     return {chosen:p,verified:count>=3};
   }
   // A provisional match can ONLY accumulate stationary, geometric evidence.
@@ -212,7 +216,7 @@ function makeRunner({supervised=false}={}) {
   let wall=0, tick=0, lastVision='Waiting for camera', lastT=-Infinity, ticket=null;
   const feed={history:[],authoritative:true,camera:null,last:null,lastFrame:null,appearance:createAppearanceLock()};
   const planner=createWaypointPlanner(), readRange=()=>current;
-  const follower=createPersonFollower({now:()=>tick,wallClock:()=>wall,readRange,requestPlan:q=>{
+  const follower=createPersonFollower({allowSearch:supervised,now:()=>tick,wallClock:()=>wall,readRange,requestPlan:q=>{
     if(q.mapId!==gridId)throw Error('Map changed');
     const reply=planner.plan(q);
     lastPlan={query:q,grant:reply.followStep};
@@ -235,7 +239,10 @@ function makeRunner({supervised=false}={}) {
       const checker=createWaypointPlanner();
       checker.prepare(unpackGrid(p.grid),true);
       const next=checker.plan({...query,mapId:p.grid.id}).followStep;
-      const approved=!!next && next.kind===grant.kind && next.aim===grant.aim &&
+      const a=grant.detour,b=next?.detour;
+      const sameLane=(!a && !b) || (a && b && a.side===b.side && a.aim===b.aim &&
+        Math.hypot(a.point[0]-b.point[0],a.point[1]-b.point[1])<.001);
+      const approved=!!next && !!sameLane && next.kind===grant.kind && next.aim===grant.aim &&
         next.limited===grant.limited && next.d===grant.d && next.shortCurve===grant.shortCurve;
       return {active:true,approved,gridId:p.grid.id};
     }
@@ -300,7 +307,18 @@ function makeRunner({supervised=false}={}) {
     }
     const c=p.camera;
     if(c && Array.isArray(c.boxes) && c.stamp>gate && c.stamp<=wall+10 && c.frame>(feed.lastFrame||0)) {
-      const boxes=c.boxes;
+      const boxes=c.boxes.map(box=>box.slice());
+      if(boxes.length===1 && Number.isFinite(c.torsoX)) {
+        const box=boxes[0], [left,top,right,bottom]=box;
+        const center=(left+right)/2;
+        // Ignore implausible associations. Bound the refinement below the
+        // steering onset deadband so a lost hint alone can't start a pivot
+        // on a centered box. No joint or offset survives onto a new frame.
+        if(Math.min(left,top,1-right,1-bottom)<=.02 && c.torsoX>left && c.torsoX<right &&
+            Math.abs(c.torsoX-center)<=.30*(right-left)) {
+          box[torsoHint]=center+Math.max(-.025,Math.min(.025,c.torsoX-center));
+        }
+      }
       boxes.poseMs=c.stamp;boxes.legs=[];
       feed.camera={frame:c.frame,boxes,reid:c.reid,periodMs:c.periodMs};
     }
@@ -329,7 +347,12 @@ function makeRunner({supervised=false}={}) {
     v=Math.min(v,.52-.6*Math.abs(w));
     if(!supervised && Math.abs(w)>.5)fastUntil=tick+850;
     const age=wall-s.stamp;
-    const remaining=Math.floor(Math.min(150,s.deadline-tick,408-age,380-(current?.age??Infinity),
+    // A search is a fresh, stationary pivot grant on healthy empty images.
+    // A stale target never renews a forward command or appears on the map.
+    const visionLease=s.searching ?
+      (supervised && !v && Math.abs(w)<=.24 && c?.boxes?.length===0 && c.frame===feed.lastFrame
+        ? s.searchLease : 0) : Math.min(s.deadline-tick,408-age);
+    const remaining=Math.floor(Math.min(150,visionLease,380-(current?.age??Infinity),
       430-(wall-m.pose_stamp_ms),430-(wall-1000*d.lidar.stamp),430-(wall-m.pose_received_ms)));
     const t=s.target;
     const target=t && age>=0 && age<460 && current && current.age<380 && s.targetValid!==false ?
@@ -356,6 +379,8 @@ function makeRunner({supervised=false}={}) {
       reason:expired&&(v||w)?'Waiting for a fresh position':s.reason,target,stamp:s.stamp,
       vision:lastVision,...feed.appearance.diagnostics(),frame:feed.lastFrame,ageMs:s.stamp?age:null,radioAge:current?.age,
       maneuver:s.maneuver,bearingError:s.bearingError,steerError:s.steerError,preferStraight:s.preferStraight,
+      wearerMps:s.wearerMps,wearerYawRate:s.wearerYawRate,steeringLead:s.steeringLead,
+      searching:s.searching,trailSize:s.trailSize,detour:s.detour,
       blocker,stepMeters:s.stepMeters,shortCurve:s.shortCurve,
       positionMeters:current?.positionMeters,positionMps:current?.positionMps,
       rangeUncertainty:current?.uncertaintyM,rangeJump:current?.jumpM,approachScale:current?.approachScale,
