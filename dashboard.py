@@ -52,6 +52,7 @@ from follow_grid import crop_grid, clear_pivot, FollowWindows
 from floor_occupancy import LiveFloor
 from floor_updates import Edits
 from floor_revision import revise_floor, enqueue_frame
+from sprayer_service import SprayerService, drive_block
 from control_timing import CpuLoad, DriveSnapshots, POSE_PERIOD, next_slot
 
 ROOT = Path(__file__).resolve().parent
@@ -790,7 +791,23 @@ def watch_hardware():
                 except subprocess.TimeoutExpired:
                     proc.kill()
 
+def sprayer_interlock():
+    if (stop_event.is_set() or sweep.key or routes.proc is not None or
+            follow.session or map_reset['pending'] or map_library.loading):
+        return 'Wait for an idle dashboard'
+    drive = sample('drive_status', .25)[1]
+    reason = drive_block(drive, time.time_ns()//1_000_000)
+    if not reason and drive.get('pin') != bool(sprayer.pin):
+        return 'Check drive PIN configuration'
+    return reason
+
+
+sprayer = SprayerService(sprayer_interlock)
+
+
 def botdrive(path, data=None):
+    if path in ('/arm', '/stop'):
+        sprayer.stop()
     issued = time.monotonic()
     try:
         if path in ('/cmd', '/status'):
@@ -1293,12 +1310,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         files = {'/': ('index.html', 'text/html; charset=utf-8'), '/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/map.js': ('map.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8')}
         files['/saved-maps.js'] = ('saved-maps.js', 'text/javascript; charset=utf-8')
+        files['/sprayer.js'] = ('sprayer.js', 'text/javascript; charset=utf-8')
         files['/uwb.js'] = ('uwb.js', 'text/javascript; charset=utf-8')
         files['/uwb.css'] = ('uwb.css', 'text/css; charset=utf-8')
         files['/uwb-test.json'] = ('uwb-test.json', 'application/json')
         if self.path in files:
             name, kind = files[self.path]
             self.send(200, (ROOT / 'web' / name).read_bytes(), kind)
+        elif self.path == '/api/sprayer':
+            self.send(200, sprayer.status())
         elif match := re.fullmatch(r'/api/uwb(?:\?epoch=([0-9a-f]{16})&after=([0-9]{1,18}))?', self.path):
             self.send(200, uwb.snapshot(match[1] or '', int(match[2] or 0)))
         elif self.path in ('/api/follow/status','/api/follow/trace'):
@@ -1427,6 +1447,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(400, {'error': 'Invalid map or pose'})
             return
 
+        if self.path == '/api/sprayer':
+            if not self.valid_origin('X-DemoBot-Drive'):
+                self.send(403, {'error': 'Use the dashboard to control the sprayer'})
+                return
+            try:
+                size = int(self.headers.get('Content-Length', 0))
+                if not 0 < size <= 512:
+                    raise ValueError
+                response = sprayer.request(json.loads(self.rfile.read(size)))
+            except (ValueError, TypeError):
+                response = 400, {'error': 'Invalid sprayer request'}
+            self.send(*response)
+            return
         if self.path in ('/api/follow/start','/api/follow/beat','/api/follow/stop'):
             if not self.valid_origin('X-DemoBot-Drive'):
                 self.send(403, {'error':'Use the dashboard to start Follow'})
@@ -1797,8 +1830,11 @@ def main():
     robot_geometry = json.loads((ROOT / 'geometry.json').read_text())
     global scan_speed_ok, voice_turn_speed_ok
     drive_config = Path.home() / 'botdrive/config.json'
+    can_interface = 'can0'
     if drive_config.exists():
         config = json.loads(drive_config.read_text())
+        can_interface = config.get('can_interface', 'can0')
+        sprayer.pin = str(config.get('pin') or '')
         scan_speed_ok = config.get('speed_levels_rpm',[20])[0] == 20
         voice_turn_speed_ok = config.get('speed_levels_rpm', [])[:2] == [20, 40]
         drive_turn_gain = config.get('turn_gain', .6) * (-1 if config.get('swap_turn') else 1)
@@ -1828,6 +1864,8 @@ def main():
             pool.submit(repeat, collector)
         pool.submit(watch_hardware)
         pool.submit(watch_drive)
+        threading.Thread(target=sprayer.run, args=(stop_event, can_interface),
+                         name='sprayer-can', daemon=True).start()
         start_localization()
         pool.submit(asyncio.run, run_drive_stream(tuple(args.network), frozenset(args.origin), args.port, stop_event, forward_motion))
         signal.signal(signal.SIGTERM, lambda *_: stop_event.set())

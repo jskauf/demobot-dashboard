@@ -191,3 +191,21 @@ h2 { font-size: 1.03rem; font-weight: 650; letter-spacing: -.012em; }
 .map-controls.route-tools { gap: 6px; }
 .map-controls.route-tools button { padding-inline: 7px; }
 .route-tools #routeStatus { flex-basis: 100%; min-height: 1.3em; }
+
+.sprayer { margin-top:15px; font-variant-numeric:tabular-nums; }
+.sprayer .card-head, .sprayer .card-foot { flex-wrap:wrap; }
+#sprayerState { margin-right:auto; }
+.pump-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; padding:0 15px; }
+.pump { background:var(--panel); border-radius:8px; padding:12px; }
+.pump label,.pump div { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+.pump label { font-weight:600; }
+.pump output { color:var(--mint); }
+.pump span { color:var(--muted); font-size:.87rem; }
+.pump input { width:100%; margin:9px 0; accent-color:var(--mint); min-height:26px; }
+.sprayer button { color:var(--mint); font-weight:600; font-size:.9rem; min-height:40px;
+  background:#203733; border:1px solid #548177; border-radius:8px; padding:6px 13px; }
+.pump button { touch-action:none; user-select:none; -webkit-user-select:none; }
+.pump button[data-held="true"] { background:var(--mint); color:#102725; }
+#sprayerStop { background:#482930; border-color:#86505a; color:#ffe0df; }
+.sprayer button:disabled { background:var(--card); color:var(--muted); border-color:var(--line); opacity:.65; }
+@media (max-width:650px) { .pump-grid { grid-template-columns:1fr; padding:0 10px; } }
