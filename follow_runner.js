@@ -384,6 +384,7 @@ function makeRunner({supervised=false}={}) {
       maneuver:s.maneuver,bearingError:s.bearingError,steerError:s.steerError,preferStraight:s.preferStraight,
       wearerMps:s.wearerMps,wearerYawRate:s.wearerYawRate,steeringLead:s.steeringLead,
       searching:s.searching,tracing:s.tracing,trailProgress:s.trailProgress,
+      trailLength:s.trailLength,trailRemaining:s.trailRemaining,trailBudgetMs:s.trailBudgetMs,searchLeg:s.searchLeg,
       trailSize:s.trailSize,detour:s.detour,
       blocker,stepMeters:s.stepMeters,shortCurve:s.shortCurve,
       positionMeters:current?.positionMeters,positionMps:current?.positionMps,
