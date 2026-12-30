@@ -3,6 +3,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {deflateSync}=require('node:zlib');
 const {makeRunner}=require('./follow_runner.js');
+const standingScan=require('./follow_fixture.cjs');
 const layout=require('./geometry.json');
 
 // Exercise the supervisor protocol, OSNet enrollment, real range smoother,
@@ -20,7 +21,7 @@ async function replay({side=1,scenario='search',supervised=true}={}) {
     const x=bend ? .5 : .5-side*(.19+Math.min(.145,Math.max(0,f-19)*.0145));
     const gone=f>=30 && (scenario!=='return' && scenario!=='other' || f<43);
     const boxes=gone ? [] : [[x-.11,.04,x+.11,.92,.94]];
-    const points=Array.from({length:50},(_,j)=>[j-25,4,47]);
+    const points=i<=12 ? standingScan(x,bend?2.99:1.328) : standingScan();
     if (scenario==='hit' && i>=55) points.push([0,.22,47]);
     if (bend) points.push([-7*side,1.1,47]);
     const cm=bend ? 310 : 155;

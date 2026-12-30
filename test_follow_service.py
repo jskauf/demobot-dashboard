@@ -122,7 +122,8 @@ class Sim:
                                     pose_received_ms=wall-45, odom_stamp_ms=wall-60,
                                     wheel_sample_id=self.i, reset=dict(ticket=9,pending=False)),
                        lidar=dict(id=self.i, stamp=(wall-90)/1000,
-                                  points=[[a,4,47] for a in range(360)]))
+                                  points=[[a,4,47] for a in range(6,355)] +
+                                         [[(a+d)%360,2.52,47] for a in (-3,3) for d in (-.8,-.4,0,.4,.8)]))
         packet = dict(sensors=sensors, radio=radio, layout=LAYOUT,
                       grid=dict(GRID,id=1) if last_grid != 1 else None)
         self.on_sample(packet, last_grid)
@@ -330,6 +331,9 @@ class TestFollowService(unittest.TestCase):
         def close(packet, last):
             for row in packet['radio']['rows']:
                 row[3] = 117
+            packet['sensors']['lidar']['points'] = (
+                [[a,4,47] for a in range(11,350)] +
+                [[(a+d)%360,.80,47] for a in (-7,7) for d in (-2,-1,0,1,2)])
         s.on_sample = close
         def passing():
             x = .5 - .015*s.i
@@ -424,6 +428,11 @@ class TestFollowService(unittest.TestCase):
         held = next(e for e in s.f.events if e.get('seq')==4)
         self.assertEqual((held['v'],held['w']), (0,0))
         self.assertEqual(held['reason'],'Rechecking new map')
+        self.assertEqual(held['dispatchHold'],'grid')
+        self.assertEqual(held['cameraAgeMs'],35)
+        self.assertAlmostEqual(held['scanAgeMs'],90)
+        self.assertEqual(held['leaseMs'],0)
+        self.assertIn('recoveryCause',held)
         self.assertTrue(held['ack'])
 
     def test_supervisor_rechecks_interlock_after_decision(self):

@@ -2,14 +2,14 @@
 // This worker is a pure decision function over private, timestamped snapshots.
 // The supervisor owns drive authorization and independently expires all outputs.
 const {inflateSync,deflateSync}=require('node:zlib');
-const {createPersonFollower,createWaypointPlanner,getPeopleMap,gridFromPixels}=require('./web/map.js');
+const {createPersonFollower,createWaypointPlanner,getPeopleMap,gridFromPixels,ankleClusters,projectScan}=require('./web/map.js');
 const {trackingRange,createRangeSmoother}=require('./web/uwb.js');
 const reds=Uint8Array.from({length:256},(_,a)=>a>100?18:Math.round(177-1.37*a));
 const torsoHint=Symbol('same-frame torso');
 
 // One runner process per Follow session. Only this closure retains appearance
 // samples. Neither the public camera packet nor the planner needs descriptors.
-function createAppearanceLock() {
+function createAppearanceLock(enrollmentScan) {
   const seeds=[];
   // Pin a corroborated candidate independently of the current streak.
   // A different person who steps into the same box must not overwrite it.
@@ -84,11 +84,19 @@ function createAppearanceLock() {
         interrupt(issue);
         return {chosen:null};
       }
-      seeds.push(v);
-      acquisition={epoch:range.epoch,link:range.link};
+      // The tag supplies no bearing. Check independent physical evidence
+      // before storing an appearance sample for the wearer.
+      const scan=enrollmentScan?.(chosen.b,stamp,range);
+      if (enrollmentScan && !scan) {
+        interrupt('range mismatch');
+        return {chosen:null};
+      }
+      const first=seeds.length ? acquisition.first : scan;
+      if (seeds.length<3) seeds.push(v);
+      acquisition={epoch:range.epoch,link:range.link,first};
       lastGood=stamp;
       if(seeds.length===2 && !anchor) anchor=seeds.slice();
-      if(seeds.length===3) {
+      if(seeds.length===3 && (!first || (scan.id!==first.id && scan.stamp>first.stamp))) {
         owner=prior.id;
         anchor=acquisition=null;
       }
@@ -155,6 +163,7 @@ function createAppearanceLock() {
     return {box:previous.p.b, number:previous.count};
   }
   const acquisitionReason=()=>({
+    'range mismatch':'Stand alone with the tag and both legs in view',
     'no descriptor':'Waiting for appearance data',
     mismatch:'Appearance changed · show original wearer or restart Follow',
     ambiguous:'Show only the tag wearer',
@@ -207,6 +216,30 @@ function prepareWindow(grid) {
   return {id:grid.id,offset:grid.crop_offset,bytes:deflateSync(bytes,{level:1}).toString('base64')};
 }
 
+// Enrollment only. The standing wearer's legs must form one plausible
+// pair at the camera bearing. Find the pair before consulting the tag so
+// that two competing depths cannot be resolved just by picking the tag.
+function corroborateWearer(data,layout,box,stamp,range) {
+  const scan=data?.lidar, at=scan?.stamp*1000;
+  if (!scan?.id || !(Math.abs(at-stamp)<=160 && data.clock_ms-at>=0 &&
+      data.clock_ms-at<200 && range.age<250) || !layout?.lidar ||
+      data.drive?.rpm?.length!==2 || !data.drive.rpm.every(n=>n===0)) return null;
+  const [left,,right]=box, center=(left+right)/2;
+  const points=scan.points.filter(([a,r,q])=>Number.isFinite(a) && Number.isFinite(r) &&
+    Number.isFinite(q) && q>0);
+  const legs=ankleClusters(projectScan({...data,lidar:{...scan,points}},layout,data.mapping.pose).scan)
+    .filter(c=>c.u/1280>=left-.015 && c.u/1280<=right+.015);
+  if (legs.length!==2) return null;
+  const [a,b]=legs, width=Math.hypot(a.x-b.x,a.y-b.y);
+  if (width<.10 || width>.65 || Math.abs(a.range-b.range)>.28 ||
+      Math.abs((a.u+b.u)/2560-center)>.30*(right-left)) return null;
+  const depth=Math.hypot((a.x+b.x)/2,(a.y+b.y)/2);
+  // Allow for the front surface of a shin, a waist-mounted tag and
+  // ordinary standing offsets. A stale average cannot override a mismatch.
+  if (![range.latest,range.meters].every(n=>Number.isFinite(n) && Math.abs(n-depth)<=.28)) return null;
+  return {id:scan.id,stamp:at};
+}
+
 function makeRunner({supervised=false}={}) {
   let pendingDispatch=null;
   let occupancyKey;
@@ -214,9 +247,12 @@ function makeRunner({supervised=false}={}) {
   const smoothRange=createRangeSmoother();
   let gridId=null, started=false, current=null, fastUntil=0, epoch=null, pause=null, gate=0;
   let wall=0, tick=0, lastVision='Waiting for camera', lastT=-Infinity, ticket=null;
-  const feed={history:[],authoritative:true,camera:null,last:null,lastFrame:null,appearance:createAppearanceLock()};
+  let enrollmentLayout;
+  const enrollmentScan=(box,stamp,range)=>corroborateWearer(feed.history.at(-1),enrollmentLayout,box,stamp,range);
+  const feed={history:[],authoritative:true,camera:null,last:null,lastFrame:null,
+    appearance:createAppearanceLock(supervised ? enrollmentScan : null)};
   const planner=createWaypointPlanner(), readRange=()=>current;
-  const follower=createPersonFollower({allowSearch:supervised,now:()=>tick,wallClock:()=>wall,readRange,requestPlan:q=>{
+  const follower=createPersonFollower({allowSearch:supervised,requireCoverage:supervised,now:()=>tick,wallClock:()=>wall,readRange,requestPlan:q=>{
     if(q.mapId!==gridId)throw Error('Map changed');
     const reply=planner.plan(q);
     lastPlan={query:q,grant:reply.followStep};
@@ -263,7 +299,9 @@ function makeRunner({supervised=false}={}) {
            !Number.isSafeInteger(a.until) ||
            !((a.v===0 && a.w===0) || (a.v===prev.v && a.w===prev.w && a.until<=prev.until)))
           throw Error('Invalid Follow dispatch receipt');
-        follower.dispatch(a.v,a.w,a.at,a.until);
+        const brakeReason=a.hold==='grid' ? 'Search stopped · map changed' :
+          a.hold==='expired' ? 'Search stopped · command expired' : null;
+        follower.dispatch(a.v,a.w,a.at,a.until,brakeReason);
         if(Math.abs(a.w)>.5 && a.until>tick) fastUntil=a.at+850;
       }
     }
@@ -298,6 +336,7 @@ function makeRunner({supervised=false}={}) {
       feed.appearance.interrupt();
       follower.miss();
     }
+    enrollmentLayout=p.layout;
     feed.history.push(d);
     // Keep the original 700 ms of pose history when decisions outpace the camera.
     while(feed.history.length>28 || wall-feed.history[0].clock_ms>=700)feed.history.shift();
@@ -362,7 +401,7 @@ function makeRunner({supervised=false}={}) {
         c?.boxes?.length===0 && c.frame===feed.lastFrame
         ? s.searchLease : 0) : Math.min(s.deadline-tick,408-age);
     const remaining=Math.floor(Math.min(150,visionLease,380-(current?.age??Infinity),
-      430-(wall-m.pose_stamp_ms),430-(wall-1000*d.lidar.stamp),430-(wall-m.pose_received_ms)));
+      430-(wall-m.pose_stamp_ms),(supervised?200:430)-(wall-1000*d.lidar.stamp),430-(wall-m.pose_received_ms)));
     const t=s.target;
     const target=t && age>=0 && age<460 && current && current.age<380 && s.targetValid!==false ?
       {x:t.x,y:t.y,radius:t.radius,age,uncertainty:t.uncertaintyM,estimated:!!s.paused||age>180,
@@ -389,6 +428,8 @@ function makeRunner({supervised=false}={}) {
       vision:lastVision,...feed.appearance.diagnostics(),frame:feed.lastFrame,ageMs:s.stamp?age:null,radioAge:current?.age,
       maneuver:s.maneuver,bearingError:s.bearingError,steerError:s.steerError,preferStraight:s.preferStraight,
       wearerMps:s.wearerMps,wearerYawRate:s.wearerYawRate,steeringLead:s.steeringLead,
+      recoveryCause:s.recoveryCause,refreshing:s.refreshing,searchLeaseMs:s.searchLease,
+      cameraAgeMs:c ? wall-c.stamp : null, scanAgeMs:wall-d.lidar.stamp*1000,
       searching:s.searching,tracing:s.tracing,trailProgress:s.trailProgress,
       trailLength:s.trailLength,trailRemaining:s.trailRemaining,trailBudgetMs:s.trailBudgetMs,
       searchLeg:s.searchLeg,searchDegrees:s.searchDegrees,

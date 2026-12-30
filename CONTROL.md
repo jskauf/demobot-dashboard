@@ -19,15 +19,27 @@ The ROS motion reader polls the local supervisor on a separate thread with one r
 
 ## Tagged Follow behavior and rollout
 
+Start supervised Follow with BotBox stationary and the tag wearer standing alone in front, both lower legs visible to LiDAR. Enrollment requires three consistent appearance samples and two distinct recent scans. The two leg clusters must line up with the camera box and agree with both the latest and averaged horizontal tag distance within 28 cm. This check can reject a bystander at a different distance. A bystander at the same distance as an off-camera tag can still be mistaken for the wearer. Confirm enrollment before walking. After enrollment, steering uses the camera and tag as before.
+
 The nominal gap is 1.00 m from the front of the footprint. A stopped follower waits for an additional 15 cm before restarting. While moving, the controller estimates wearer speed from range change and wheel motion. It can lead a consistent outward change of bearing. An optional same-frame hip or shoulder center refines clipped images only after appearance verification. Without a usable pose model or joint pair, the box center remains the bearing source.
 
 In Medium, up to five seconds of verified positions can guide the next bend. The planner checks a short forward lane against current and remembered returns and the occupancy grid. If the direct lane is obstructed, a bounded local search can suggest a different direction. A detour still requires a complete moving sweep, slows the approach and cannot coast after loss. A close obstacle or a corner that would put the wearer out of view can still require a stop.
+
+The controller checks angular coverage in addition to checking for obstacles. It requires a scan less than 200 ms old. It brakes on a gap of 12 consecutive empty one-degree bins in the forward sector, or anywhere outside fixed wheel masks during steering and pivots. Masked sectors supply no evidence of free space. Live obstacle checks, obstacle memory, map checks and the independent stops still apply.
 
 ### Losing sight around a corner
 
 In supervised Medium Follow, a clear bend in the retained trail of verified positions (up to five seconds or 64 samples) can trigger one recovery attempt. BotBox brakes first and waits for stationary wheel feedback and at least three distinct empty images. It follows the recorded positions in order, using odometry to keep the trail fixed through small map changes. The tag checks separation only. It cannot provide a new heading or extend the path.
 
+A missing appearance descriptor can preserve the verified trail for up to 220 ms. No unverified points are added. Rejoining requires a verified match on the same track, continuous tag source, plausible displacement and consistent odometry. A gap without reconfirmation cannot start recovery.
+
+The first remaining fix must have a clear LiDAR approach including the flanks. Its maximum distance is the nominal axle-to-wearer gap plus observed displacement along the two fitted legs, capped at twice the nominal gap. Seeing a distant bend does not establish a traversable approach.
+
 Each step needs fresh empty camera images, UWB, wheel feedback, pose and LiDAR. The current occupancy grid and remembered obstacles must allow both the path to the next point and an unrestricted moving sweep. The controller cancels on a blocked path, a map disagreement, a rejected command, a sensor outage, insufficient separation or loss of supervision. A new person detection ends trail motion immediately. Normal pursuit needs confirmation of the original wearer.
+
+An accepted command that expires at the next tick can keep the search pending for a fresh clearance decision. The old command still expires. A proposal with 12 ms or less remaining produces zero motion. Sensor age limits and the original deadline apply throughout. A rejected command or a brake substituted by the supervisor cancels that attempt.
+
+The dashboard shows the current reason. The trace keeps the initial hold in `holdTrigger` and the recovery outcome in `recoveryCause`. Compare `cameraAgeMs`, `scanAgeMs`, `searchLeaseMs`, `leaseMs` and `dispatchHold` to distinguish delayed data from a rejected command. Successful completion leaves BotBox watching for the wearer.
 
 The distance budget includes the approach to the first remaining fix and the full measured path. BotBox checks the next 85 cm or less against the current grid on each command. The deadline accounts for the recorded distance, initial heading, turn angles, wheel dimensions and command limits (0.30 forward and 0.24 steering). It includes a 35% allowance for steering and acceleration plus 700 ms to settle. Sensor refreshes cannot move the deadline. Backtracking, excessive sideways error, wheel travel without corresponding route progress and excessive rotation cancel the attempt. A timeout ends recovery without starting a search.
 

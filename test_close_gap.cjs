@@ -3,6 +3,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {deflateSync}=require('node:zlib');
 const {makeRunner}=require('./follow_runner.js');
+const standingScan=require('./follow_fixture.cjs');
 const layout=require('./geometry.json');
 
 // Simulated drive receipts. Test the full supervised radio -> identity ->
@@ -18,7 +19,7 @@ async function walkBy(kind) {
     const stamp=10000+Math.floor(f*1000/30)-36;
     const missing=f===30 || (f===31 && kind==='double');
     const boxes=kind==='low' || !missing ? [[.19,.04,.43,.92,.94]] : [];
-    const points=Array.from({length:50},(_,i)=>[i-25,4,47]);
+    const points=i<=12 ? standingScan(.31,1.025) : standingScan();
     if (kind==='hit' && i===40) points.push([0,.3,47]);
     rows.push([t-3,1,i,i===40 && kind==='low'?124:130],[t-2,2,i,130]);
     const rpm=dispatch?.w ? [-5,5] : [0,0];

@@ -320,6 +320,7 @@ class FollowService:
                 out['requestedV'],out['requestedW']=out['v'],out['w']
                 grid=out['gridId']
                 dispatch_grid=grid
+                hold=None
                 out['gridRefresh']=packet.get('grid') is not None
                 out['preparedGrid']=bool((packet.get('grid') or {}).get('prepared'))
                 out['gridShape']=([packet['grid']['width'],packet['grid']['height']]
@@ -349,8 +350,10 @@ class FollowService:
                             out['recheckedFrom']=grid
                             out['gridId']=dispatch_grid
                         else:
+                            hold='grid'
                             out.update(v=0,w=0,reason='Rechecking new map',blocked=True)
                     elif updated is False:
+                        hold='grid'
                         out.update(v=0,w=0,reason='Rechecking new map',blocked=True)
                 with self.lock:
                     if s is not self.session:return
@@ -369,7 +372,9 @@ class FollowService:
                         break
                     until=min(start+out['remaining'],s['expires'])
                     if not enabled or until-now<12 or grid!=d['mapping']['id']:
-                        if v or w:out['reason']='Rechecking fresh sensor data'
+                        if v or w:
+                            hold='grid' if grid!=d['mapping']['id'] else 'expired'
+                            out['reason']='Rechecking new map' if hold=='grid' else 'Rechecking fresh sensor data'
                         v=w=0
                     if not (v or w):until=now+140
                     command=self._packet(s,v,w,deadline_ms=until)
@@ -378,6 +383,7 @@ class FollowService:
                         why=ack.get('error') or 'Drive authority changed'
                         break
                     if ack.get('held_for_grid'):
+                        hold='grid'
                         v=w=0
                         out['reason']='Rechecking new map'
                     # Do not acknowledge the worker's proposed request if
@@ -385,6 +391,8 @@ class FollowService:
                     # lease, including shortening by the supervision deadline.
                     accepted_at=mono()
                     dispatch=dict(seq=seq,v=v,w=w,at=accepted_at,until=until)
+                    if hold:
+                        dispatch['hold']=out['dispatchHold']=hold
                     out['acceptedMs']=accepted_at-start
                     out['leaseMs']=max(0,until-accepted_at) if (v or w) else 0
                     # Preserve the initial cause separately while the displayed
@@ -394,7 +402,9 @@ class FollowService:
                     if new_frame:
                         self.occupancy=frame if enabled and isinstance(frame,dict) else None
                     self.state=dict(active=True,control_hz=FOLLOW_HZ,reason=out['reason'],target=out.get('target'),gridId=dispatch_grid,
-                                    holdTrigger=hold_trigger,
+                                    holdTrigger=hold_trigger,recoveryCause=out.get('recoveryCause'),
+                                    cameraAgeMs=out.get('cameraAgeMs'),scanAgeMs=out.get('scanAgeMs'),
+                                    searchLeaseMs=out.get('searchLeaseMs'),leaseMs=out['leaseMs'],
                                     stamp=out.get('stamp'),vision=out.get('vision'),time=wall())
                     self._event({**out,'v':v,'w':w,'ack':True,'detector':health,'computeMs':now-start,
                                  'tickMs':mono()-start,'rpm':ack.get('rpm'),'rpmStamp':ack.get('rpm_stamp_ms'),
