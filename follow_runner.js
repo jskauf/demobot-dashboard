@@ -352,8 +352,14 @@ function makeRunner({supervised=false}={}) {
     // A search needs a healthy empty frame. Only a freshly checked trail
     // grant can translate. The original wearer stamp never gets renewed.
     const searchMotion=s.tracing ? v>=0 && v<=.30 && lastPlan?.grant?.trailGoal : !v;
+    // Hold quick looks and trail motion to the original speed. The full
+    // turn must have its own matching unrestricted center grant.
+    const fastSearch=!v && s.searchLeg===4 && lastPlan?.query.fullSearch &&
+      lastPlan.query.mapId===gridId && lastPlan.grant?.kind==='center' &&
+      !lastPlan.grant.limited && !lastPlan.grant.shortCurve && lastPlan.grant.aim*w<0;
     const visionLease=s.searching ?
-      (supervised && searchMotion && Math.abs(w)<=.24 && c?.boxes?.length===0 && c.frame===feed.lastFrame
+      (supervised && searchMotion && Math.abs(w)<=(fastSearch ? .625 : .24) &&
+        c?.boxes?.length===0 && c.frame===feed.lastFrame
         ? s.searchLease : 0) : Math.min(s.deadline-tick,408-age);
     const remaining=Math.floor(Math.min(150,visionLease,380-(current?.age??Infinity),
       430-(wall-m.pose_stamp_ms),430-(wall-1000*d.lidar.stamp),430-(wall-m.pose_received_ms)));

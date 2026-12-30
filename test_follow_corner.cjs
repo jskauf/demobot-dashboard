@@ -20,13 +20,21 @@ async function corner(side=1,fault='',until=2280,offset=0) {
   const grid={id:1,width:400,height:400,resolution:.02,origin:[-4,-4,0],
     cells:deflateSync(cells).toString('base64')};
   const owner=Buffer.alloc(512,3).toString('base64'), other=Buffer.alloc(512,251).toString('base64');
-  let dispatch,x=0,y=0,yaw=0,camera;
+  const wheels=[0,0];
+  let dispatch,x=0,y=0,yaw=0,camera,returnBearing;
   for(let i=1;i<=until;i++) {
     const t=20000+i*25, f=Math.floor(i*.75), dt=.025;
     const full=fault.startsWith('full');
     const inject=i>=(full?1310:fault==='lateOwner'?720:fault.startsWith('sweep')?970:152);
     const v=dispatch?.v||0,w=dispatch?.w||0;
     const rpm=[Math.round(40*(v+.6*w)),Math.round(40*(v-.6*w))];
+    // Mirror the drive service's 120 rpm/s acceleration at 40 Hz.
+    // Same-direction reductions and zero take effect immediately.
+    for(let j=0;j<2;j++) {
+      const prev=wheels[j], target=rpm[j];
+      const delta=Math.max(-120*dt,Math.min(120*dt,target-prev));
+      wheels[j]=rpm[j]=prev*target>=0 && Math.abs(target)<=Math.abs(prev) ? target : prev+delta;
+    }
     const scale=2*Math.PI*layout.wheel_radius_m/60*(fault==='slow' && i>=120 ? .40 : 1);
     x+=dt*scale*(rpm[0]+rpm[1])*.5*Math.cos(yaw);
     y+=dt*scale*(rpm[0]+rpm[1])*.5*Math.sin(yaw);
@@ -40,7 +48,10 @@ async function corner(side=1,fault='',until=2280,offset=0) {
     if (!inject || !['radio','fullRadio'].includes(fault)) rows.push([t-3,1,i,cm],[t-2,2,i,cm]);
     const back=inject && ['owner','other','lateOwner','sweepOwner','sweepOther','fullOwner','fullOther'].includes(fault);
     if (!camera || (f+1!==camera.frame && !(inject && ['freeze','fullFreeze'].includes(fault)))) {
-      const a=back?0:Math.atan2(py-y,px-x)-yaw;
+      // A returning wearer near the frame edge stays at a fixed bearing
+      // in the room while the base completes the current motor tick.
+      if (back && full) returnBearing??=yaw+.54*side;
+      const a=back ? (full ? returnBearing-yaw : 0) : Math.atan2(py-y,px-x)-yaw;
       const center=(602-685*a*(1+.048*a*a))/1280;
       const boxes=lost && !back?[]:[[center-.085,.02,center+.085,.96,.96]];
       camera={frame:f+1,periodMs:33,stamp:t-35,boxes,reid:boxes.map(()=>back&&['other','sweepOther','fullOther'].includes(fault)?other:owner)};
@@ -56,7 +67,7 @@ async function corner(side=1,fault='',until=2280,offset=0) {
       sensors:{clock_ms:t,ros:{online:true},drive:{level:1,armed:true,online:true,rpm,rpm_stamp_ms:t-15,rpm_sample_id:i},
         mapping:{id:1,reset:{ticket:1},pose,odom_pose:[x,y,wrapped],odom_stamp_ms:t-30,pose_stamp_ms:t-30,
           pose_received_ms:t-20,wheels_online:true},lidar:{id:i,stamp:(t-60)/1000,points}}});
-    trace[i]={...o,x,y,yaw};
+    trace[i]={...o,x,y,yaw,rpm};
     assert(o.active,i+' '+o.reason);
     dispatch={seq:i,v:o.v,w:o.w,at:t,until:t+o.remaining};
   }
@@ -86,6 +97,7 @@ test('Follow finishes either bend, looks both ways and turns once through wrappe
     for (const leg of [1,2,3,4]) {
       const turns=finish.filter(o=>o.searchLeg===leg);
       assert(turns.length>9 && turns.slice(0,9).every(o=>!o.w));
+      if(leg<4) assert(turns.every(o=>Math.abs(o.w)<=.24));
       assert(turns.some(o=>o.searching && Math.sign(o.w)*side===(leg===2?1:-1)));
     }
     const spin=finish.filter(o=>o.searchLeg===4);
@@ -93,7 +105,11 @@ test('Follow finishes either bend, looks both ways and turns once through wrappe
     assert(Math.abs(fullAngle-2*Math.PI)<.015);
     assert(Math.abs(side*(r.at(-1).yaw-heading)-2*Math.PI)<.035);
     assert(spin.at(-1).searchDegrees>358 && spin.at(-1).searchDegrees<360);
-    assert(spin.every(o=>!o.w || (o.w*side<0 && Math.abs(o.w)<=.24 && o.remaining<=75)));
+    const moving=spin.filter(o=>o.w), seconds=moving.length/40;
+    assert(seconds>=8.8 && seconds<9.7,seconds+' s');
+    assert(moving.every(o=>o.w*side<0 && Math.abs(o.w)<=.625 && o.remaining<=75));
+    assert.equal(Math.max(...spin.flatMap(o=>o.rpm.map(Math.abs))),15);
+    assert(Math.abs(moving.at(-1).w)<.24);
     assert(finish.slice(finish.indexOf(spin.at(-1))+1).every(o=>!o.v&&!o.w&&!o.searchLeg));
     assert(r.slice(-40).every(o=>!o.v&&!o.w&&!o.searching));
   }
@@ -159,9 +175,10 @@ test('the end sweep brakes for new obstacles and needs the original wearer to re
 });
 
 test('the full turn stops on a new box and only resumes Follow for the original wearer',async()=>{
-  for(const fault of ['fullOwner','fullOther']) {
-    const r=await corner(1,fault,1370);
-    assert(r[1309].searchLeg===4 && r[1309].w<0);
+  for(const side of [-1,1]) for(const fault of ['fullOwner','fullOther']) {
+    const r=await corner(side,fault,1370);
+    assert(r[1309].searchLeg===4 && r[1309].w*side<-.5);
+    assert(!r[1310].w && !r[1310].v);
     assert(r.slice(1311,1313).every(o=>!o.v&&!o.w&&!o.searching&&!o.target));
     if(fault==='fullOwner') assert(r.at(-1).target && r.at(-1).v>0);
     else assert(r.slice(1311).every(o=>!o.v&&!o.w&&!o.target));
@@ -179,5 +196,7 @@ test('a slow full turn hits a fixed deadline and never starts another turn',asyn
   const r=await corner(1,'fullSlow',2700);
   const spin=r.filter(o=>o?.searchLeg===4);
   assert(spin.length && spin.at(-1).searchDegrees>180 && spin.at(-1).searchDegrees<330);
+  const limit=700+1250*60*layout.wheel_track_m/(2*layout.wheel_radius_m*15);
+  assert(spin.length*25<=limit+25);
   assert(r.slice(-200).every(o=>!o.v&&!o.w&&!o.searchLeg));
 });

@@ -2016,7 +2016,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const effort = liveTurn ? Math.max(minTurn,followResponse.fineGain*absError+followResponse.extraGain*Math.max(0,absError-followResponse.fineAngle))
       : kind==='center' && intent.tag && intent.tracking ? Math.max(.075,absError*1.45)
       : Math.max(.16,absError*(intent.tracking ? 1.45 : 1.1));
-    let steer = intent.aim ? -intent.aim*Math.min(shortCurve ? .20 : liveTurn && !limited ? followTurnMax : intent.tracking ? .38 : .24,effort) : 0;
+    const turnLimit=shortCurve ? .20 : liveTurn && !limited ? followTurnMax : intent.tracking ? .38 : .24;
+    let steer = intent.aim ? -intent.aim*Math.min(turnLimit,effort) : 0;
     if (kind === 'track' && intent.tracking) {
       if (distance(pose,origin) > .055 || now()-plannedAt > 280) return hold(wait);
       const radius = Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055+.13;
@@ -2063,6 +2064,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       const radius=Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055;
       const obstacle=bodyHits.find(p=>Math.hypot(...p)<radius);
       if (obstacle) { hit(obstacle); return hold('Turn blocked · LiDAR'); }
+      // Only the final unrestricted in-place search uses the existing
+      // Medium pivot limit. Taper over the last ~16° for a clean stop.
+      if (intent.search && intent.fullSearch && !intent.advance && !intent.allowApproach)
+        steer=-aim*Math.min(followTurnMax,Math.max(.16,2.2*absError));
       return checkedMotion(0,steer);
     }
     if (kind !== 'forward' && kind !== 'advance') return hold(wait);
@@ -5418,7 +5423,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
       // Stop on the first estimate to complete the turn. No second
       // attempt until the wearer has been verified again on a new path.
       if (left<=.01) return brake();
-      demand=Math.min(.22,left);
+      demand=left;
     } else if (a.sweep) {
       const sweep=a.sweep, goal=sweep.goals[sweep.index];
       const yaw=a.dir*angleDiff(odom[2],sweep.odom[2]);
@@ -5433,7 +5438,8 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
           // The only entry to a full search is a completed quick look.
           // Start a single fixed deadline, including the brake below.
           sweep.spin={angle:0,mapped:0,peak:0};
-          a.end=t+700+Math.ceil(1250*2*Math.PI/trailTurnRate);
+          const spinRate=trailTurnRate*followTurnMax/followResponse.trailYaw;
+          a.end=t+700+Math.ceil(1250*2*Math.PI/spinRate);
         }
         // Never reverse a motor command until fresh wheel feedback shows
         // a complete stop and a new unrestricted pivot has been granted.
@@ -5449,7 +5455,7 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
       const yaw=dir*angleDiff(p[2],ref[2]);
       if (distance(p,ref)>.03 || yaw<-.035 || yaw>=.20) return brake();
     }
-    intent={search:true,tag:true,tracking:false,advance:0,allowApproach:false,
+    intent={search:true,fullSearch:!!a.sweep?.spin,tag:true,tracking:false,advance:0,allowApproach:false,
       error:dir*demand,aim:dir,observedError:dir*demand,turnCap:0};
     if (!segment) {
       segment=lastPose.slice(0,2);
@@ -5458,7 +5464,8 @@ function createPersonFollower({requestPlan, now, wallClock, readRange, allowSear
     a.scan=scan.id;
     const out=route.command(intent);
     if (!out || !route.status().running) return stop(route.status().reason || 'Search stopped');
-    if (out[0] || !(out[1]*dir<0) || Math.abs(out[1])>.24) return brake();
+    const pivotLimit=intent.fullSearch ? followTurnMax : followResponse.trailYaw;
+    if (out[0] || !(out[1]*dir<0) || Math.abs(out[1])>pivotLimit) return brake();
     reason=a.sweep?.spin?'Searching 360° for wearer':'Looking toward last sighting';
     return out;
   }
