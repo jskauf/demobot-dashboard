@@ -128,10 +128,11 @@ async function plannerThread() {
         // Send the verified cells immediately. This worker finishes the cost
         // grid synchronously before it can process a plan for this revision.
         // The controller compares known-free cells around the current leg when a grid arrives.
-        const free = grid.free.slice(), single = grid.single?.slice();
+        const free = grid.free.slice(), single = grid.single?.slice(), edges = grid.edges?.slice();
         parentPort.postMessage({type, id: tile.id, ticket:tile.ticket, gridCacheHit, gridBuildMs,
           grid: {width: grid.width, height: grid.height,
-          origin: grid.origin, step: grid.step, free, single}}, single ? [free.buffer,single.buffer] : [free.buffer]);
+          origin: grid.origin, step: grid.step, free, single, edges}},
+          [free,single,edges].filter(Boolean).map(a=>a.buffer));
         if (!gridCacheHit) planner.prepare(grid);
         loadedId = tile.id;
       } else if (type === 'plan' && loadedId === request.mapId) {

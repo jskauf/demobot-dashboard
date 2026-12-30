@@ -1,6 +1,7 @@
 'use strict';
 
 const {crc32, inflateSync} = require('node:zlib');
+const {indexWallEdges} = require('./web/map.js');
 
 function check(valid, field) {
   if (!valid) throw Error('Invalid occupancy grid ' + field);
@@ -92,7 +93,9 @@ function nativeGrid(raw, {width:w, height:h, resolution:r, id, origin}, supersed
     }
     if (mask) { unknown[index]=mask; free[index]=0; }
   }
-  return {id, origin, step:r*stride, width, height, free, unknown, detail, single};
+  const grid={id, origin, step:r*stride, width, height, free, unknown, detail, single};
+  if (r!==.01) return grid;
+  return indexWallEdges(grid,stride,(x,y)=>raw[y*w+x]>16);
 }
 
 module.exports = {gridHeader, decodeGrid};

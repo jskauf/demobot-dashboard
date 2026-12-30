@@ -188,6 +188,60 @@ test('moving an occupied pixel inside the same coarse cell revokes a prior grant
   assert.equal(controller.status().legs.length,0);
 });
 
+function doorway(edge=194, value=100) {
+  const width=3210, height=480, raw=Buffer.alloc(width*height), image=Buffer.alloc(width*height,177);
+  const g={width,height,resolution:.01,origin:[0,0,0],id:83};
+  for (let y=0;y<height;y++) if (y<edge || y>=295) {
+    for (let x=1584;x<1620;x++) {
+      raw[y*width+x]=value;
+      image[(height-1-y)*width+x]=value===255 ? 18 : 40;
+    }
+  }
+  const grid=decode(packet(raw,g));
+  assert.deepEqual(grid,gridFromPixels(image,width,height,g,1));
+  return grid;
+}
+const crossing={...normal,pose:[14,1,0],goals:[[18,1]]};
+test('native wall edges recover an offset passage without shrinking the disk or overriding live hits',()=>{
+  const p=createWaypointPlanner(), grid=doorway();
+  p.prepare({...grid,edges:undefined});
+  assert.ok(p.plan(crossing).partial);
+  p.prepare(grid);
+  const route=p.plan(crossing);
+  assert.deepEqual(route.legs[0].at(-1),crossing.goals[0]);
+  assert.ok(route.legs[0].length>1);
+  const hit=[[16,2.43,0,'LiDAR']];
+  for (const q of [{obstacles:hit},{remembered:hit},{radius:normal.radius+.02}]) {
+    assert.ok(p.plan({...crossing,...q}).partial);
+    assert.deepEqual(p.plan(crossing).legs,route.legs);
+  }
+  for (const closed of [doorway(195),doorway(194,255),doorway(210)]) {
+    p.prepare(closed);
+    assert.ok(p.plan(crossing).partial);
+  }
+});
+
+test('an obstruction growing inside a mixed tile invalidates a carried detour',()=>{
+  const clear=doorway(), blocked=doorway(195);
+  assert.deepEqual(clear.free,blocked.free);
+  assert.deepEqual(clear.single,blocked.single);
+  let request;
+  const c=createRouteController({now:()=>10000,wallClock:()=>10000,requestPlan:q=>{request=q}});
+  c.update({ros:{online:true},drive:{armed:true,online:true,level:0,rpm:[0,0]},
+    lidar:{id:1,points:[],stamp:10},mapping:{id:83,wheels_online:true,pose:crossing.pose,
+      odom_pose:crossing.pose,pose_stamp_ms:10000,reset:{ticket:3}}},layout);
+  c.setGridId(83,clear);
+  c.start({goals:crossing.goals,level:0,first:0,loopToStart:false});
+  const p=createWaypointPlanner();
+  p.prepare(clear);
+  c.acceptPlan({...p.plan(request),mapId:83,generation:request.generation});
+  assert.ok(c.status().legs[0].length>1);
+  c.setGridId(84,clear);
+  assert.equal(c.status().legs.length,1);
+  c.setGridId(85,blocked);
+  assert.equal(c.status().legs.length,0);
+});
+
 test('coalescing drops an obsolete revision during the native pass without returning partial cells',()=>{
   const tile=gridHeader(packet(Buffer.alloc(4800),{width:48,height:100}));
   let polls=0;

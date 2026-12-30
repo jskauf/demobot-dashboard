@@ -6,9 +6,68 @@ const returnGoal = Object.freeze({pivot: .02, aim: .03, radius: .05, heading: Ma
 
 // This script also runs as the map's planning worker.
 const preferredSideGap = .18;
+
+// Preserve native extents only at wall edges on downsampled 1 cm maps.
+// A zero entry means the entire non-free tile stays blocked. Unknown-only
+// tiles stay solid; a mixed tile includes every unknown and occupied pixel
+// in a single conservative rectangle. Offsets are in native cells, inset
+// from the left, right, bottom and top edges respectively.
+function indexWallEdges(grid, stride, blocked) {
+  if (stride < 4 || stride > 7 || grid.step !== .01*stride) return grid;
+  const {width, free, unknown} = grid;
+  const edges = new Uint16Array(free.length);
+  for (let i=0; i<free.length; i++) {
+    if (free[i] || unknown[i]) continue;
+    const x = (i%width)*stride, y = Math.floor(i/width)*stride, last = stride-1;
+    if (blocked(x,y) && blocked(x+last,y+last)) continue;
+    let left=stride, right=stride, bottom=stride, top=stride;
+    for (let v=0; v<stride; v++) for (let u=0; u<stride; u++) {
+      if (!blocked(x+u,y+v)) continue;
+      left = Math.min(left,u);
+      right = Math.min(right,last-u);
+      bottom = Math.min(bottom,v);
+      top = Math.min(top,last-v);
+    }
+    if (left<stride) edges[i] = left | right<<4 | bottom<<8 | top<<12;
+  }
+  grid.edges = edges;
+  return grid;
+}
+
+// Certify the ENTIRE candidate square, including diagonal corner joins,
+// against the padded disk. Only the thin band rejected by cell rounding
+// needs this test. Nearby blocks are visited first for early rejection.
+function refinePassages(map, clearance, radius, open) {
+  const {width:w, height:h, edges, free, step} = map;
+  const stride = Math.round(step/.01), reach = Math.floor(radius)+1;
+  if (!edges || edges.length!==free.length || !(radius>0 && reach<=16)) return;
+  const offsets = [], limit = (radius*stride)**2 + 1e-8;
+  for (let y=-reach; y<=reach; y++) for (let x=-reach; x<=reach; x++) {
+    const dx = Math.max(0,Math.abs(x)-1)*stride, dy = Math.max(0,Math.abs(y)-1)*stride;
+    if (dx*dx+dy*dy <= limit) offsets.push({offset:y*w+x,dx,dy,x,y});
+  }
+  offsets.sort((a,b)=>a.dx*a.dx+a.dy*a.dy-b.dx*b.dx-b.dy*b.dy);
+  cells: for (let i=0; i<open.length; i++) {
+    if (open[i] || clearance[i]<=radius) continue;
+    const x=i%w, y=Math.floor(i/w);
+    if (x<=reach || x>=w-1-reach || y<=reach || y>=h-1-reach) continue;
+    for (let k=0; k<offsets.length; k++) {
+      const a=offsets[k], j=i+a.offset;
+      if (free[j]) continue;
+      const e=edges[j];
+      if (!e) continue cells;
+      const dx=a.dx+(a.x>0 ? e&15 : a.x<0 ? (e>>4)&15 : 0);
+      const dy=a.dy+(a.y>0 ? (e>>8)&15 : a.y<0 ? e>>12 : 0);
+      if (dx*dx+dy*dy<=limit) continue cells;
+    }
+    open[i]=1;
+  }
+}
+
 function createWaypointPlanner() {
   let map;
   let clearance;
+  let passageCache;
   function gridPoint(point) {
     const dx = point[0] - map.origin[0],
       dy = point[1] - map.origin[1];
@@ -28,6 +87,7 @@ function createWaypointPlanner() {
   }
   function prepare(input, checksOnly = false) {
     map = input;
+    passageCache = null;
     if (checksOnly) return; // Follow builds a small local grid only on demand.
     clearance = distanceField(map.width,map.height,map.free);
   }
@@ -160,8 +220,18 @@ function createWaypointPlanner() {
     let open = null;
     if (!request.directOnly && !checkStraightOnly) {
       const minClearance = radius * 1.083 + .71;
-      open = new Uint8Array(clearance.length);
-      for (let i=0; i<open.length; i++) open[i] = clearance[i] > minClearance;
+      const refine = request.allowPartial && request.footprint && map.edges;
+      if (refine && passageCache?.radius===radius) open=passageCache.open.slice();
+      else {
+        open = new Uint8Array(clearance.length);
+        for (let i=0; i<open.length; i++) open[i] = clearance[i] > minClearance;
+        if (refine) {
+          refinePassages(map,clearance,radius,open);
+          // Cache only the static floor. Reapply live and remembered hits
+          // to a private copy on every request, even on the same revision.
+          passageCache = {radius,open:open.slice()};
+        }
+      }
     }
     if (open) for (const obstacle of [...request.obstacles, ...(request.remembered || [])]) {
       const [cx, cy] = cell(obstacle);
@@ -1141,7 +1211,9 @@ function gridFromPixels(pixels, imageWidth, imageHeight, geometry, channels = 4,
       if (mask) { free[i] = 0; unknown[i] = mask; }
     }
   }
-  return {id: geometry.id, origin: geometry.origin, step: geometry.resolution * stride, width, height, free, unknown, detail, single};
+  const grid={id: geometry.id, origin: geometry.origin, step: geometry.resolution * stride, width, height, free, unknown, detail, single};
+  if (nativeStride!==null || geometry.resolution!==.01) return grid;
+  return indexWallEdges(grid,stride,(x,y)=>pixels[(imageHeight-1-y)*pitch+x*channels]<155);
 }
 
 // Every previously free cell in the conservative swept envelope must remain free.
@@ -1173,6 +1245,7 @@ function legClearanceUnchanged(previous, next, pose, leg, radius) {
         // A previously free part of a mixed cell may have become occupied
         // even when both coarse cells still read as blocked.
         if (next.free[b] || (!previous.free[a] &&
+            (previous.edges?.[a] ?? 0)===(next.edges?.[b] ?? 0) &&
             (!previous.single?.[a] || previous.single[a]===next.single?.[b]))) continue;
         const px = x - from[0], py = y - from[1];
         const t = lengthSquared ? Math.max(0, Math.min(1, (px * dx + py * dy) / lengthSquared)) : 0;
@@ -3171,6 +3244,7 @@ function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {turnEstimate, navigationView, projectScan, createFloorHistory, createMapDisplay, tagPersonPoint, createPersonFollower, personProjection, ankleClusters, locatePeople, cameraPeople, smoothPeople, getPeopleMap, createWaypointPlanner, createRouteController, gridFromPixels};
+  module.exports.indexWallEdges = indexWallEdges;
 } else if (!globalThis.BOTBOX_ROUTE_LIBRARY && typeof document === 'undefined') {
   const planner = createWaypointPlanner();
   const floorHistory = createFloorHistory();
