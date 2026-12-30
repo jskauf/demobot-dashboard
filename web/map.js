@@ -5,6 +5,7 @@
 const returnGoal = Object.freeze({pivot: .02, aim: .03, radius: .05, heading: Math.PI / 36, recheck: .07, capture: .20});
 
 // This script also runs as the map's planning worker.
+const preferredSideGap = .18;
 function createWaypointPlanner() {
   let map;
   let clearance;
@@ -195,7 +196,7 @@ function createWaypointPlanner() {
       return true;
     }
     let reachable;
-    function search(start, goal) {
+    function search(start, goal, budget = Infinity) {
       if (visible(start, goal)) return [start, goal];
       const costs = new Float64Array(w * h).fill(Infinity),
         parent = new Int32Array(w * h).fill(-1);
@@ -236,6 +237,7 @@ function createWaypointPlanner() {
       while (heap.length) {
         const i = pop();
         if (closed[i]) continue;
+        if (--budget < 0) return null;
         if (i === goal) {
           const path = [i];
           while (path[path.length - 1] !== start) path.push(parent[path[path.length - 1]]);
@@ -377,7 +379,7 @@ function createWaypointPlanner() {
     }
     // Sweep the padded chassis along a straight segment. Use the actual grid-cell
     // squares, including unknown space, so a diagonal wall cannot slip between samples.
-    function straightCorridor(from, to, extraPadding = false, report = null) {
+    function straightCorridor(from, to, extraPadding = false, report = null, sidePadding = 0, preferenceOnly = false) {
       if (!request.footprint) return false;
       const [ax, ay] = gridPoint(from), [bx, by] = gridPoint(to);
       const length = Math.hypot(bx - ax, by - ay);
@@ -386,7 +388,7 @@ function createWaypointPlanner() {
       const pad = request.directOnly || extraPadding ? .055 : .031;
       const back = (Math.min(...request.footprint.map(p => p[0])) - pad) / step;
       const front = length + (Math.max(...request.footprint.map(p => p[0])) + pad) / step;
-      const side = (Math.max(...request.footprint.map(p => Math.abs(p[1]))) + pad) / step;
+      const side = (Math.max(...request.footprint.map(p => Math.abs(p[1]))) + Math.max(pad, sidePadding)) / step;
       const half = (front - back) / 2;
       const mx = ax + ux * (back + half), my = ay + uy * (back + half);
       const ex = Math.abs(ux) * half + Math.abs(uy) * side;
@@ -406,6 +408,10 @@ function createWaypointPlanner() {
               Math.abs(dy * ux - dx * uy) <= side + cellProjection) {
             const square=nativeSquare(x,y,i);
             if (square) {
+              // A lone native pixel outside the already verified hard
+              // corridor cannot *by itself* justify a detour. Still test it
+              // for every real path, including each proposed alternate.
+              if (preferenceOnly) continue;
               const [cx,cy,h]=square, sx=cx-mx, sy=cy-my;
               const projection=(Math.abs(ux)+Math.abs(uy))*h;
               if (Math.abs(sx*ux+sy*uy)>half+projection+1e-9 ||
@@ -427,6 +433,36 @@ function createWaypointPlanner() {
         }
       }
       return true;
+    }
+    // A straight sweep proves feasibility, not that the shortcut is the
+    // best route. Compare against the normal inflated turning-disk path
+    // before cutting close to a wall. This is worker-only, never a new
+    // constraint on a narrow passage or a change to a motion grant.
+    function widerLeg(from, start, point, goal, first) {
+      if (!request.allowPartial || !request.footprint || start.reason || goal.reason ||
+          (first && (!pivotOrigin || request.exitRequired))) return null;
+      // Require another half cell of clearance to abandon an existing bend.
+      const margin = preferredSideGap + (first && request.keepBend ? Math.min(.03, step/2) : 0);
+      if (straightCorridor(from,point,false,null,margin,true)) return null;
+
+      // Bound speculative work when a narrow doorway disconnects the
+      // inflated grid. The already checked straight path remains available.
+      const path = search(start.index,goal.index,Math.min(6000,open.length));
+      if (!path || path.length < 3) return null;
+      const leg = path.slice(1,-1).map(world);
+      if (start.center) leg.unshift(start.center);
+      if (goal.center) leg.push(goal.center);
+      leg.push(point);
+      // Use the same first corner as the controller. Validate the actual
+      // world-space joins, including current and remembered LiDAR returns.
+      while (leg.length>1 && distance(from,leg[0])<=.065) leg.shift();
+      if (leg.length<2) return null;
+      let a=from;
+      for (const b of leg) {
+        if (!straightCorridor(a,b,false,null,preferredSideGap)) return null;
+        a=b;
+      }
+      return leg;
     }
     function correctionClear(target) {
       const [x,y,h] = request.pose;
@@ -699,8 +735,9 @@ function createWaypointPlanner() {
       if (!goal.reason && (!start.reason || aligned) &&
           straightCorridor(segmentStart, point, false, n===0 && !start.reason ? reportFirst : null)) {
         if (n===0) obstruction=null;
-        legs.push([point]);
-        straight.push(true);
+        const wider = widerLeg(segmentStart,start,point,goal,n===0);
+        legs.push(wider || [point]);
+        straight.push(!wider);
         start = goal;
         segmentStart = point;
         continue;
@@ -1042,6 +1079,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let plannedBlocker=null, guardBlocker=null, lastMotionWall=null, brakeWall=null;
   let exitRequired = false, exitOnly = false, exitWaitSince = null;
   let correction = false, check = '', correctionAngle = null;
+  let bendGoal = null;
   let straightLeg = false, pivotOrigin = null, planMessage = '', planError = '', guardMessage = '';
   let lastHealthyAt = 0, updatedAt = -Infinity, lastProgress = null, pausedProgress = null;
   let aligningStart = false, recapturingStart = false, arrival = null, centerWait = null;
@@ -1121,6 +1159,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       startPose = params.startPose.slice();
     }
     routeLevel = params.level;
+    bendGoal = null;
     steeringEstimate = pivotWait = null;
     running = true;
     holdReason = guardMessage = planMessage = '';
@@ -1542,7 +1581,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const radius = Math.max(...layout.footprint.map(([x, y]) => Math.hypot(x, y))) + 0.055;
     requestPlan({
       directOnly, generation, exitRequired, allowCorrection:freshCorrectionData(),
-      allowPartial: !directOnly && !voiceMove,
+      allowPartial: !directOnly && !voiceMove, keepBend: bendGoal === nextGoal,
       mapId,
       pose,
       goals: targets.slice(nextGoal),
@@ -1570,6 +1609,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     partial = data.partial || null;
     if (!partial) partialStop = null;
     straightLeg = data.straight?.[0] === true;
+    bendGoal = !straightLeg && !partial && legs[0]?.length>1 ? nextGoal : null;
     pivotOrigin = data.pivotOrigin;
     correction = data.correction === true;
     exitOnly = data.exitOnly === true;
@@ -2466,7 +2506,28 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     const approach = Math.max(0.22, distance(pose, corner) * 1.9) / speedRatio;
     const forward = Math.abs(angle) > 0.16 ? Math.min(approach, 0.22 / speedRatio) : approach;
-    return checkedMotion(Math.min(0.58, forward), -angle * 0.75 / speedRatio);
+    // Ease into a narrow passage if live returns flank the next stretch.
+    // Scale both wheels together to preserve the approved curvature. The
+    // obstacle stop above always wins, including on a newly arrived scan.
+    let speed = Math.min(.58, forward);
+    let yaw = -angle * .75 / speedRatio;
+    if (straightLeg && !voiceMove && !directOnly && speed > .22 / speedRatio) {
+      const side = Math.max(...layout.footprint.map(p => Math.abs(p[1])));
+      let scale = 1;
+      for (const [x,y] of bodyHits) {
+        const gap = Math.abs(y) - side;
+        if (x < 0 || x >= 2*forwardLimit || gap >= preferredSideGap) continue;
+        const ahead = Math.max(0,(x-forwardLimit)/forwardLimit);
+        const space = Math.max(0,(gap-.031)/(preferredSideGap-.031));
+        scale = Math.min(scale,Math.max(ahead,space));
+      }
+      const cap = .22 / speedRatio + (.58 - .22 / speedRatio)*scale;
+      if (speed > cap) {
+        yaw *= cap / speed;
+        speed = cap;
+      }
+    }
+    return checkedMotion(speed, yaw);
   }
   function nearbyReturns() {
     const hits = [];

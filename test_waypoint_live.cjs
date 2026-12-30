@@ -139,3 +139,17 @@ test('only complementary fresh, stationary, registered sweeps close small sampli
     assert.equal(isNear(c.nearbyReturns()),kind!=='complementary',kind);
   }
 });
+
+test('a tight straight slows progressively for a side return and still stops for a crossing',()=>{
+  const f=setup({goal:[1.4,0]});
+  f.answer();
+  const normal=f.c.command()[0];
+  function next(x,y) {
+    const a=Math.atan2(-y-.009,x-.051)*180/Math.PI;
+    f.tick([...fan(),[a,Math.hypot(x-.051,y+.009),47]],{ms:30});
+    return f.c.command()[0];
+  }
+  const distant=next(.70,-.31), close=next(.42,-.31);
+  assert(normal>distant && distant>close && close>0);
+  assert.equal(next(.36,-.19),0);
+});

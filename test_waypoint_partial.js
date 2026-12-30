@@ -147,3 +147,46 @@ test('a short straight exit cannot finish a waypoint and brakes for a new crossi
   assert.equal(c.status().nextGoal,0);
   assert.ok(c.status().running);
 });
+
+test('prefer a wider line around a close side wall, in either direction',()=>{
+  for (const side of [-1,1]) {
+    const wall=Array.from({length:11},(_,i)=>[.8+i*.04,side*.32]);
+    const {planner,q}=setup(wall);
+    assert(planner.checkStraight({...q,remembered:[]}), 'the narrow line is feasible');
+    const plan=planner.plan({...q,goals:[goal,start],returnIndex:1});
+    assert.deepEqual(plan.straight,[false,false]);
+    for (const leg of plan.legs) {
+      assert(leg.length>1);
+      assert(leg.slice(0,-1).some(point=>side*point[1]<-.10));
+    }
+    assert.deepEqual(plan.legs[0].at(-1),goal);
+    assert.deepEqual(plan.legs[1].at(-1),start);
+    assert(planner.plan({...q,allowPartial:false}).straight[0], 'voice axes stay straight');
+  }
+});
+
+test('fresh and remembered returns prefer space but still permit the only clear doorway',()=>{
+  const {planner,q}=setup();
+  for(const key of ['obstacles','remembered']) {
+    const point=[1,-.31,0,'LiDAR'];
+    const wide=planner.plan({...q,[key]:[point]});
+    assert.equal(wide.straight[0],false);
+    assert(wide.legs[0].some(p=>p[1]>.10));
+    assert(planner.plan({...q,[key]:[[1,-.45]]}).straight[0]);
+  }
+  const ends=Array.from({length:100},(_,j)=>[1,(j-50)*.08]).filter(p=>Math.abs(p[1])>=.31);
+  const narrow=planner.plan({...q,obstacles:ends});
+  assert.deepEqual(narrow.legs,[[goal]]);
+  assert(narrow.straight[0]);
+  const blocked=planner.plan({...q,obstacles:[...ends,[1,0]]});
+  assert.notDeepEqual(blocked.legs,[[goal]]);
+});
+
+test('an existing bend resists small clearance changes and releases in open space',()=>{
+  const {planner,q}=setup();
+  const obs=[[1,-.41]];
+  assert(planner.plan({...q,obstacles:obs}).straight[0]);
+  assert.equal(planner.plan({...q,obstacles:obs,keepBend:true}).straight[0],false);
+  assert(planner.plan({...q,obstacles:[[1,-.46]],keepBend:true}).straight[0]);
+  assert(planner.plan({...q,keepBend:true}).straight[0]);
+});
