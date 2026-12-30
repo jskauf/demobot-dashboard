@@ -45,10 +45,14 @@ class PositionGuard:
                     print('Live localization: checking persistent wall disagreement', key[1], flush=True)
             elif not observation['drift']:
                 self.first_bad = None
-            status = {k: observation.get(k) for k in ('state','drift','support','known','rays','stamp','scan_id',
+            status = {k: observation.get(k) for k in ('state','drift','support','known','hits','median','rays','stamp','scan_id',
                      'source','extensionKnown','extensionSupport','newWallCells')}
             status.update(samples=self.samples, ambiguous=bool(self.first_bad is not None
                           and time.monotonic()-self.first_bad>=6 and observation['state']=='disagree'))
+            # Once sustained, keep the warning through a blind sector or a
+            # short run of better scans. DriftReview clears it on six matches.
+            status['wallConflict'] = bool(status['ambiguous'] or
+                (status['drift'] and (lib.position_status or {}).get('wallConflict')))
             # Relative voice moves use the already verified map frame. A
             # parked sequence can corroborate it even when a partial view
             # lacks the wall coverage for a fresh global fix.

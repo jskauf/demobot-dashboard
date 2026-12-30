@@ -53,6 +53,20 @@ class CorrectionTest(unittest.TestCase):
         self.assertFalse(self.lib.blocked)
         self.suspend.assert_not_called()
 
+    def test_persistent_conflict_protects_waypoints_until_matches_recover(self):
+        obs=dict(self.data,confirmed=False,known=125,hits=21,median=.385)
+        with patch('position_guard.time.monotonic',side_effect=[10,10,17]):
+            self.guard.report(self.key,obs)
+            self.assertFalse(self.lib.wall_conflict)
+            self.guard.report(self.key,obs)
+        self.assertTrue(self.lib.status()['navigationBlocked'])
+        self.assertEqual(self.lib.position_status['hits'],21)
+        self.guard.report(self.key,dict(obs,state='unknown'))
+        self.assertTrue(self.lib.wall_conflict)
+        self.guard.report(self.key,dict(obs,state='agree',drift=False))
+        self.assertFalse(self.lib.status()['navigationBlocked'])
+        self.suspend.assert_not_called()
+
     def test_changed_origin_is_rejected(self):
         self.odom = [5.,0.,0.]
         self.guard.report(self.key,self.data)

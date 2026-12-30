@@ -3319,7 +3319,9 @@ if (typeof module !== 'undefined' && module.exports) {
         routeStatus.textContent = 'Route status unavailable · last update: ' + (guardMessage || 'Navigating');
       } else {
         const replayIssue = completedRoute() && !pending && !legs.length && planMessage;
-        routeStatus.textContent = sensorData?.ultrasonic_stop || replayIssue || guardMessage || planMessage ||
+        const conflict = !running && window.savedMaps?.wallConflict && goals.length ?
+          'Waypoint paused · live scan and map disagree' : '';
+        routeStatus.textContent = sensorData?.ultrasonic_stop || conflict || replayIssue || guardMessage || planMessage ||
           (editing ? 'Tap explored floor to add waypoints.' : issue === 'Already home' ? issue : 'No waypoints');
       }
       followUI();
@@ -3802,6 +3804,20 @@ if (typeof module !== 'undefined' && module.exports) {
           }
           ctx.fill();
         }
+      }
+      // Temporary evidence only. Do not alter the source image, planner
+      // pixels, or later sensor overlays. Never reuse an old grid index.
+      const local = window.savedMaps?.crossings;
+      const age = sensorData?.clock_ms - local?.stamp*1000;
+      if (local?.id === tile.id && local?.cells && age >= -20 && age < 950 &&
+          now()-telemetryAt < 300 && wheelsOnline) {
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = '#b1c4c2';
+        ctx.beginPath();
+        for (const i of local.cells) {
+          ctx.rect((i%image.width)*pitch, -(Math.floor(i/image.width)+1)*pitch, pitch, pitch);
+        }
+        ctx.fill();
       }
       ctx.restore();
     }

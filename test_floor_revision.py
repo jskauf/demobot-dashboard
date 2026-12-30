@@ -127,19 +127,48 @@ class Isolated(unittest.TestCase):
 
     def test_fresh_epoch_seed_and_invalidated_votes(self):
         base,seed=source(True),Edits(hit=[[1.0,0.0]])
-        for i in range(24):
-            if i==8:
+        for i in range(6):
+            if i==2:
                 self.worker.reset()
-            r=self.worker.observe((2,'a' if i<16 else 'b','b'),base,seed,sweep(100+i*.1,1.7),[0,0,0],geometry)
+            r=self.worker.observe((2,'a' if i<4 else 'b','b'),base,seed,sweep(100+i*.1,1.7),[0,0,0],geometry)
             self.assertIsNone(r)
-        for i in range(24,31):
-            r=self.worker.observe((2,'b','b'),base,seed,sweep(100+i*.1,1.7),[0,0,0],geometry)
-            if r:break
+        r=self.worker.observe((2,'b','b'),base,seed,sweep(100.6,1.7),[0,0,0],geometry)
         self.assertIsNotNone(r)
         edits,(tile,packet)=r
         self.assertEqual(at(base,tile.raw_cells),0)
         self.assertTrue(len(edits.clear))
         self.assertEqual(edits.apply(base),tile.raw_cells)
+
+    def test_disputed_floor_is_local_only_and_cannot_seed_trusted_votes(self):
+        d=dashboard()
+        grid=source(True)
+        d.state.update(source_grid=(10,grid),follow_grid=(11,dict(grid,id=11)))
+        d.record=Mock()
+        d.empty_floor=Edits()
+        committed=d.floor_edits
+        d.floor_trusted.return_value=False
+        d.map_library.position_status=dict(state='disagree',drift=True)
+        def feed(i):
+            stamp=100+i*.1
+            with patch('floor_revision.time.time',return_value=stamp+.05):
+                enqueue_frame(d,3,sweep(stamp,1.7),[0,0,0])
+                _process(d,self.worker,d.floor_frames.get_nowait())
+        for i in range(3):
+            feed(i)
+            mask=d.record.call_args.args[1]
+            self.assertEqual(mask['id'],11)
+            self.assertEqual(mask['cells'],[] if i<2 else [200*400+300])
+        self.assertIs(d.floor_edits,committed)
+        self.assertEqual(at(grid,grid['raw_cells']),100)
+        d.state.update(follow_grid=(12,dict(grid,id=12)))
+        feed(3)
+        self.assertEqual(d.record.call_args.args[1]['cells'],[])
+        d.floor_trusted.return_value=True
+        feed(4)
+        feed(5)
+        d.publish_grid.assert_not_called()
+        feed(6)
+        d.publish_grid.assert_called_once()
 
     def test_worker_loss_preserves_committed_grid(self):
         d=dashboard()

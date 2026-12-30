@@ -38,6 +38,15 @@ function setup(initial = {}, saved = null) {
   });
   return {nodes,handlers,posts,state,win,document};
 }
+test('persistent disagreement identifies the source without initiating motion',async()=>{
+ const {nodes,win,posts}=setup({activeId:'c',selectedId:'c',navigationBlocked:true,
+   localization:{wallConflict:true,hits:21,known:125},localCrossings:{id:1,cells:[23]}});
+ await settle();
+ assert.match(nodes.savedMapBanner.textContent,/position uncertain.*21\/125/);
+ assert.equal(win.savedMaps.crossings.id,1);
+ assert.equal(win.savedMaps.navigationBlocked,true);
+ assert.equal(posts.length,0);
+});
 // Startup diagnostics stay hidden until this tab asks to load a map.
 async function selectHere(d) {
   await settle();

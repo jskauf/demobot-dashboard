@@ -87,6 +87,10 @@ class MapLibrary:
     def blocked(self):
         return self.loading or self.unverified or self.position_lost
 
+    @property
+    def wall_conflict(self):
+        return bool((self.position_status or {}).get('wallConflict'))
+
     def rows(self):
         rows = []
         for path in self.root.glob('*/meta.json'):
@@ -131,7 +135,7 @@ class MapLibrary:
             operation = dict(self.operation)
             if self.search_plan and self.search_plan.current(self, operation.get('id')):
                 operation['searchReady'] = True
-            return {'maps': rows, 'versionedSaves': True, 'activeId': self.active_id, 'selectedId': self.selected_id, 'navigationBlocked': self.blocked,
+            return {'maps': rows, 'versionedSaves': True, 'activeId': self.active_id, 'selectedId': self.selected_id, 'navigationBlocked': self.blocked or self.wall_conflict,
                     'operation': operation, 'localization': self.position_status,
                     'driftConfirmed': self.position_lost}
 
@@ -219,7 +223,7 @@ class MapLibrary:
             reason = self.parked(action)
             if reason:
                 return 409, {'error': reason}
-            if action == 'save' and (self.unverified or self.position_lost):
+            if action == 'save' and (self.unverified or self.position_lost or self.wall_conflict):
                 return 409, {'error': 'Relocalize or reset the map before saving'}
             if action == 'save' and identity is not None:
                 active = next((row for row in self.rows() if not row['backup'] and row['id'] == identity), None)

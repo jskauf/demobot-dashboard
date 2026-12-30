@@ -166,6 +166,11 @@ function mountSavedMaps() {
         /^(Wall verification failed|Fresh scans|Fresh LiDAR|Too few|Too little|No reliable|No free|Multiple positions|Live scan|Distant walls|Distant scans|Too much of the live view)/.test(reason)
           ? 'Position unverified' : reason || 'Position unverified';
     }
+    else if (check?.wallConflict) {
+      const count = Number.isInteger(check.hits) && check.known > 0 ?
+        ' · ' + check.hits + '/' + check.known + ' returns match' : '';
+      text = 'Live LiDAR · position uncertain' + count + ' · select map to relocalize';
+    }
     else if (state?.navigationBlocked) text = '';
     else if (active && check) {
       const detail = check.ambiguous ? 'Select map for a 360° scan' :
@@ -210,13 +215,16 @@ function mountSavedMaps() {
       if (generation !== revision) return;
       state = {...data, maps: mapList(data)};
       available = true;
+      access.wallConflict = Boolean(data.localization?.wallConflict);
+      access.crossings = access.wallConflict ? data.localCrossings : null;
       updateAccess(Boolean(sending === 'load' || data.navigationBlocked));
     } catch {
       if (generation === revision) available = false;
     } finally {
       querying = false;
       render();
-      schedule(generation !== revision ? 0 : (access.navigationBlocked || state?.operation?.state === 'working') ? 1000 : state?.activeId ? 2000 : 5000);
+      schedule(generation !== revision ? 0 : access.wallConflict && available ? 400 :
+        (access.navigationBlocked || state?.operation?.state === 'working') ? 1000 : state?.activeId ? 2000 : 5000);
     }
   }
 

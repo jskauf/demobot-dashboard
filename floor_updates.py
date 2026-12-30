@@ -25,6 +25,8 @@ class Policy:
     max_spacing_deg: float = 2.0  # never infer open space from sparse beams
     endpoint_m: float = 6.0  # same local horizon as matching and SLAM
     sensor_m: float = 12.0  # valid measured returns accepted by the reader
+    direct_sweeps: int = 3
+    direct_gap_s: float = .18
 
 
 def rotation(yaw):
@@ -96,6 +98,7 @@ class Evidence:
         self.positive = {}
         self.negative = {}
         self.crossings = {}
+        self.direct = {}
 
     def freeze(self):
         return Edits(list(self.hit), list(self.clear))
@@ -280,6 +283,28 @@ class Evidence:
                 del self.crossings[point]
                 yield point, int(self.occupied[j])
 
+    def consecutive_crossings(self, free, hits, stamp):
+        """Fast path only for a directly crossed pixel on consecutive sweeps.
+
+        An adjacent endpoint can be the same obstacle with a little pose
+        error. Never bridge a missed sweep or combine sparse flank votes.
+        """
+        protected = {(x+i, y+j) for x,y in hits for i in (-1,0,1) for j in (-1,0,1)}
+        previous, self.direct = self.direct, {}
+        ready = set()
+        for point in free:
+            if tuple(round(v/self.pitch) for v in point) in protected:
+                continue
+            last, n = previous.get(point, (stamp, 0))
+            dt = stamp-last
+            if not .05 <= dt <= self.policy.direct_gap_s:
+                n = 0
+            if n+1 >= self.policy.direct_sweeps:
+                ready.add(point)
+            else:
+                self.direct[point] = (stamp, n+1)
+        return ready
+
     def observe(self, grid, scan, pose, geometry):
         stamp = scan["stamp"]
         if self.last is not None and stamp <= self.last:
@@ -290,6 +315,7 @@ class Evidence:
         pts = scan_points(scan, geometry, degrees_per_bin=0.5, max_range=self.policy.sensor_m)
         if not len(pts):
             self.crossings.clear()
+            self.direct.clear()
             return
         if self.grid is not grid:
             self.index(grid)
@@ -322,15 +348,17 @@ class Evidence:
         for p in list(self.negative):
             if tuple(round(v / self.pitch) for v in p) in hits:
                 del self.negative[p]
-        lost = self.votes(self.negative, free, stamp)
+        lost = self.consecutive_crossings(free, hits, stamp)
+        lost.update(self.votes(self.negative, free, stamp))
         for point, i in self.crossed_edits(sparse, hits, stamp):
             free[point] = i
-            lost.append(point)
+            lost.add(point)
         won = self.votes(self.positive, hits.keys() - known, stamp)
         if not lost and not won:
             return
         for point in lost:
             i = free[point]
+            self.direct.pop(point, None)
             self.crossings.pop(point, None)
             self.negative.pop(point, None)
             for old in self.added.pop(i, ()):

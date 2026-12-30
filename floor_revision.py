@@ -75,7 +75,15 @@ def _serve(sock):
         evidence.observe(base, scan, meta['pose'], geometry)
         reply = dict(seq=meta['seq'])
         body = b''
-        if evidence.dirty and time.monotonic() >= due:
+        if meta.get('local'):
+            # The displayed raster, never the saved floor, is the base for
+            # these crossings. Only report native cells, never a drive grid.
+            x,y,_ = meta['pose']
+            r = evidence.policy.endpoint_m
+            visible = [i for i, points in evidence.removed.items()
+                       if any(math.hypot(px-x,py-y) <= r for px,py in points)]
+            body = np.asarray(visible[:4096], dtype='<u4').tobytes()
+        elif evidence.dirty and time.monotonic() >= due:
             edits = evidence.freeze()
             counts, body = _pack(edits)
             reply.update(counts)
@@ -124,7 +132,7 @@ class Worker:
                 self.process.wait()
         self.reset()
 
-    def observe(self, epoch, base, seed, scan, pose, geometry):
+    def observe(self, epoch, base, seed, scan, pose, geometry, *, local=False):
         self.sock.settimeout(TIMEOUT)
         if self.epoch != epoch or self.seed is not seed:
             counts, body = _pack(seed)
@@ -136,11 +144,13 @@ class Worker:
             send_packet(self.sock, dict(op='base', grid=base['tile'].geometry()), b64decode(base['cells']))
             self.base = base
         self.seq += 1
-        meta = dict(op='scan', stamp=scan['stamp'], pose=pose, seq=self.seq)
+        meta = dict(op='scan', stamp=scan['stamp'], pose=pose, seq=self.seq, local=local)
         send_packet(self.sock, meta, json.dumps(scan['points'], allow_nan=False, separators=(',', ':')).encode())
         reply, data = read_packet(self.sock, time.monotonic()+TIMEOUT, MAX_DATA)
         if reply.get('seq') != self.seq:
             raise ValueError('Mismatched floor response')
+        if local:
+            return np.frombuffer(data,dtype='<u4').tolist()
         if 'hits' not in reply:
             return None
         edits, compressed = _unpack(reply, data)
@@ -169,6 +179,42 @@ def enqueue_frame(d, ticket, sweep, pose):
         d.floor_frames.put_nowait(frame)
 
 
+def _local_view(d, worker, epoch, scan, pose):
+    """Keep nearby crossings visible without learning in a disputed frame."""
+    def current():
+        status = getattr(d.map_library,'position_status',None) or {}
+        return (status.get('drift') and status.get('state') == 'disagree'
+                and not d.stop_event.is_set() and not d.map_reset['pending']
+                and _epoch(d,d.map_reset['ticket']) == epoch
+                and 0 <= time.time()-scan['stamp'] <= FRAME_AGE)
+
+    if not current():
+        worker.reset()
+        return
+    with d.lock:
+        rev, grid = d.sample('follow_grid',math.inf)
+    if not grid:
+        worker.reset()
+        return
+    # Never share votes across a tile change, pose discontinuity, scan
+    # outage, or return to the authoritative map. The live sensor layer
+    # still overlays every current hit, including newly arrived obstacles.
+    key = (*epoch, 'local', rev)
+    if worker.epoch == key:
+        stamp, prior = worker.anchor
+        dt = scan['stamp']-stamp
+        if (not 0 < dt <= FRAME_AGE or math.dist(prior[:2],pose[:2]) > .08+dt or
+                abs(math.remainder(prior[2]-pose[2], math.tau)) > .15+3*dt):
+            worker.reset()
+    worker.anchor = scan['stamp'],pose
+    cells = worker.observe(key,grid,d.empty_floor,scan,pose,d.robot_geometry,local=True)
+    with d.lock:
+        if current() and d.sample('follow_grid',math.inf)[1] is grid:
+            d.record('local_crossings',dict(id=grid['id'],stamp=scan['stamp'],cells=cells))
+        else:
+            worker.reset()
+
+
 def _process(d, worker, frame):
     epoch, scan, pose = frame
 
@@ -180,7 +226,7 @@ def _process(d, worker, frame):
         return not d.map_reset['pending'] and epoch == _epoch(d, d.map_reset['ticket'])
 
     if not trusted():
-        worker.reset()
+        _local_view(d,worker,epoch,scan,pose)
         return
     with d.lock:
         revision, base = d.sample('source_grid', math.inf)

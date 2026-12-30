@@ -67,9 +67,9 @@ class Changes(unittest.TestCase):
         self.assertEqual(self.cell(), 100)
         self.series(0.56)
         self.assertEqual(self.cell(), 100)
-        self.series(1.6, count=4)
+        self.series(1.6, count=2)
         self.assertEqual(self.cell(), 100)
-        self.series(1.6)
+        self.series(1.6, count=1)
         self.assertEqual(self.cell(), 0)
 
     def test_old_wall_same_evidence_budget_as_fresh_wall(self):
@@ -86,13 +86,41 @@ class Changes(unittest.TestCase):
         self.assertEqual(len(scan_points(sweep(10, 9.), geometry)), 0)
         for base, seed in [(grid(True), Edits()), (grid(), Edits(hit=[[1,0]]))]:
             self.g, self.e = base, Evidence(seed)
-            self.series(9., count=9)
+            self.series(9., count=2)
             self.assertEqual(self.cell(), 100)
-            self.series(9., count=5)
+            self.series(9., count=1)
             self.assertEqual(self.cell(), 0)
             self.assertFalse(self.e.hit)
             self.series(1.)
             self.assertEqual(self.cell(), 100)
+
+    def test_direct_vote_breaks_on_gap_turn_empty_scan_or_occluder(self):
+        for interruption in ('gap','turn','empty','near','adjacent','duplicate'):
+            with self.subTest(interruption=interruption):
+                self.g,self.e=grid(True),Evidence(Edits())
+                self.series(1.7,count=2)
+                if interruption=='gap':
+                    self.t+=.25
+                elif interruption=='turn':
+                    self.series(1.7,(0,0,math.pi/2),count=1)
+                elif interruption=='duplicate':
+                    self.e.observe(self.g, sweep(self.t,1.7),[0,0,0],geometry)
+                    self.assertEqual(self.cell(),100)
+                    continue
+                else:
+                    self.t+=.1
+                    packet=sweep(self.t,1.7)
+                    if interruption=='empty':
+                        packet['points']=[]
+                    elif interruption=='adjacent':
+                        packet['points'].append([2.5,1.,30])
+                    else:
+                        packet=sweep(self.t,.4)
+                    self.e.observe(self.g,packet,[0,0,0],geometry)
+                self.series(1.7,count=2)
+                self.assertEqual(self.cell(),100)
+                self.series(1.7,count=1)
+                self.assertEqual(self.cell(),0)
 
     def test_far_beams_never_paint_a_ring_or_clear_beyond_local_range(self):
         raw = bytearray(1200*400)

@@ -1359,7 +1359,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send(200, packet, 'application/octet-stream')
         elif self.path == '/api/maps':
-            self.send(200, map_library.status())
+            status = map_library.status()
+            if (status['localization'] or {}).get('drift'):
+                _, crossings = sample('local_crossings', .45)
+                if crossings and crossings['id'] == sample('map',math.inf)[0]:
+                    status['localCrossings'] = crossings
+            self.send(200, status)
         elif self.path.startswith('/api/maps/preview?id='):
             try:
                 self.send(200, map_library.display_preview(self.path.split('=', 1)[1]))
@@ -1518,7 +1523,7 @@ class Handler(BaseHTTPRequestHandler):
                                 self.send(409, {'error':'Stop following first'})
                                 return
                             follow.stop('Route stopped')
-                        if self.path == '/api/route/start' and map_library.blocked:
+                        if self.path == '/api/route/start' and (map_library.blocked or map_library.wall_conflict):
                             self.send(409, {'error': 'Verify the loaded map position before starting a route'})
                             return
                         if self.path == '/api/route/start' and 'homeTicket' in data:
