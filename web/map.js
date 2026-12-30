@@ -320,7 +320,7 @@ function createWaypointPlanner() {
           const path = [i];
           while (path[path.length - 1] !== start) path.push(parent[path[path.length - 1]]);
           path.reverse();
-          if (grid.guide) return path;
+          if (grid.guideClearance) return path;
           const corners = [start];
           let a = 0;
           while (a < path.length - 1) {
@@ -339,9 +339,9 @@ function createWaypointPlanner() {
             if (!dx && !dy) continue;
             const j = (y + dy) * w + x + dx;
             if (!open[j] || closed[j] || (dx && dy && (!open[i + dx] || !open[i + dy * w]))) continue;
-            // Bias the guide away from walls so its bends have space to turn.
+            // Bias guide bends away from both mapped and observed obstacles.
             const next = costs[i] + (dx && dy ? Math.SQRT2 : 1) +
-              (grid.guide ? Math.max(0,radius+2-clearance[j]) : 0);
+              (grid.guideClearance ? Math.max(0,radius+2-grid.guideClearance[j]) : 0);
             if (next < costs[j]) {
               costs[j] = next;
               parent[j] = i;
@@ -868,14 +868,27 @@ function createWaypointPlanner() {
       const lane=new Uint8Array(clearance.length);
       const min=side/step*1.083+.71;
       for (let i=0;i<lane.length;i++) lane[i]=clearance[i]>min;
-      for (const hit of [...request.obstacles,...memory]) {
+      // Apply the same distance cost to hits before the next floor revision.
+      // Live hits already get one extra cell of hard inflation. Count it
+      // once, and keep the cached floor independent of each scan.
+      const hits=[...request.obstacles,...memory];
+      const guideClearance=hits.length ? clearance.slice() : clearance;
+      for (const hit of hits) {
         const [cx,cy]=cell(hit), r=Math.ceil((side+(hit[2]||0))/step+1);
-        for(let y=Math.max(0,cy-r);y<=Math.min(h-1,cy+r);y++)
-          for(let x=Math.max(0,cx-r);x<=Math.min(w-1,cx+r);x++)
-            if ((x-cx)**2+(y-cy)**2<=r*r) lane[y*w+x]=0;
+        const reach=Math.max(r,Math.ceil(radius+1));
+        for(let y=Math.max(0,cy-reach);y<=Math.min(h-1,cy+reach);y++)
+          for(let x=Math.max(0,cx-reach);x<=Math.min(w-1,cx+reach);x++) {
+            const dx=Math.abs(x-cx), dy=Math.abs(y-cy), i=y*w+x;
+            if (dx*dx+dy*dy<=r*r) lane[i]=0;
+            else if (lane[i]) {
+              // Match the orthogonal and diagonal steps in distanceField.
+              const d=Math.max(dx,dy)+(Math.SQRT2-1)*Math.min(dx,dy);
+              guideClearance[i]=Math.min(guideClearance[i],d+1);
+            }
+          }
       }
       if (!lane[start.index] || !lane[goal.index]) return null;
-      const guide=search(start.index,goal.index,18000,{w,h,open:lane,guide:true});
+      const guide=search(start.index,goal.index,18000,{w,h,open:lane,guideClearance});
       if (!guide || guide.length>640 || !worthwhile((guide.length-1)*step)) return null;
       const turnAt=p=>!blocker(p,.03) && !rememberedAt(p) && !usedDetail;
       // The actual start was checked separately for pivotOrigin. A start
@@ -930,7 +943,13 @@ function createWaypointPlanner() {
           // A grid join can offset the start cell. It supplies no steering
           // permission from the real axle. Require an actual straight exit.
           const needsExit=!i && (!pivotOrigin || start.center);
-          const broad=!needsExit && visible(cells[i],cells[j],full);
+          // An offset start cell can introduce an artificial bend just in
+          // front of the axle. Prove a broad first span in world coordinates
+          // using the entire padded chassis disk and the preferred lane below.
+          // A real constriction still needs a straight-only passage.
+          const broad=(!needsExit && visible(cells[i],cells[j],full)) ||
+            (!i && pivotOrigin && !usedDetail && d<=2.5 &&
+              arcClear(a,b,request.radius+.03,request.obstacles,memory));
           if (!broad && (d>2.45 || cost+d+1>=costs[i])) continue;
           if (++probes>10000) return null;
           let gap=preferredSideGap;
@@ -943,7 +962,7 @@ function createWaypointPlanner() {
           }
           const total=cost+(broad ? 0 : d+1+30*(preferredSideGap-gap));
           if (total>=costs[i]) continue;
-          if (needsExit && !plan({...request,goals:[b]},'passage')) continue;
+          if (needsExit && !broad && !plan({...request,goals:[b]},'passage')) continue;
           if (!broad) {
             const ux=(b[0]-a[0])/d, uy=(b[1]-a[1])/d;
             if (!turnAt([b[0]-.065*ux,b[1]-.065*uy]) ||
@@ -1202,6 +1221,7 @@ function createWaypointPlanner() {
       ...(obstruction ? {blocker:obstruction} : {}), adjusted };
   }
   return {prepare, arcClear, plan: request => plan(request), checkStraight: request => plan(request, true),
+    checkApproach: (request,travel) => sweepClear(request,0,travel),
     checkPivot: request => plan(request,'pivot'),
     checkPassage: request => plan(request,'passage'),
     checkCorrection: request => plan(request, 'correction'),
@@ -1497,7 +1517,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let holdReason = '', recoveryScan = null, recoveryPose = null, needsPoseRecovery = false;
   let frameHold = null, lastFrameReview = null;
   let grid = null, awaitingReplan = false;
-  let steeringEstimate = null, pivotWait = null;
+  let steeringEstimate = null, pivotWait = null, bendWait = null;
   let voiceMotion = null;
   const detourHits = new Map();
   const memoryCell = .08;
@@ -1795,12 +1815,40 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       if (expires>tick && distance(point,pose)<=radius+(point[2]||0)) return false;
     return true;
   }
+  // A changed cell farther down the route can invalidate the whole plan
+  // while the current approach is still clear. Only continue an existing
+  // Slow approach on the NEW grid. Recheck the stopping envelope each tick.
+  function bendClear(corner,turn) {
+    const ref=bendWait, prev=lastProgress, m=sensorData.mapping, d=sensorData.drive;
+    const tick=now();
+    if (!awaitingReplan || turn || !ref || ref.bend.target!==corner ||
+        prev?.bend?.target!==corner || prev.goal!==nextGoal || prev.mode!=='driving' ||
+        !freshCorrectionData() || !scanOdom(sensorData) || sensorData.ultrasonic_stop ||
+        !d.rpm.every(v=>v>0) || !(Math.abs(wallClock()-d.rpm_stamp_ms)<=200) ||
+        !(tick-ref.at>=0 && tick-ref.at<=150 && tick-prev.at<=75) ||
+        !(m.odom_stamp_ms>=ref.odomStamp && distance(ref.odom,m.odom_pose)<=.02) ||
+        Math.abs(angleDiff(ref.odom[2],m.odom_pose[2]))>.06 ||
+        !(forwardDelta(pose,corner)>.065+.02+.01)) return false;
+    const drift=frameShift(ref,m.odom_pose);
+    if (!(drift.meters<=.01 && drift.radians<=.01)) return false;
+    // Require both the full disk along the centerline and the swept chassis
+    // through steering and braking in either direction. Do not inflate cells
+    // behind the axle by the steering excursion at the far end of the sweep.
+    const reach=.02+.13;
+    const radius=Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055+.03;
+    const live=bodyHits.map(([x,y])=>robotPoint(x,y,pose)).concat(obstacles);
+    const memory=Array.from(detourHits.values(),hit=>hit.point);
+    verifier.prepare(grid,true);
+    return verifier.arcClear(pose,robotPoint(reach,0,pose),radius,live,memory) &&
+      verifier.checkApproach({pose,footprint:layout.footprint,obstacles:live,remembered:memory},reach);
+  }
   function setGridId(id, nextGrid) {
     if (mapId === id) return;
     if (mapId !== null && id < mapId) stopRoute('Route stopped · map restarted');
     // A coarse free-cell comparison cannot detect changes within a mixed cell.
     // Require a new plan if turning clearance depended on native pixels.
-    const current = running && !usedDetail && layout && now() - plannedAt <= 1200 && !holdReason && legs.length;
+    const current = running && !usedDetail && layout && now() - plannedAt <= 1200 &&
+      !holdReason && !bendWait && legs.length;
     // In a committed passage only the first straight segment may run.
     // Its exit and swept footprint are rechecked on every control tick.
     const activeLeg=constrained && transit && current ? legs[0].slice(0,1) : legs[0];
@@ -1817,6 +1865,19 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       const continuing = lastProgress.mode === 'turning' && pivotOrigin &&
         distance(pose, pivotOrigin) <= .03 && sensorData.mapping.id === id;
       pivotOrigin = continuing ? pose.slice(0, 2) : null;
+    }
+    // Keep the current target only as a steering reference. No corner
+    // advance, pivot, second revision or restart from a hold is allowed.
+    if (!carry && current && !awaitingReplan && lastProgress?.bend && !frameHold &&
+        !passage && !transit && !partial && !crossing && !straightLeg && !exitRequired &&
+        !correction && !exitOnly && legs[0]?.length>1 && lastProgress.bend.target===legs[0][0] &&
+        grid && nextGrid?.free && nextGrid.step===grid.step &&
+        grid.origin.every((v,i)=>v===nextGrid.origin[i]) &&
+        Number.isSafeInteger(id) && id>mapId && id===sensorData.mapping.id &&
+        (nextGrid.id===undefined || nextGrid.id===id)) {
+      bendWait=lastProgress;
+      pivotOrigin=null;
+      carry=true;
     }
     mapId = id;
     grid = nextGrid;
@@ -1858,6 +1919,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   }
   function invalidateRoute() {
     generation++;
+    bendWait=null;
     passage=constrained=false;
     passageEntry=-1;
     pending = false;
@@ -2139,6 +2201,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   }
   function acceptPlan(data) {
     if (!running || data.generation !== generation || data.mapId !== mapId) return;
+    bendWait=null;
     pending = false;
     awaitingReplan = false;
     // Don't latch an exit from an obsolete grid while its replacement is
@@ -3057,6 +3120,10 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (!corner) { guardMessage = 'Holding · route has no next point'; return [0, 0]; }
     const angle = closing ? 0 : aligningStart ? headingError : angleDiff(Math.atan2(corner[1] - pose[1], corner[0] - pose[0]), pose[2]);
     let turn = aligningStart || Math.abs(angle) > (straightLeg ? .05 : .30);
+    if (bendWait && !bendClear(corner,turn)) {
+      guardMessage='Holding · waiting for a fresh route';
+      return pauseForExitCheck();
+    }
     let transfer=null;
     if (passage) {
       const matched=sensorData.mapping.id===mapId;
@@ -3263,7 +3330,18 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         speed = cap;
       }
     }
-    return checkedMotion(speed, yaw);
+    if (bendWait) {
+      const cap=lastProgress.bend;
+      speed=Math.min(speed,cap.speed);
+      yaw=yaw*cap.yaw>0 ? Math.sign(yaw)*Math.min(Math.abs(yaw),Math.abs(cap.yaw)) : 0;
+      check='verified local approach';
+    }
+    const cmd=checkedMotion(speed, yaw);
+    if (cmd && lastProgress && !voiceMove && !directOnly && !straightLeg && !partial &&
+        !passage && !transit && cornerIndex===0 && legs[0].length>1 &&
+        !aligningStart && !recapturingStart && freshCorrectionData(false) && scanOdom(sensorData))
+      lastProgress.bend={target:corner,speed,yaw};
+    return cmd;
   }
   function nearbyReturns() {
     const hits = [];
@@ -3380,6 +3458,17 @@ function observedFloor(previous, rays, x, y, stamp) {
     a=b;
   }
   return sectors;
+}
+
+// Consecutive SLAM vertex IDs can span separate trips or a relocalization.
+// The graph supplies no traversed edge across such a gap. Keep both points
+// but start a new stroke for spans over two metres in the sampled history.
+function drawTrailHistory(points, point) {
+  const maxSpan = 2;
+  for (let i=0; i<points.length; i++) {
+    const [x,y] = points[i];
+    point(x,y,i>0 && (x-points[i-1][0])**2 + (y-points[i-1][1])**2 <= maxSpan**2);
+  }
 }
 
 // The Pi is the only producer of confirmed cells. A browser retains just the
@@ -3604,6 +3693,7 @@ function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {turnEstimate, navigationView, projectScan, createFloorHistory, createMapDisplay, tagPersonPoint, createPersonFollower, personProjection, ankleClusters, locatePeople, cameraPeople, smoothPeople, getPeopleMap, createWaypointPlanner, createRouteController, gridFromPixels};
   module.exports.indexWallEdges = indexWallEdges;
+  module.exports.drawTrailHistory = drawTrailHistory;
 } else if (!globalThis.BOTBOX_ROUTE_LIBRARY && typeof document === 'undefined') {
   const planner = createWaypointPlanner();
   const floorHistory = createFloorHistory();
@@ -4401,16 +4491,13 @@ if (typeof module !== 'undefined' && module.exports) {
       ctx.strokeStyle = '#3b9eaa';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      trail.forEach(([x, y], i) => {
-        const [sx, sy] = screen(x, y, width, height);
-        if (i) ctx.lineTo(sx, sy);
-        else ctx.moveTo(sx, sy);
-      });
-      if (tracked) overlay.drawRecent(now(), trail.at(-1), (x,y,connect) => {
+      function point(x,y,connect) {
         const [sx,sy] = screen(x,y,width,height);
         if (connect) ctx.lineTo(sx,sy);
         else ctx.moveTo(sx,sy);
-      });
+      }
+      drawTrailHistory(trail,point);
+      if (tracked) overlay.drawRecent(now(),trail.at(-1),point);
       ctx.stroke();
     }
 
