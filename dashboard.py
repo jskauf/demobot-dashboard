@@ -1242,32 +1242,39 @@ class Handler(BaseHTTPRequestHandler):
         people_requested = self.headers.get('X-BotBox-People') == '1'
         timed = self.headers.get('X-BotBox-Video') == '2'
         limited = self.headers.get('X-BotBox-Limit') == '1'
+        # New clients accept results stamped with their original frame ID.
+        # Legacy viewers still receive only same-exposure annotations.
+        independent = timed and people_requested and getattr(self, 'async_overlay', False)
         self.stream('application/octet-stream', with_people=people_requested)
         sent_id = 0
         next_frame = next_boxes = 0.
         last_write = time.monotonic()
         # A slow viewer always gets the latest image. Never queue frames.
-        if driving:
-            fps, bandwidth = 10, 360_000
-        elif limited or not timed:
-            fps, bandwidth = 8, 800_000
+        if not timed:
+            fps, bandwidth = (10, 360_000) if driving else (8, 800_000)
+        elif driving:
+            fps, bandwidth = 16, 440_000
+        elif limited:
+            fps, bandwidth = 17, 735_000
         else:
-            fps, bandwidth = 16, 1_600_000
+            fps, bandwidth = 18, 1_180_000
         while not stop_event.is_set():
             now = time.monotonic()
             if now < next_frame:
                 stop_event.wait(min(.2, next_frame-now))
                 continue
-            detect = people_requested and (not timed or now >= next_boxes)
+            detect = people_requested and (independent or not timed or now >= next_boxes)
             cpu = time.thread_time()
             frame_id, frame, boxes, stamp = self.stream_frame(driving, detect, sent_id)
             if frame and frame_id != sent_id:
                 if people_requested:
                     # A zero-length field tells v2 clients to leave the previous
                     # overlay until its expiry. Never attach it to a new pose.
-                    if detect:
+                    if detect and not independent:
                         next_boxes = now + .15
-                    metadata = (boxes or b'null') if detect else b''
+                        metadata = boxes or b'null'
+                    else:
+                        metadata = (boxes or b'') if independent else b''
                     frame = struct.pack('!H', len(metadata)) + metadata + frame
                 if timed:
                     frame = struct.pack('!d', stamp) + frame

@@ -9,6 +9,10 @@ import sys
 import threading
 import time
 from PIL import Image
+try:
+    import simplejpeg
+except ImportError:
+    simplejpeg = None
 from control_bus import Peer, PERCEPTION_ADDRESS
 import dashboard as app
 from map_display import render_map
@@ -22,6 +26,70 @@ last_map = None
 maps = ThreadPoolExecutor(max_workers=1, initializer=presentation_thread)
 previews = ThreadPoolExecutor(max_workers=1, initializer=presentation_thread)
 
+def encode_preview(data, size):
+    # Scale at JPEG decode time. The full-resolution sensor frame remains
+    # immutable and available to inference and the onboard controller.
+    if size == app.CAMERA_SIZE and len(data) <= 60_000:
+        return app.parked_display(bytes(data))
+    if simplejpeg is not None:
+        try:
+            pixels = simplejpeg.decode_jpeg(data, min_width=size[0], min_height=size[1],
+                                            fastdct=True, fastupsample=True)
+            if pixels.shape[:2] == size[::-1]:
+                quality = {app.CAMERA_SIZE: 43, (960,540): 48, app.DRIVING_CAMERA_SIZE: 61}[size]
+                encoded = simplejpeg.encode_jpeg(pixels, quality=quality, colorsubsampling='420', fastdct=True)
+                return bytes(data) if size == app.CAMERA_SIZE and len(data) < len(encoded) else encoded
+        except (ValueError, RuntimeError, TypeError, OSError):
+            pass
+    if size == app.CAMERA_SIZE:
+        return app.parked_display(bytes(data))
+    return Gateway.preview(data, size)
+
+
+class DisplayOverlay:
+    """One in-flight public detection shared by viewers. Never wait on inference."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.executor = ThreadPoolExecutor(max_workers=1, initializer=presentation_thread)
+        self.pending = self.latest = None
+        self.due = 0.
+
+    @staticmethod
+    def detect(exchange):
+        meta, _ = exchange('/api/camera.jpg', headers=[('X-BotBox-People', '1')])
+        if meta['status'] != 200:
+            return None
+        fields = meta['headers']
+        frame, stamp = int(fields['X-Frame-Id']), int(fields['X-Capture-Ms'])
+        if not frame or not stamp:
+            return None
+        boxes = json.loads(fields.get('X-Person-Boxes', 'null'))
+        payload = json.dumps(dict(frame=frame, stamp=stamp, boxes=boxes),
+                             separators=(',', ':'), allow_nan=False).encode('ascii')
+        return (frame, stamp, payload) if len(payload) < 65536 else None
+
+    def poll(self, exchange, previous, current, capture_ms):
+        with self.lock:
+            if self.pending is not None and self.pending.done():
+                try:
+                    self.latest = self.pending.result()
+                except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+                    self.latest = None
+                self.pending = None
+            now = time.monotonic()
+            if self.pending is None and now >= self.due:
+                self.pending = self.executor.submit(self.detect, exchange)
+                self.due = now + .15
+            if self.latest:
+                frame, stamp, payload = self.latest
+                if previous < frame <= current and 0 <= capture_ms - stamp <= 200:
+                    return frame, payload
+            return previous, None
+
+
+overlays = DisplayOverlay()
+
+
 class DisplayFrames:
     """Share work across browsers without holding a lock during network writes."""
     def __init__(self):
@@ -29,10 +97,10 @@ class DisplayFrames:
         self.latest = None
         self.started = 0.
 
-    def get(self, exchange, driving, detect, previous):
+    def get(self, exchange, driving, detect, previous, *, size=None):
         with self.lock:
             now = time.monotonic()
-            if self.latest and now-self.started < .055:
+            if self.latest and now-self.started < .045:
                 key, frame, boxes, stamp = self.latest
                 if key != previous and (not detect or boxes is not None):
                     return self.latest
@@ -50,14 +118,13 @@ class DisplayFrames:
                 frame = self.latest[1]
                 boxes = boxes or self.latest[2]
             else:
-                frame = (Gateway.preview(data, app.DRIVING_CAMERA_SIZE) if driving
-                         else app.parked_display(bytes(data)))
+                frame = encode_preview(data, size or (app.DRIVING_CAMERA_SIZE if driving else app.CAMERA_SIZE))
             self.latest = key, frame, boxes, stamp
             self.started = now
             return self.latest
 
 
-display_frames = {False: DisplayFrames(), True: DisplayFrames()}
+display_frames = {size: DisplayFrames() for size in (app.CAMERA_SIZE, (960,540), app.DRIVING_CAMERA_SIZE)}
 
 
 class Gateway(app.Handler):
@@ -91,15 +158,26 @@ class Gateway(app.Handler):
         # here so the existing per-thread video CPU budget is still accurate.
         self.close_connection = True
         presentation_thread()
+        timed = self.headers.get('X-BotBox-Video') == '2'
+        self.async_overlay = timed and self.headers.get('X-BotBox-Overlay') == 'async'
+        self.overlay_id = 0
+        self.preview_size = (app.DRIVING_CAMERA_SIZE if driving else
+                             (960,540) if timed and self.headers.get('X-BotBox-Limit') == '1'
+                             else app.CAMERA_SIZE)
         return super().stream_camera(driving)
 
     def stream_frame(self, driving, with_people, previous):
-        return display_frames[driving].get(self.exchange, driving, with_people, previous)
+        size = self.preview_size
+        key, frame, boxes, stamp = display_frames[size].get(
+            self.exchange, driving, with_people and not self.async_overlay, previous, size=size)
+        if frame and self.async_overlay and with_people:
+            self.overlay_id, boxes = overlays.poll(self.exchange, self.overlay_id, key, stamp)
+        return key, frame, boxes, stamp
 
     @staticmethod
     def preview(data,size):
         with Image.open(BytesIO(data)) as source:
-            source.draft('RGB',app.DRIVING_CAMERA_SIZE)
+            source.draft('RGB',size)
             output=BytesIO()
             source.resize(size,Image.Resampling.BILINEAR).save(output,format='JPEG',quality=52)
             return output.getvalue()

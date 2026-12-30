@@ -1132,7 +1132,7 @@ function checkCameraQuality(now) {
 
 function parsePersonBoxes(json) {
   try {
-    const boxes = JSON.parse(json);
+    const boxes = Array.isArray(json) ? json : JSON.parse(json);
     if (!Array.isArray(boxes)) return null;
     const rectangles = boxes.filter(box => Array.isArray(box) && box.length === 5 &&
       box.every(n => Number.isFinite(n) && n >= 0 && n <= 1) &&
@@ -1147,13 +1147,28 @@ function parsePersonBoxes(json) {
   } catch { return null; }
 }
 
-function unpackCameraFrame(payload, annotated) {
+function unpackCameraFrame(payload, annotated, frame, stamp) {
   if (!annotated) return {jpeg: payload, boxes: null};
   const size = payload[0] * 256 + payload[1];
   if (payload.length < 3 || size + 2 >= payload.length) throw new Error('Invalid camera metadata');
   if (!size) return {jpeg: payload.subarray(2), boxes: undefined};
   const json = new TextDecoder().decode(payload.subarray(2, 2 + size));
-  return {jpeg: payload.subarray(2 + size), boxes: parsePersonBoxes(json)};
+  const jpeg = payload.subarray(2 + size);
+  if (!json.startsWith('{')) return {jpeg, boxes: parsePersonBoxes(json)};
+  // A display overlay can arrive after its source image. Preserve the
+  // actual camera ID and timestamp when forwarding it to the map.
+  try {
+    const source = JSON.parse(json);
+    const boxes = parsePersonBoxes(source.boxes);
+    if (!boxes || !Number.isSafeInteger(source.frame) || source.frame < 1 ||
+        !(source.frame <= frame) || !Number.isSafeInteger(source.stamp) ||
+        !(stamp >= source.stamp && stamp - source.stamp <= 200) ||
+        (boxes.poseMs !== undefined && boxes.poseMs !== source.stamp) ||
+        (driveOffset !== null && Date.now() + driveOffset - source.stamp > 300))
+      return {jpeg, boxes: null};
+    boxes.sourceFrame = source.frame;
+    return {jpeg, boxes};
+  } catch { return {jpeg, boxes: null}; }
 }
 
 function renderPersonBoxes(boxes = null) {
@@ -1200,7 +1215,7 @@ if (peopleButton) peopleButton.onclick = () => {
 
 async function showCameraFrame(frame, jpeg, boxes, signal) {
   if (!signal.aborted && !document.hidden && cameraVisible && boxes?.poseMs && typeof window !== 'undefined' && window.dispatchEvent)
-    window.dispatchEvent(new CustomEvent('botbox-person-frame', {detail: {frame, boxes}}));
+    window.dispatchEvent(new CustomEvent('botbox-person-frame', {detail: {frame: boxes.sourceFrame ?? frame, boxes}}));
   const newPixels = URL.createObjectURL(new Blob([jpeg], {type: 'image/jpeg'}));
   const candidate = new Image();
   candidate.src = newPixels;
@@ -1259,6 +1274,7 @@ async function connectCamera() {
     }
     const path = cameraQuality === 'medium' ? '/api/camera-stream?driving=1' : '/api/camera-stream';
     options.headers['X-BotBox-Video'] = '2';
+    if (peopleEnabled) options.headers['X-BotBox-Overlay'] = 'async';
     if (limitedHD) options.headers['X-BotBox-Limit'] = '1';
     const response = await fetch(path, options);
     const timed = response.headers.get('X-BotBox-Video') === '2';
@@ -1292,11 +1308,11 @@ async function connectCamera() {
       if (newest && newest.id !== cameraFrame) {
         if (timed) {
           if (controller.signal.aborted) return;
-          const stamp = new DataView(newest.payload.buffer, newest.payload.byteOffset, newest.payload.length).getFloat64(0);
+          const stamp = newest.stamp = new DataView(newest.payload.buffer, newest.payload.byteOffset, newest.payload.length).getFloat64(0);
           if (!videoOnTime(stamp, performance.now(), recent)) return;
           newest.payload = newest.payload.subarray(8);
         }
-        const {jpeg, boxes} = unpackCameraFrame(newest.payload, annotated);
+        const {jpeg, boxes} = unpackCameraFrame(newest.payload, annotated, newest.id, newest.stamp);
         await showCameraFrame(newest.id, jpeg, boxes, controller.signal);
       }
     }

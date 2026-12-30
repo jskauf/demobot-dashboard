@@ -222,3 +222,23 @@ test('display rate counts only decoded updates and resets after a pause',()=>{
   ctx.videoStats(7000,1280,720);
   assert.equal(text,'1280 × 720');
 });
+
+test('delayed overlays retain their source frame for the map and expire independently of video', async()=>{
+  const {ctx}=fixture(), stamp=1000;
+  const published=[];
+  ctx.CustomEvent=class { constructor(name,{detail}){this.detail=detail;} };
+  ctx.window.dispatchEvent=e=>published.push(e.detail);
+  const detection={frame:24,stamp,boxes:[...boxes,{poseMs:stamp,legs:[null]}]};
+  const unpack=(obj,id=26,time=1100)=>ctx.unpackCameraFrame(packet(id,obj).subarray(8),true,id,time);
+  const data=unpack(detection);
+  await ctx.showCameraFrame(26,data.jpeg,data.boxes,new AbortController().signal);
+  assert.equal(ctx.cameraFrame,26);
+  assert.equal(published.length,1);
+  assert.equal(published[0].frame,24);
+  assert.equal(published[0].boxes.poseMs,stamp);
+  assert.equal(unpack({...detection,frame:27}).boxes,null);
+  assert.equal(unpack({...detection,stamp:1001}).boxes,null);
+  assert.equal(unpack(detection,30,1210).boxes,null);
+  ctx.driveOffset=0;
+  assert.equal(unpack(detection).boxes,null);
+});

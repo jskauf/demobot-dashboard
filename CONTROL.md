@@ -17,6 +17,12 @@ The motor service reads one complete wheel pair per armed output slot. Full volt
 
 The ROS motion reader polls the local supervisor on a separate thread with one request in flight. The position timer takes the latest completed reply without waiting. Repeated wheel samples retain their acquisition times. Gyro data expires after 180 ms and wheel speed expires after 700 ms. Position updates between scans use odometry. They do not count as new LiDAR measurements or map corrections.
 
+## Dashboard video
+
+The timed dashboard stream targets 18 FPS at 1280 × 720. Sustained late frames step down to 960 × 540 at 17 FPS and 640 × 360 at 16 FPS. Telemetry delays can skip directly to a smaller stream or 320 × 180 snapshots. All rates are upper bounds. The server limits bytes per second and encoding time per stream, shares encoded frames across viewers at the same resolution and uses the existing simplejpeg installation when available. The native image used for onboard vision never goes through the preview encoder.
+
+With People enabled, browsers that send `X-BotBox-Overlay: async` can display new frames while the previous detection finishes. There is one outstanding display request across viewers. The metadata carries the original frame ID and capture time for the map. Older results are dropped. Legacy clients keep synchronous boxes until reloaded. Compare the displayed FPS over several two-second windows with People enabled, and check frame age across the actual network path after deployment.
+
 ## Tagged Follow behavior and rollout
 
 Start supervised Follow with BotBox stationary and the tag wearer standing alone in front, both lower legs visible to LiDAR. Enrollment requires three consistent appearance samples and two distinct recent scans. The two leg clusters must line up with the camera box and agree with both the latest and averaged horizontal tag distance within 28 cm. This check can reject a bystander at a different distance. A bystander at the same distance as an off-camera tag can still be mistaken for the wearer. Confirm enrollment before walking. After enrollment, steering uses the camera and tag as before.

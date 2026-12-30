@@ -116,3 +116,44 @@ class CameraDelivery(unittest.TestCase):
             encode.assert_called_once()
             self.assertEqual(cache.get(fetch,False,False,1),(2,b'encoded',None,702))
             self.assertEqual(encode.call_count,2)
+
+    def test_preview_sizes_and_codec_fallback(self):
+        import web_gateway as web
+        b = BytesIO()
+        Image.effect_noise(d.CAMERA_SIZE,40).convert('RGB').save(b,'JPEG',quality=90)
+        for codec in (web.simplejpeg, None, Mock(decode_jpeg=Mock(side_effect=ValueError))):
+            with patch.object(web,'simplejpeg',codec):
+                for size in (d.CAMERA_SIZE, (960,540), d.DRIVING_CAMERA_SIZE):
+                    out = web.encode_preview(b.getvalue(),size)
+                    with Image.open(BytesIO(out)) as im:
+                        self.assertEqual(im.size,size)
+                        im.load()
+
+    def test_pending_overlay_never_queues_or_blocks_and_preserves_frame(self):
+        from concurrent.futures import Future
+        import web_gateway as web
+        cache = web.DisplayOverlay()
+        pending = Future()
+        with patch.object(cache.executor,'submit',return_value=pending) as submit, \
+             patch.object(web.time,'monotonic',return_value=1):
+            for i in range(3):
+                self.assertEqual(cache.poll(None,0,i,900),(0,None))
+            submit.assert_called_once()
+            pending.set_result((12,1000,b'payload'))
+            self.assertEqual(cache.poll(None,0,11,990),(0,None))
+            self.assertEqual(cache.poll(None,0,13,1050),(12,b'payload'))
+            self.assertEqual(cache.poll(None,12,14,1110),(12,None))
+            self.assertEqual(cache.poll(None,0,16,1210),(0,None))
+            cache.pending = Future()
+            cache.pending.set_exception(OSError('detector disconnected'))
+            self.assertEqual(cache.poll(None,0,17,1220),(0,None))
+
+    def test_missing_async_overlay_leaves_zero_length_field_on_wire(self):
+        import struct
+        h=Mock(headers={'X-BotBox-Video':'2','X-BotBox-People':'1'},async_overlay=True)
+        h.stream_frame.return_value=(17,b'jpeg',None,123)
+        with patch.object(d.stop_event,'is_set',side_effect=[False,True]):
+            d.Handler.stream_camera(h,False)
+        payload=h.write_chunk.call_args.args[0]
+        self.assertEqual(struct.unpack('!IIdH',payload[:18]),(17,14,123,0))
+        self.assertEqual(payload[18:],b'jpeg')
