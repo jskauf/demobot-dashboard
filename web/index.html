@@ -10,6 +10,7 @@
   <script src="/saved-maps.js" defer></script>
   <script src="/map.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/sprayer.js" defer></script>
 </head>
 <body>
   <main class="shell">
@@ -230,6 +231,31 @@
         </div>
       </section>
     </div>
+
+    <section class="card sprayer" id="sprayer" aria-labelledby="sprayerHeading">
+      <div class="card-head">
+        <h2 id="sprayerHeading">Sprayer</h2>
+        <span class="tag" id="sprayerState" data-state="waiting" role="status">Checking CAN</span>
+        <button id="sprayerEnable" type="button" disabled>Enable sprayer</button>
+        <button id="sprayerStop" type="button">Stop both</button>
+      </div>
+      <div class="pump-grid">
+        <div class="pump">
+          <label for="spraySpeed1">Pump 1 <output id="sprayValue1" for="spraySpeed1">0%</output></label>
+          <input id="spraySpeed1" type="range" min="0" max="100" step="1" value="0" aria-label="Pump 1 speed">
+          <div><span id="sprayApplied1">No feedback</span>
+            <button id="sprayHold1" type="button" aria-label="Hold to spray pump 1" disabled>Hold to spray</button></div>
+        </div>
+        <div class="pump">
+          <label for="spraySpeed2">Pump 2 <output id="sprayValue2" for="spraySpeed2">0%</output></label>
+          <input id="spraySpeed2" type="range" min="0" max="100" step="1" value="0" aria-label="Pump 2 speed">
+          <div><span id="sprayApplied2">No feedback</span>
+            <button id="sprayHold2" type="button" aria-label="Hold to spray pump 2" disabled>Hold to spray</button></div>
+        </div>
+      </div>
+      <div class="card-foot"><span id="sprayerMessage" role="status">Waiting for sprayer</span>
+        <span id="sprayerBus">CAN · 500 kbps</span></div>
+    </section>
 
     <section id="wifiHealth" class="card wifi-card" aria-labelledby="wifiHeading">
       <div class="card-head">
