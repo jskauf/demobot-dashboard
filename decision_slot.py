@@ -15,13 +15,14 @@ import zlib
 from sonar_schedule import MAX_AGE as SONAR_MAX_AGE
 from control_bus import profile
 from onboard import snapshot_reply
+from compute_pool import shorten_control_slice
 
 HEADER = struct.Struct('<IIIQQ')
 LIMIT = 2_000_000
 LIFETIME_US = 25_000
 # Refresh from source samples near the end of a quiet interval. Original
 # sample deadlines always win, and a delayed builder must never busy-loop.
-RENEW_LEAD_US = LIFETIME_US // 5
+RENEW_LEAD_US = LIFETIME_US // 3
 DRIVE_OFFSET = HEADER.size + LIMIT
 DRIVE_LIMIT = 16_384
 DRIVE_MAX_AGE = 1.1
@@ -52,6 +53,9 @@ class DecisionSlot:
         self.errors = self.invalidated_us = self.delay_us = self.build_us = 0
         self.valid_until = self.renew_at = self.renewals = 0
         self.building = False
+        self.writer = threading.Lock()
+        self.fragments = None
+        self.pose_writes = self.reused_scans = 0
         self.wake = threading.Event()
 
     def close(self):
@@ -60,6 +64,7 @@ class DecisionSlot:
 
     def metrics(self):
         return dict(slotBuilds=self.builds, slotPublished=self.published, slotRenewals=self.renewals,
+                    slotPoseWrites=self.pose_writes, slotScanReuses=self.reused_scans,
                     slotSuperseded=self.superseded, slotDriveWrites=self.drive_patches,
                     slotSonarWrites=self.sonar_patches,
                     slotErrors=self.errors, slotDelayUs=self.delay_us, slotBuildUs=self.build_us)
@@ -133,8 +138,8 @@ class DecisionSlot:
         self.buffer[p:p+4] = header[:4]
         self.sonar_patches += 1
 
-    def invalidate(self, source='changed', *, refresh=False):
-        # Never assemble a snapshot on the sensor or command thread.
+    def invalidate(self, source='changed', *, refresh=False, inline=False):
+        # Invalidate under the sample lock. Rebuild only after releasing it.
         self.buffer[:4] = INVALID
         self.version += 1
         self.valid_until = self.renew_at = 0
@@ -151,8 +156,38 @@ class DecisionSlot:
         if source.startswith('ultrasonic_') and source != 'ultrasonic_stop':
             source = 'ultrasonic'
         self.buffer[4:HEADER.size] = REASONS.get(source, REASONS['changed'])
-        if refresh and not self.wake.is_set():
+        if refresh and not inline and not self.wake.is_set():
             self.wake.set()
+
+    def encode(self, packet, prepared):
+        """Encode motion separately. Only immutable, identical sensor data can repeat.
+
+        Recompute time, anchor, pose, grid proof, drive and sonar on every capture.
+        All fragments are published in one generation with one CRC.
+        """
+        scan, mapping = packet['lidar'], packet['mapping']
+        points, floor = scan['points'], mapping['floor']
+        def encode(value):
+            return json.dumps(value, separators=(',', ':'), allow_nan=False).encode()
+        # A scan ID names one immutable sweep within a reset epoch. An anchor
+        # can appear, move or disappear as wheel history changes.
+        epoch = (mapping['reset']['ticket'], scan['id'])
+        cached = self.fragments
+        if cached and cached[0] == epoch and points is cached[1]:
+            static = cached[2]
+            self.reused_scans += 1
+        else:
+            fields = {k:v for k,v in scan.items() if k not in ('points','scan_odom','scan_ticket')}
+            rays = prepared[1] if prepared and points is prepared[0] else encode(points)
+            static = encode(fields)[:-1] + b',"points":' + rays
+        grid = cached[4] if cached and floor is cached[3] else encode(floor)
+        self.fragments = epoch, points, static, floor, grid
+        other = {k:v for k,v in packet.items() if k not in ('lidar','mapping')}
+        motion = {k:v for k,v in mapping.items() if k != 'floor'}
+        anchor = {k:scan[k] for k in ('scan_odom','scan_ticket') if k in scan}
+        suffix = b',' + encode(anchor)[1:] if anchor else b'}'
+        return (encode(other)[:-1] + b',"mapping":' + encode(motion)[:-1] +
+                b',"floor":' + grid + b'},"lidar":' + static + suffix + b'}')
 
     def capture(self, pending=False):
         # Inside telemetry's sample lock, before it copies any references.
@@ -169,10 +204,30 @@ class DecisionSlot:
         return self.split_drive
 
     def prepare(self, d):
+        with self.writer:
+            try:
+                return self._prepare(d)
+            finally:
+                self.building = False
+
+    def publish_pose(self, d):
+        """The pose producer has just released the sample lock. Never queue
+        behind a renewal or let two writers publish the same generation."""
+        if not self.writer.acquire(False):
+            self.wake.set()
+            return
         try:
-            return self._prepare(d)
+            if self._prepare(d):
+                self.pose_writes += 1
+            else:
+                self.wake.set()
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, struct.error):
+            with d.lock:
+                self.errors += 1
+                self.invalidate('writer_error', refresh=True)
         finally:
             self.building = False
+            self.writer.release()
 
     def _prepare(self, d):
         # The live telemetry capture takes the generation fence under the
@@ -221,6 +276,7 @@ class DecisionSlot:
             return True
 
     def run(self, d):
+        shorten_control_slice()
         while not d.stop_event.is_set():
             due = self.renew_at
             delay = max(0., (due - time.monotonic_ns()//1000)/1e6) if due else .25

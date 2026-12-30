@@ -22,6 +22,7 @@ PERCEPTION_ADDRESS = ADDRESS.with_name('perception.sock')
 HEADER = struct.Struct('!II')
 MAX_META = 128 * 1024
 MAX_DATA = 16 * 1024 * 1024
+REPLY_TIMEOUT = 1.5
 
 def receive(sock, n, deadline):
     buf = bytearray(n)
@@ -117,6 +118,7 @@ class FramedReader:
     """One recv for the usual small request. Keep fragmented and pipelined frames distinct."""
     def __init__(self):
         self.pending = b''
+        self.control = False
         self.first_us = 0
         self.wait_us = None
 
@@ -124,13 +126,23 @@ class FramedReader:
         packet = self.pending
         self.pending = b''
         self.wait_us = None
-        if not packet:
+        # Keep the bounded write timeout on the private control connection.
+        # Avoid two mode changes (and scheduler handoffs) per exchange.
+        # Only an idle wait can repeat, never a partial frame or command.
+        while not packet:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError('IPC deadline exceeded')
-            sock.settimeout(left)
+            idle = self.control and left > REPLY_TIMEOUT and sock.gettimeout() == REPLY_TIMEOUT
+            if not idle:
+                sock.settimeout(left)
             self.wait_us = time.monotonic_ns() // 1000
-            packet = sock.recv(16384)
+            try:
+                packet = sock.recv(16384)
+            except socket.timeout:
+                if idle:
+                    continue
+                raise
             if not packet:
                 raise EOFError
         self.first_us = time.monotonic_ns() // 1000
@@ -208,17 +220,16 @@ class Channel(socketserver.BaseRequestHandler):
         tid = threading.get_native_id()
         reader = FramedReader()
         previous_write = None
-        control_reader = False
         try:
             while True:
                 meta, body = reader.read(sock, time.monotonic()+120, 2_000_000)
                 trace = meta.get('profile') is True and meta.get('op') in ('snapshot', 'command')
                 # One thread per connection. The planner, ROS, operator
                 # and Stop channels retain the entire allowed CPU set.
-                if trace and not control_reader:
+                if trace and not reader.control:
                     prefer_control_core()
                     shorten_control_slice()
-                    control_reader = True
+                    reader.control = True
                 if trace:
                     received = time.monotonic_ns()
                     start_cpu = time.thread_time_ns()
@@ -229,7 +240,8 @@ class Channel(socketserver.BaseRequestHandler):
                 response, data = self.server.dispatch(meta, body)
                 if trace:
                     dispatched = time.monotonic_ns() // 1000
-                sock.settimeout(1.5)
+                if not reader.control or sock.gettimeout() != REPLY_TIMEOUT:
+                    sock.settimeout(REPLY_TIMEOUT)
                 if trace:
                     # Local timestamps only. No user- or client-supplied
                     # timing data participates in authorization or expiry.

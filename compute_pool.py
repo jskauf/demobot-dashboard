@@ -1,6 +1,37 @@
 """Give control and sensor I/O room to run on a multicore Linux host."""
 import os
 import sys
+from pathlib import Path
+
+
+def isolate_route_helpers(pid):
+    """Keep the runner's planner, trace and runtime helpers off the last CPU.
+
+    Called after worker startup for our own live Node child. Change neither
+    the main control thread nor any thread outside this process.
+    """
+    if sys.platform != 'linux' or type(pid) is not int or pid < 1:
+        return 0
+    changed = 0
+    try:
+        allowed = os.sched_getaffinity(pid)
+        if len(allowed) < 4:
+            return 0
+        reserved = max(allowed)
+        for task in (Path('/proc') / str(pid) / 'task').iterdir():
+            tid = int(task.name)
+            if tid == pid:
+                continue
+            try:
+                cpus = os.sched_getaffinity(tid)
+                if reserved in cpus and len(cpus) >= 4 and task.is_dir():
+                    os.sched_setaffinity(tid, cpus - {reserved})
+                    changed += 1
+            except OSError:
+                continue  # A short-lived worker may already have exited.
+    except (AttributeError, OSError, ValueError):
+        pass
+    return changed
 
 
 def limit_background():

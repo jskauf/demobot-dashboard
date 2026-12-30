@@ -128,7 +128,7 @@ def invalidate_decision(source='reset'):
         slot.invalidate(source, refresh=active and source != 'reset')
 
 
-def record(key, value, *, odom_gap=()):
+def record(key, value, *, odom_gap=(), pose_writer=None):
     global sequence, sensor_revision, prepared_points
     # Published sweeps are immutable. Pre-encode each sweep once, outside
     # the sample lock. The live anchor, safety state and ages stay uncached.
@@ -147,6 +147,8 @@ def record(key, value, *, odom_gap=()):
               and not routes.state.get('voiceMove') and not map_reset['pending']):
             routes.decision_slot.publish_sonar(samples, channels, key, (sequence+1, stamp, value),
                                                map_reset['ticket'])
+        elif key == 'map_pose' and pose_writer is not None and pose_writer is routes.decision_slot:
+            pose_writer.invalidate('map_pose', refresh=True, inline=True)
         elif key in ('map', 'map_pose', 'trajectory', 'drive_status', 'ros', 'lidar') or key.startswith('ultrasonic_'):
             invalidate_decision(key)
         sequence += 1
@@ -1731,6 +1733,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def receive_mapping(self, data, pose):
         global floor_edits
+        pose_writer = None
         received = round(time.time() * 1000)
         completed = data.get('reset_done')
         info = {'pose': pose, 'wheels_online': bool(data['wheels_online']), 'pose_received_ms': received}
@@ -1785,9 +1788,13 @@ class Handler(BaseHTTPRequestHandler):
                 info.update(home=home, home_ticket=current_ticket)
                 gap = missed_odometry(data.get('missed_odometry'), previous.get('odom_stamp_ms'),
                                       info['odom_stamp_ms']) if previous.get('home_ticket') == current_ticket else ()
-                record('map_pose', info, odom_gap=gap)
+                if routes.proc is not None and not routes.cancelled and not routes.state.get('voiceMove'):
+                    pose_writer = routes.decision_slot
+                record('map_pose', info, odom_gap=gap, pose_writer=pose_writer)
             reply = {'reset': pending, 'ticket': current_ticket, 'has_trajectory': 'trajectory' in samples,
                      'has_map': 'map' in samples, 'trajectory_viewer': time.monotonic() < trajectory_until}
+        if pose_writer is not None:
+            pose_writer.publish_pose(sys.modules[__name__])
         if reset_succeeded:
             map_library.reset_done()
         reply['map_operation'] = map_library.bridge(data.get('map_operation_result'), data.get('map_bridge_instance'))

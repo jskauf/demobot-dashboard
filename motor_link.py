@@ -1,11 +1,52 @@
 """Pi-only motor transport. Do not retry writes after an ambiguous response."""
 import json
+import select
 from pathlib import Path
 import socket
 import threading
 import time
 
 ADDRESS = Path.home() / 'botdrive' / '.onboard' / 'motor.sock'
+
+
+def exchange(conn, payload, end):
+    """One local request. Avoid per-tick descriptor mode changes.
+
+    Only wait on backpressure. A partial send continues from its exact
+    offset. Never reconnect or reissue a command on a missing reply.
+    """
+    sent = 0
+    packet = bytearray()
+    while True:
+        left = end - time.monotonic_ns()
+        if left <= 0:
+            raise TimeoutError('Motor response overdue')
+        writing = sent < len(payload)
+        try:
+            if writing:
+                n = conn.send(payload[sent:])
+                if not n:
+                    raise OSError('Motor connection closed')
+                sent += n
+                continue
+            part = conn.recv(8192)
+        except BlockingIOError:
+            wait = (end - time.monotonic_ns()) / 1e9
+            if wait <= 0:
+                raise TimeoutError('Motor response overdue')
+            poller = select.poll()
+            poller.register(conn, select.POLLOUT if writing else select.POLLIN)
+            poller.poll(max(1, int(wait * 1000)))
+            continue
+        if not part or len(packet)+len(part)>32768:
+            raise OSError('Invalid motor response')
+        packet.extend(part)
+        if b'\n' in part:
+            if time.monotonic_ns() >= end:
+                raise TimeoutError('Motor response overdue')
+            if not packet.endswith(b'\n') or packet.count(b'\n') != 1:
+                raise OSError('Unexpected motor reply boundary')
+            return packet
 
 class MotorLink(threading.local):
     def __init__(self, address=ADDRESS):
@@ -31,19 +72,9 @@ class MotorLink(threading.local):
                 self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 self.connection.settimeout(.3)
                 self.connection.connect(self.address)
-            self.connection.settimeout(.3)
+                self.connection.setblocking(False)
             sent = time.monotonic_ns()
-            self.connection.sendall(payload)
-            packet = bytearray()
-            while not packet.endswith(b'\n'):
-                left = end - time.monotonic_ns()
-                if left <= 0:
-                    raise TimeoutError('Motor response overdue')
-                self.connection.settimeout(left / 1e9)
-                part = self.connection.recv(8192)
-                if not part or len(packet)+len(part) > 32768:
-                    raise OSError('Invalid motor response')
-                packet.extend(part)
+            packet = exchange(self.connection, payload, end)
             replied = time.monotonic_ns()
             response = json.loads(packet)
             code, body = response['code'], response['body']

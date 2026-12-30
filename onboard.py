@@ -5,7 +5,7 @@ import json
 import math
 import time
 from types import SimpleNamespace
-from control_bus import mark_ack
+from control_bus import mark_ack, profile
 
 def result(code, body, kind='application/json', headers=None):
     if not isinstance(body, bytes):
@@ -37,6 +37,8 @@ def snapshot_reply(d, cached):
     if not hasattr(d, 'prepared_points'):
         return result(200,route_snapshot(d.telemetry(),cached))
     packet = route_snapshot(d.telemetry(decision=True),cached)
+    if profile.builder is not None and cached is None:
+        return result(200, profile.builder.encode(packet, d.prepared_points))
     return _telemetry_reply(packet, d.prepared_points)
 
 

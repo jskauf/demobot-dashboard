@@ -33,7 +33,7 @@ function record(data, state, meta, seq, dropped, stamp) {
     ...numbers(meta, 'schedulerDueUs schedulerStartUs previousWorkUs skippedSlots'),
     ...numbers(meta, 'snapshotSampleLockUs commandSampleLockUs snapshotFirstUs snapshotHandlerCpuUs snapshotPriorWriteUs commandFirstUs commandHandlerCpuUs commandPriorWriteUs'),
     ...numbers(meta, 'slotBuilding slotWaiting slotPublishedDuringRead snapshotDispatchedUs commandUnlockedUs commandDispatchedUs commandPostAckCpuUs commandVoluntary commandInvoluntary'),
-    ...numbers(data?.load, 'slotBuilds slotPublished slotRenewals slotSuperseded slotDriveWrites slotSonarWrites slotErrors slotDelayUs slotBuildUs'),
+    ...numbers(data?.load, 'slotBuilds slotPublished slotRenewals slotSuperseded slotDriveWrites slotSonarWrites slotPoseWrites slotScanReuses slotErrors slotDelayUs slotBuildUs'),
     ...numbers(meta, 'motorSendUs motorReadyUs motorReplyUs motorDecodedUs driveTicks driveSkippedSlots'),
     ...numbers(data?.load, 'cpuBusyPct cpuPeakCorePct cpuSupervisorPct cpuSampleMs cpuWindowMs channelTid channelRunqueueUs'),
     ...numbers(meta, 'tickStartUs previousTraceUs previousPublishUs previousEndUs gridRequestedId gridRequestedUs gridAcceptedUs planGridId planRequestedUs planAcceptedUs'),

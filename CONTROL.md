@@ -194,3 +194,30 @@ The SLAM launcher defaults to a single OpenMP thread and passive waiting. It res
 On Linux with at least four eligible CPUs, the route runner's main thread and its dedicated supervisor channel use the CPU excluded from the bulk workers. The runner is adjusted after its planner has started. Both control threads stay under normal scheduling. Compare the interval counters and the motor history independently. A late planner decision does not imply a missed motor output slot.
 
 While armed, the drive service schedules the battery voltage read halfway between the 2 Hz fault reads. A missed battery window waits for the next available feedback slot and never delays the next fault poll. While disarmed and when confirming Stop the driver still polls both together. The public drive status reports last_feedback_overrun after a feedback overrun. Its microsecond fields include time waiting for CPU as well as time on the CAN bus.
+
+### Waypoint timing and pose publication
+
+On a four-core Linux host the waypoint runner limits its existing helper threads
+to the background CPU set after launch. Its main thread and the supervisor's
+private request channel retain the control pair. Other processes and the Stop
+channel retain their allowed CPU masks. There is no real-time policy change.
+
+The mapping handler invalidates the shared decision before recording each pose.
+After releasing the sample lock it tries to publish that pose immediately. A
+busy writer triggers the normal worker instead. A single generation check
+covers the current sensor sample, scan midpoint anchor, clearance proof and
+pose. Only encoded immutable sweep and floor fragments can repeat. The reader
+still requires a verified snapshot under 25 ms old and can request a fresh one
+over the local socket. The trace reports slotPoseWrites and slotScanReuses.
+
+The private control connection retains its bounded reply timeout between
+messages. The motor client waits for readiness only when its nonblocking socket
+would block. The same 300 ms exchange deadline covers partial transfers.
+Every command still requires one complete acknowledgement before another
+command. A failed transfer closes the connection without replay.
+
+Compare adjacent tickStartUs values and attribute each interval to the earlier
+row. Compare sharedMiss, sharedSnapshot, commandResumeUs minus commandEnqueuedUs,
+and motorDecodedUs minus motorSendUs. Match the interval with the CPU window
+ending at cpuSampleMs. Consecutive channelRunqueueUs differences are meaningful
+only within the same channelTid. Compare the motor slot counter separately.

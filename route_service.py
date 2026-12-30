@@ -15,7 +15,7 @@ import time
 import zlib
 
 from home_scan import compare_home
-from compute_pool import prefer_control_core, shorten_control_slice
+from compute_pool import isolate_route_helpers, prefer_control_core, shorten_control_slice
 
 
 # Only publish route measurements. The worker also receives a private drive lease and PIN.
@@ -341,8 +341,8 @@ class RouteService:
                 if first_report and self.control_path and data['running']:
                     first_report = False
                     if proc is self.proc and not self.cancelled and proc.poll() is None:
-                        # Let the sender and receiver run concurrently. Only
-                        # change this already-started child main thread.
+                        if not self.state.get('voiceMove'):
+                            isolate_route_helpers(proc.pid)
                         prefer_control_core(proc.pid)
                         shorten_control_slice(proc.pid)
                 with self.lock:
