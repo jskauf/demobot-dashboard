@@ -2070,7 +2070,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         if (bracket(rays,angle,Math.min(1.25,Math.atan(.02/(d+pad))*180/Math.PI))) return true;
         if (sweeps.length<5 || !(sweeps[0].stamp>hitStamp)) return false;
         const offsets=[];
-        let crossed=0;
+        let crossed=0, edgeGap=false;
         const cellPad=memoryCell/Math.SQRT2+.025;
         for (const s of sweeps) {
           const x=dx+origin[0]-s.origin[0], y=dy+origin[1]-s.origin[1];
@@ -2082,6 +2082,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
           const pointRange=distance(point,s.origin);
           let nearest=Infinity;
           const span=Math.asin(margin/range)*180/Math.PI;
+          const spacing=Math.min(5,180/Math.PI*Math.atan(memoryCell/range));
           let i=0;
           while (i+1<s.rays.length && s.rays[i+1][0]<bearing-span) i++;
           if (!s.rays.length || s.rays[i][0]>bearing-span) return false;
@@ -2091,18 +2092,35 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
             nearest=Math.min(nearest,pointRange*Math.abs(Math.sin((a-exact)*Math.PI/180)));
             offsets.push(range*Math.sin((a-bearing)*Math.PI/180));
             if (a>=bearing+span) break;
-            if (!s.rays[i+1] || s.rays[i+1][0]-a>Math.min(5,180/Math.PI*Math.atan(memoryCell/range)))
-              return false;
+            if (!s.rays[i+1]) return false;
+            const next=s.rays[i+1][0];
+            if (next-a>spacing) {
+              // A space between distant returns at the outer edge of the
+              // fan need not invalidate five direct views through a hit.
+              // Keep the original rule for close, inflated or masked hits.
+              const start=(a+360)%360;
+              if (!moving || point[2] || pointRange<=.70+margin || next-a>2*spacing ||
+                  (a<=exact && exact<=next) ||
+                  Math.min(Math.abs(a-exact),Math.abs(next-exact))*Math.PI/180*pointRange<memoryCell/2 ||
+                  laser.wheel_masks_deg.some(([lo,hi])=>
+                    (start>=lo && start<=hi) || (lo-start+360)%360<=next-a)) return false;
+              edgeGap=true;
+            }
           }
           if (nearest<=.01) crossed++;
         }
-        // The complete fan above must be unobstructed on every sweep.
-        // Require either repeated passes through the actual hit (1 cm)
-        // or dense coverage across the entire cell. Each is ONE vote.
-        if (crossed>=4) return true;
+        // With an edge gap, require a direct pass within 1 cm on every
+        // sweep AND dense coverage of the central cell and outer margin.
+        // This whole window is still just one of three clearance votes.
+        if (edgeGap && crossed!==sweeps.length) return false;
+        if (!edgeGap && crossed>=4) return true;
         offsets.sort((a,b)=>a-b);
-        for(let i=1;i<offsets.length;i++)
-          if (offsets[i-1]<cellPad && offsets[i]>-cellPad && offsets[i]-offsets[i-1]>memoryCell/4) return false;
+        const inner=edgeGap ? memoryCell/2 : cellPad;
+        for(let i=1;i<offsets.length;i++) {
+          const lo=offsets[i-1], hi=offsets[i];
+          if (lo<inner && hi>-inner && hi-lo>memoryCell/4) return false;
+          if (edgeGap && Math.min(cellPad,hi)-Math.max(-cellPad,lo)>memoryCell/2) return false;
+        }
         return true;
       }
       if (bracket(rays,angle,1.25)) return true;
@@ -2197,9 +2215,29 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       footprint: axial?.sign===-1 ? layout.footprint.map(([x,y])=>[-x,y]) : layout.footprint,
     });
   }
+  // Compare the approach and middle of an alternate in map coordinates.
+  // Grid revisions can split or merge segments without changing the corridor.
+  // These samples are only for comparison, never targets for steering.
+  function detourSample(leg, length, partial) {
+    function pointAt(remaining) {
+      let a=pose;
+      for (const b of leg) {
+        const d=distance(a,b);
+        if (d>0 && d>=remaining)
+          return [a[0]+(b[0]-a[0])*remaining/d,a[1]+(b[1]-a[1])*remaining/d];
+        remaining-=d;
+        a=b;
+      }
+      return a.slice(0,2);
+    }
+    return {length,partial:!!partial,approach:pointAt(.75),middle:pointAt(length/2)};
+  }
+  function sameDetour(a,b) {
+    return a && a.partial===b.partial && Math.abs(a.length-b.length)<=Math.max(.5,.10*a.length) &&
+      distance(a.approach,b.approach)<.45 && distance(a.middle,b.middle)<1;
+  }
   // A newly obstructed aisle can turn one replan into an entire lap of
   // the floor. Brake first and keep asking for the original waypoint.
-  // Keep only a cost reference, never a prior path or motion permission.
   function reviewDetour(data) {
     if (directOnly || voiceMove) return;
     if (routeCost?.goal!==nextGoal) routeCost=crossing=null;
@@ -2210,15 +2248,21 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return;
     }
     if (!leg?.length || data.error) {
-      if (crossing) crossing.votes=0;
+      if (crossing) {crossing.votes=0;crossing.choice=null;}
       return;
     }
     let length=0, a=pose;
     for (const b of leg) {length+=distance(a,b);a=b;}
     const tick=now();
-    if (!crossing && routeCost && tick-routeCost.at<1500 && !data.partial &&
-        length-routeCost.length>Math.max(1,.2*routeCost.length)) {
-      crossing={at:tick,original:routeCost.length,votes:0,scan:requestedScan};
+    // Retain the short-route reference through a brief period of no path
+    // while stopped. Never count a side switch as more evidence for a detour.
+    const committed=routeCost?.choice && distance(pose,routeCost.origin)<.5;
+    const original=committed ? routeCost.original : routeCost?.length;
+    const recent=routeCost && (tick-routeCost.at<1500 || distance(pose,routeCost.origin)<.5);
+    if (!crossing && recent && length-original>Math.max(1,.2*original)) {
+      const choice=detourSample(leg,length,data.partial);
+      if (committed && sameDetour(routeCost.choice,choice)) return;
+      crossing={at:tick,original,votes:0,scan:requestedScan,choice};
       return;
     }
     if (crossing) {
@@ -2228,15 +2272,22 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         sensorData.mapping?.id===mapId && !sensingIssue() && !frameHold && !holdReason;
       if (!fresh) {h.votes=0;return;}
       const restored=!data.partial && length-h.original<=Math.max(.5,.10*h.original);
-      h.votes=restored===h.restored && s.stamp-h.scan.stamp<.6 ? h.votes+1 : 1;
+      const choice=restored ? null : detourSample(leg,length,data.partial);
+      const consistent=s.stamp-h.scan.stamp<.6 && (restored ? h.restored : sameDetour(h.choice,choice));
+      if (!consistent) {h.at=planningAt;h.choice=choice;}
+      h.votes=consistent ? h.votes+1 : 1;
       h.restored=restored;
       h.scan=s;
       // A persistent blockage may use a freshly checked alternate. The
       // timer alone cannot release the brake or authorize a cached route.
       if (h.votes<2 || (!restored && planningAt-h.at<3500)) return;
       crossing=null;
+      if (!restored) {
+        routeCost={goal:nextGoal,length,at:tick,origin:pose.slice(),original:h.original,choice};
+        return;
+      }
     }
-    if (!data.partial) routeCost={goal:nextGoal,length,at:tick};
+    if (!data.partial) routeCost={goal:nextGoal,length,at:tick,origin:pose.slice()};
   }
   function acceptPlan(data) {
     if (!running || data.generation !== generation || data.mapId !== mapId) return;
@@ -2264,6 +2315,19 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return;
     }
     reviewDetour(data);
+    if (crossing) {
+      // A proposed diversion must never become a displayed or executable
+      // route. Retire the previous leg as well. Preserve the planning cadence
+      // and acknowledge a fresh grid review for frame recovery while stopped.
+      legs=[];
+      partial=null;
+      passage=constrained=straightLeg=correction=exitOnly=false;
+      pivotOrigin=pivotWait=bendGoal=null;
+      plannedBlocker=data.blocker ?? null;
+      plannedAt=planningAt;
+      planMessage='Holding · checking for a crossing';
+      return false;
+    }
     passage=data.passage===true && !directOnly && !voiceMove;
     passageEntry=data.passageEntry ?? -1;
     constrained=passage && data.constrained===true;

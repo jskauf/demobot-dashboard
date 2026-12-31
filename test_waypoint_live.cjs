@@ -49,10 +49,10 @@ function crossingFixture() {
       lidar:{stamp:(t-50)/1000,id,period:.1,timed:registered,scan_odom:pose,scan_ticket:1,points}},layout);
     c.setGridId(gridId,grid);
   }
-  function plan(leg) {
+  function plan(leg,options={}) {
     if (!request) return;
     c.acceptPlan({generation:request.generation,mapId:request.mapId,legs:[leg],
-      straight:[leg.length===1],pivotOrigin:[0,0]});
+      straight:[leg.length===1],pivotOrigin:[0,0],...options});
     request=null;
   }
   tick();
@@ -68,13 +68,16 @@ test('a crossing brakes before a big diversion and needs two fresh short plans t
   for (let i=0;i<10;i++) {
     tick({revision:i===4,points:fan(1.7)});
     plan(long);
+    assert.deepEqual(c.status().legs,[],'do not publish a provisional diversion');
     assert.deepEqual(c.command(),[0,0]);
   }
   assert.match(c.status().reason,/crossing/);
   tick({revision:true});plan([goal]);
   assert.deepEqual(c.command(),[0,0]);
+  assert.deepEqual(c.status().legs,[]);
   tick();tick();plan([goal]);
   assert.ok(c.command()[0]>0);
+  assert.deepEqual(c.status().legs,[[goal]]);
   assert.deepEqual(c.status().goals,[goal]);
 });
 
@@ -86,7 +89,64 @@ test('a sustained blockage permits a checked detour then switches back to a fres
   }
   tick();tick({points:fan(1.7)});plan(long);
   assert.ok(c.command()[1]);
+  assert.deepEqual(c.status().legs,[long]);
   tick();tick();plan([goal]);
+  assert.ok(c.command()[0]>0);
+});
+
+test('opposing diversions cannot accumulate votes or reverse an approved turn',()=>{
+  const {c,goal,long,tick,plan}=crossingFixture();
+  const opposite=[[0,2],[3,2],goal];
+  for(let i=0;i<50;i++) {
+    tick({points:fan(1.7)});plan(i%4===0?long:opposite);
+    assert.deepEqual(c.command(),[0,0]);
+    assert.deepEqual(c.status().legs,[]);
+  }
+  for(let i=0;i<40;i++) {
+    tick({points:fan(1.7)});plan(long);
+    c.command();
+  }
+  assert.deepEqual(c.status().legs,[long]);
+  tick();tick();plan(opposite);
+  assert.deepEqual(c.command(),[0,0]);
+  assert.deepEqual(c.status().legs,[]);
+});
+
+test('a proposed straight exit must not latch exit mode during a crossing',()=>{
+  const {c,goal,tick,plan}=crossingFixture();
+  for(let i=0;i<10;i++) {
+    tick({points:fan(1.7)});
+    plan([[5,0],goal],{straight:[true],pivotOrigin:null});
+    assert.deepEqual(c.command(),[0,0]);
+    assert.deepEqual(c.status().legs,[]);
+    assert.match(c.status().reason,/checking for a crossing/);
+  }
+  tick();tick();plan([goal]);
+  assert.deepEqual(c.command(),[0,0]);
+  tick();tick();plan([goal]);
+  assert.ok(c.command()[0]>0);
+});
+
+test('the short reference survives a temporary loss of all paths while parked',()=>{
+  const {c,long,tick,plan}=crossingFixture();
+  for(let i=0;i<20;i++) {
+    tick();plan([],{error:'No path',legs:[]});
+    assert.deepEqual(c.command(),[0,0]);
+  }
+  tick();tick();plan(long);
+  assert.deepEqual(c.status().legs,[]);
+  assert.deepEqual(c.command(),[0,0]);
+});
+
+test('a short-looking partial stop cannot release an unconfirmed diversion',()=>{
+  const {c,goal,long,tick,plan}=crossingFixture();
+  tick();plan(long);assert.deepEqual(c.command(),[0,0]);
+  for(let i=0;i<6;i++) {
+    tick();plan([[2.5,0]],{partial:{offset:.5}});
+    assert.deepEqual(c.command(),[0,0]);
+    assert.deepEqual(c.status().legs,[]);
+  }
+  for(let i=0;i<4;i++) {tick();plan([goal]);}
   assert.ok(c.command()[0]>0);
 });
 
@@ -112,6 +172,27 @@ test('moving clearance needs matched odometry, clear independent rays and no int
       if (i<3) assert.ok(c.nearbyReturns().length,kind);
     }
     assert.equal(c.nearbyReturns().length===0,kind==='clear',kind);
+  }
+});
+
+test('a sparse fan edge needs direct evidence through the old point, away from braking range',()=>{
+  for (const kind of ['clear','near','unseen','invalid','no odometry','blocked','wide','blind center']) {
+    const {c,tick}=crossingFixture();
+    const range=kind==='near' ? .60 : .909;
+    tick({points:fan(range)});
+    const remembered=()=>c.occupancy().remembered.some(p=>Math.abs(p[0]-range-layout.lidar.x)<.005);
+    assert.ok(remembered());
+    for(let i=1;i<=8;i++) {
+      // Leave a sampling gap only at the outside of the safety margin.
+      const points=fan().filter(([a])=>!(a>3 && a<(kind==='wide'?15:9)) &&
+        !(kind==='blind center' && a===0));
+      if (kind==='invalid') points.find(p=>p[0]===0)[2]=0;
+      if (kind==='blocked') points.find(p=>p[0]===0)[1]=.5;
+      tick({x:i*.002,rpm:4,registered:kind!=='no odometry',
+        points:kind==='unseen'?fan(3,100):points});
+      if(i<7)assert.ok(remembered(),kind);
+    }
+    assert.equal(remembered(),kind!=='clear',kind);
   }
 });
 
