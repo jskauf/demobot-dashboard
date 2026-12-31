@@ -42,16 +42,19 @@ function dashboard() {
 const pack = {state:'normal', profile:'8S LiFePO₄', volts:25.78, trend_v_min:-.13,
   auto_return:true, return_v:24.75, warn_v:25.1, critical_v:23.5, message:'Monitoring'};
 
-test('reports the server profile, measured volts and trend without inferring charge', () => {
+test('header estimates charge and the details keep measured volts and trend', () => {
   const {nodes:n,tick} = dashboard();
   tick(pack);
-  assert.equal(n.battery.textContent, '25.78 V');
+  assert.equal(n.battery.textContent, '25.8 V · ≈30%');
+  assert.equal(n.batteryVolts.textContent, '25.78 V');
+  assert.match(n.battery.title, /Estimated/);
   assert.equal(n.batteryTrend.textContent, '-0.13 V/min');
   assert.equal(n.batteryProfile.textContent, pack.profile);
   assert.equal(n.batteryLimits.textContent, 'Low 25.1 V · Reserve 24.75 V · Critical 23.5 V');
   assert.equal(n.batteryReturn.textContent, 'Slow waypoints only');
   assert.equal(n.batteryAlert.hidden, true);
   tick({...pack, profile:null, auto_return:false, trend_v_min:null});
+  assert.equal(n.battery.textContent, '25.8 V');
   assert.equal(n.batteryReturn.textContent, 'Off');
   assert.equal(n.batteryTrend.textContent, '—');
   assert.match(n.batteryLimits.textContent, /Provisional/);
@@ -67,7 +70,7 @@ test('alert, return and lock follow onboard policy, preserving Stop and ignoring
   assert.equal(n.batteryWarning.textContent, 'Low battery · Returning home');
   tick({...pack, state:'critical', volts:22.13, locked:true, returning:true});
   raw();
-  assert.equal(n.battery.textContent, '22.13 V');
+  assert.equal(n.battery.textContent, '22.1 V · ≈5%');
   assert.equal(n.batteryAlert.dataset.state, 'fault');
   assert.match(n.batteryWarning.textContent, /Critical battery/);
   assert.equal(n.arm.disabled, true);
@@ -80,7 +83,7 @@ test('alert, return and lock follow onboard policy, preserving Stop and ignoring
 test('lost stream, stale CAN voltage and missing policy cannot masquerade as live voltage or a live return', () => {
   const {nodes:n,tick,wait,raw} = dashboard();
   tick();
-  assert.equal(n.battery.textContent, '27.00 V');
+  assert.equal(n.battery.textContent, '27.0 V · ≈95%');
   assert.equal(n.batteryState.textContent, 'Voltage only');
   tick({...pack, state:'reserve', returning:true, locked:true});
   wait(1900);
@@ -98,5 +101,21 @@ test('lost stream, stale CAN voltage and missing policy cannot masquerade as liv
   tick();
   assert.equal(n.battery.textContent, '— V');
   tick(pack);
-  assert.equal(n.battery.textContent, '25.78 V');
+  assert.equal(n.battery.textContent, '25.8 V · ≈30%');
+});
+
+test('8S charge curve, upper clamp, invalid inputs, deadband and recovery', () => {
+  const {nodes:n,tick} = dashboard();
+  const read = volts => {tick({...pack,volts}); return n.battery.textContent;};
+  for (const [volts, pct] of [[28.72,100],[27.2,100],[26.64,90],[26.4,80],[26,50],
+                              [25.6,20],[25.4,20],[24,10],[19.72,0]]) {
+    assert.ok(read(volts).endsWith('≈'+pct+'%'));
+  }
+  assert.equal(read(null),'— V');
+  for (const bad of [NaN,0,31]) assert.ok(!read(bad).includes('%'));
+  assert.match(read(26), /≈50%/);
+  assert.match(read(26.04), /≈50%/);
+  assert.match(read(26.05), /≈55%/);
+  assert.match(read(26.03), /≈55%/);
+  assert.match(read(26.01), /≈50%/);
 });

@@ -227,7 +227,15 @@ only within the same channelTid. Compare the motor slot counter separately.
 Tap the voltage in the header for battery details above Wi-Fi health. The
 motor controller reports loaded voltage at 2 Hz. A 30-second trend becomes
 available after ten seconds. The dashboard shows delayed readings separately.
-Voltage alone cannot establish charge percentage or available driving time.
+The header shows an approximate percentage in five-point steps using an
+[8S LiFePO₄ resting voltage table](https://energy.ecoflow.com/au/blog/lithium-battery-voltage-chart).
+Charging can raise that estimate and motor load can lower it. The voltage
+reading cannot establish exact charge or remaining driving time. The estimate
+is display-only and never controls movement.
+
+The prototype wiring diagram specifies the [BatterySpace CU-J894-V1](https://www.batteryspace.com/custom-lfp-26650-battery-pack-25-6v-6-6ah-169wh-16a-rate-15-8.aspx)
+(8S2P LiFePO₄, 25.6 V nominal, 6.6 Ah, 29.2 V maximum charge). The controller
+reports bus voltage and cannot detect a substituted pack.
 
 Use the 8S LiFePO₄ motor policy in botbox-pi, documented in
 `botdrive/OUTPUTS.md`. The defaults are initial operating thresholds for

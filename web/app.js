@@ -507,6 +507,41 @@ let batteryReport = null;
 let batteryRendered = '';
 let lastBatteryReading = '';
 
+// Voltage-only estimate for the specified 8S LiFePO4 pack (see CONTROL.md).
+// EcoFlow's 24 V resting curve, not a BMS measurement or a drive input.
+// https://energy.ecoflow.com/au/blog/lithium-battery-voltage-chart
+const chargeCurve = [[20,0], [24,10], [25.6,20], [25.76,30], [26,50],
+                     [26.24,70], [26.4,80], [26.64,90], [27.2,100]];
+let lastCharge = null;
+function estimateCharge(volts) {
+  if (!Number.isFinite(volts) || volts <= 0 || volts > 29.5) return null;
+  if (volts <= chargeCurve[0][0]) return 0;
+  for (let i = 1; i < chargeCurve.length; ++i) {
+    const [v1, p1] = chargeCurve[i];
+    if (volts <= v1) {
+      const [v0, p0] = chargeCurve[i-1];
+      return p0 + (volts-v0) * (p1-p0) / (v1-v0);
+    }
+  }
+  return 100;
+}
+
+function showChargeBadge(volts, knownPack = true) {
+  const pct = knownPack ? estimateCharge(volts) : null;
+  // Five-point steps and a small deadband keep sag from flickering at boundaries.
+  if (pct === null) lastCharge = null;
+  else if (lastCharge === null || Math.abs(lastCharge-pct) >= 3.5)
+    lastCharge = 5 * Math.round(pct / 5);
+  const label = Number.isFinite(volts) ? volts.toFixed(1) + ' V' : '— V';
+  const badge = element('battery');
+  const text = lastCharge === null ? label : label + ' · ≈' + lastCharge + '%';
+  if (badge.textContent !== text) {
+    badge.textContent = text;
+    badge.title = lastCharge === null ? 'Charge estimate unavailable' :
+      'Estimated from 8S LiFePO₄ voltage. Charging can read high and driving can read low.';
+  }
+}
+
 // Only public telemetry carries the onboard policy. A command acknowledgement
 // can contain raw volts but must never clear a warning or a drive lock.
 function showBattery(data, delayed = false) {
@@ -519,7 +554,7 @@ function showBattery(data, delayed = false) {
   }
   const b = batteryReport || {};
   const legacy = !batteryReport && data?.drive?.online && Number.isFinite(data.drive.volts);
-  const stale = delayed || (batteryReport && !data?.battery) || b.state === 'stale';
+  const stale = delayed || (batteryReport && !data?.battery) || b.state === 'stale' || data?.drive?.online === false;
   const state = stale ? 'stale' : legacy ? 'legacy' : b.state || 'unknown';
   const volts = stale ? null : legacy ? data.drive.volts : b.volts;
   const value = Number.isFinite(volts) ? volts.toFixed(2) + ' V' : '— V';
@@ -538,7 +573,7 @@ function showBattery(data, delayed = false) {
   const warn = stale || returning || batteryLocked || ['low', 'reserve', 'critical'].includes(state);
   const tone = state === 'critical' || (batteryLocked && !returning && !stale) ? 'fault'
     : !warn && state === 'normal' ? 'live' : 'waiting';
-  display('battery', value);
+  showChargeBadge(volts, legacy || (b.profile === '8S LiFePO₄' && state !== 'unknown'));
   element('batteryLink').dataset.state = tone;
   display('batteryVolts', value);
   display('batteryTrend', trend);
