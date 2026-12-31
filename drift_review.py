@@ -101,6 +101,15 @@ class GlobalVotes:
         return result
 
 
+def residual_conflict(result):
+    """A partial correction can reduce the median miss without restoring wall agreement."""
+    support, median = result.get('support'), result.get('median')
+    return (result['state'] == 'uncertain' and (result.get('known') or 0) >= 60
+            and (result.get('sectors') or 0) >= 3
+            and support is not None and 0 <= support < .45
+            and median is not None and .12 < median < math.inf)
+
+
 class DriftReview:
     """Single-owner fast path. A new epoch invalidates any in-flight search."""
     def __init__(self):
@@ -140,7 +149,12 @@ class DriftReview:
         self.last = frame
         result = wall_check(grid, frame.scan, frame.geometry, frame.pose)
         state = result['state']
-        self.recent.append((frame.stamp, state))
+        # Only a full sequence of strict disagreements may latch drift.
+        # A partial SLAM correction may improve the median to 12–15 cm
+        # while most rays still miss. Keep verifying against the saved
+        # floor in that case without reclassifying the reported scan.
+        evidence = 'residual' if self.drift and residual_conflict(result) else state
+        self.recent.append((frame.stamp, evidence))
         bad = [ts for ts, status in self.recent if status == 'disagree']
         if len(bad) >= 4 and .26 <= bad[-1] - bad[0] <= 2.:
             self.drift = True
@@ -149,16 +163,21 @@ class DriftReview:
             self.drift = False
         result.update(drift=self.drift, confirmed=False, stamp=frame.stamp,
                       scan_id=frame.scan['id'], pose=frame.pose, odom=frame.odom)
-        if not self.drift or state != 'disagree' or len(bad) < 4:
+        if not self._can_review():
             self.cancel_search()
         elif self.candidate:
             self.verify(grid, frame, result)
         return result
 
+    def _can_review(self):
+        conflict = ('disagree', 'residual')
+        if not self.drift or not self.recent or self.recent[-1][1] not in conflict:
+            return False
+        bad = [ts for ts, state in self.recent if state in conflict]
+        return len(bad) >= 4 and .26 <= bad[-1] - bad[0] <= 2.
+
     def searching(self):
-        return (self.drift and not self.candidate and self.recent
-                and self.recent[-1][1] == 'disagree'
-                and sum(state == 'disagree' for _, state in self.recent) >= 4)
+        return not self.candidate and self._can_review()
 
     def verify(self, grid, frame, result):
         """Reproject a frozen hypothesis. Never refine it on held-out scans."""

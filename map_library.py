@@ -951,14 +951,26 @@ class MapLibrary:
         best_streak = best_support = 0
         anchor_streak = 0
         seen = set()
-        deadline = time.monotonic() + 10
+        # A load acknowledgement precedes the first optimized transform.
+        # Large graphs can still publish the old frame during that solve.
+        # Wait once for a synchronized view near the requested pose, then
+        # start the verification window. Never renew it on a later gap.
+        reported = None
+        awaiting_frame = True
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             tile, pose, scan, geometry = self.fresh_scan(last, last_ms)
+            now = time.monotonic()
+            if now >= deadline:
+                break
             last, last_ms = scan['id'], scan['stamp']*1000
             if last in seen or self.instance != instance:
                 raise AlignmentInvalidated('Mapping restarted or LiDAR frame repeated')
             seen.add(last)
             reported = pose.get('pose')
+            if (before is not None and pose.get('wheels_online') and
+                    not nearby(before, pose.get('odom_pose'), .03, .04)):
+                raise AlignmentInvalidated('Robot moved during map restoration')
             times = [pose.get(k) or 0 for k in ('pose_stamp_ms', 'pose_received_ms', 'map_odom_stamp_ms', 'odom_stamp_ms')]
             if (not tile or not pose.get('wheels_online') or min(times) <= after or
                     any(abs(last_ms-t)>750 for t in times) or not nearby(candidate, reported, .35, .35)):
@@ -968,8 +980,9 @@ class MapLibrary:
                 high_res.clear()
                 anchor_streak = 0
                 continue
-            if before is not None and not nearby(before, pose.get('odom_pose'), .03, .04):
-                raise AlignmentInvalidated('Robot moved during map restoration')
+            if awaiting_frame:
+                awaiting_frame = False
+                deadline = now + 10
             if consensus:
                 # Verify the actual ROS result and the frozen candidate with
                 # six additional consecutive raw scans from after graph load.
@@ -1097,6 +1110,8 @@ class MapLibrary:
                 supported.clear()
         print('Restored pose timeout, globals', global_checks, 'best dense', best_streak,
               'best paired', best_support, 'reported', reported, 'candidate', candidate, flush=True)
+        if awaiting_frame:
+            raise RuntimeError('Timed out waiting for the restored map and position')
         if consensus and anchor_streak >= 6 and nearby(candidate, reported, .10, .08):
             raise FloorRestoreMismatch('Saved walls agree but the restored position is unverified')
         raise RuntimeError('Restored pose could not be verified with fresh LiDAR and map transforms')

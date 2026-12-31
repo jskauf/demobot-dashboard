@@ -96,6 +96,60 @@ class Detector(unittest.TestCase):
         self.assertGreaterEqual(r['known'], 60)
         self.assertEqual(r['state'], 'unknown')
 
+    def test_partial_correction_preserves_votes_and_requires_all_six_new_scans(self):
+        for i in range(4):
+            self.d.observe(self.grid, sample(100. + .1*i, i+1))
+        self.assertTrue(self.d.searching())
+        epoch = self.d.epoch
+        votes = GlobalVotes()
+        def walls(grid, scan, geometry, pose):
+            if pose[0] == 0:
+                return dict(state='uncertain', known=109, sectors=5, support=.31, median=.13)
+            return dict(state='agree')
+        def match(grid, scan, geometry, **kw):
+            return dict(status='matched', rays=109, score=.81, margin=.17, pose=[.25, 0., 0.])
+        with patch('drift_review.wall_check', side_effect=walls), patch('drift_review.match_scan', side_effect=match):
+            for i in range(9):
+                frame = sample(100.4 + .1*i, i+5)
+                result = self.d.observe(self.grid, frame)
+                self.assertEqual(result['state'], 'uncertain')
+                self.assertEqual(result['confirmed'], i == 8)
+                if i < 8:
+                    self.assertIs(self.d.epoch, epoch)
+                    self.assertEqual(self.d.searching(), i < 3)
+                    if self.d.searching():
+                        self.d.candidate = votes.add(self.grid, frame)
+        self.assertEqual(result['proposal'], [.25, 0., 0.])
+        self.assertEqual(result['heldout'], .81)
+
+    def test_uncertain_alone_never_latches_and_sparse_or_improving_views_break_votes(self):
+        weak = dict(state='uncertain', known=109, sectors=5, support=.31, median=.13)
+        with patch('drift_review.wall_check', side_effect=lambda *a: dict(weak)):
+            for i in range(12):
+                self.assertFalse(self.d.observe(self.grid, sample(100. + .1*i, i+1))['drift'])
+                self.assertFalse(self.d.searching())
+        for fields in [dict(known=59), dict(sectors=2), dict(support=.45), dict(median=.12),
+                       dict(state='unknown'), dict(state='agree')]:
+            with self.subTest(fields=fields):
+                d = DriftReview()
+                for i in range(4):
+                    d.observe(self.grid, sample(100. + .1*i, i+1))
+                self.assertTrue(d.searching())
+                d.candidate = Candidate([1., 0., 0.], [0., 0., 0.], 100., 100.3, 4)
+                with patch('drift_review.wall_check', return_value={**weak, **fields}):
+                    d.observe(self.grid, sample(100.4, 5))
+                self.assertFalse(d.searching())
+                self.assertIsNone(d.candidate)
+
+    def test_drift_latch_does_not_preserve_stale_votes(self):
+        for i in range(4):
+            self.d.observe(self.grid, sample(100. + .1*i, i+1))
+        self.assertTrue(self.d.searching())
+        self.grid['distance'].fill(.13)
+        for i in range(5):
+            self.d.observe(self.grid, sample(102. + .1*i, i+5))
+            self.assertEqual(self.d.searching(), i >= 3)
+
     def test_ambiguous_and_inconsistent_votes(self):
         votes = GlobalVotes()
         with patch('drift_review.match_scan') as fit, patch('drift_review.wall_check', return_value={'state': 'agree'}):

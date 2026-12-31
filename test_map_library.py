@@ -31,6 +31,39 @@ class LibraryTests(unittest.TestCase):
     def open(self):
         return MapLibrary(self.root, threading.RLock(), self.snapshot, self.parked, self.invalidate)
 
+    def delayed_restore(self, frames, match=True):
+        clock = [0.]
+        self.snapshot.return_value = ({}, {'odom_pose':[0,0,0]}, {}, {})
+        rows = iter(enumerate(frames, 1))
+        def observe(*args):
+            i, (elapsed, loaded, travel) = next(rows)
+            clock[0] = elapsed
+            ms = 100000 + round(elapsed * 1000)
+            packet = dict(pose=[2,1,0] if loaded else [0,0,0], wheels_online=True,
+                          odom_pose=[travel,0,0], pose_stamp_ms=ms, pose_received_ms=ms,
+                          map_odom_stamp_ms=ms+300, odom_stamp_ms=ms)
+            return {'tile':1}, packet, dict(id=i, stamp=ms/1000), {}
+        self.library.fresh_scan = observe
+        with patch('map_library.time') as timer, patch('map_matching.match_scan') as fit:
+            timer.time.return_value = 100.
+            timer.monotonic.side_effect = lambda: clock[0]
+            fit.return_value = dict(status='matched' if match else 'insufficient',
+                                    rays=80, score=.8, pose=[2,1,0], margin=.15)
+            self.library.restore(self.root, {}, [2,1,0])
+            return fit.call_count
+
+    def test_first_solve_does_not_consume_post_load_checks(self):
+        self.assertEqual(self.delayed_restore([(9,False,0),(11,False,0),
+                                               (11.64,True,0),(11.8,True,0)]), 3)
+
+    def test_wait_is_bounded_and_motion_still_invalidates(self):
+        with self.assertRaisesRegex(RuntimeError,'Timed out waiting'):
+            self.delayed_restore([(11,False,0),(20.1,True,0)])
+        with self.assertRaisesRegex(NeedsSeed,'moved'):
+            self.delayed_restore([(1,False,.04)])
+        with self.assertRaisesRegex(RuntimeError,'could not be verified'):
+            self.delayed_restore([(1,True,0),(5,False,0),(9,True,0),(11.1,True,0)], False)
+
     def start(self, action, data):
         code, _ = self.library.begin(action, data)
         self.assertEqual(code, 202)

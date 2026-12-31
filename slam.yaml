@@ -31,8 +31,13 @@ slam_toolbox:
     angle_variance_penalty: 0.025
     minimum_angle_penalty: 0.1
     minimum_distance_penalty: 0.25
-    coarse_search_angle_offset: 0.09
+    # Wheel and gyro odometry already include the turn. Limit the residual
+    # scan search to two coarse steps either side of that measured heading.
+    coarse_search_angle_offset: 0.03
     coarse_angle_resolution: 0.015
+    # Karto starts refinement at minus half a coarse step. Divide that
+    # interval evenly so a straight scan can vote for zero yaw correction.
+    fine_search_angle_offset: 0.00375
     do_loop_closing: true
     # Karto includes empty angular bins in its response denominator.
     loop_match_minimum_response_coarse: 0.115

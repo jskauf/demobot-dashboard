@@ -4,7 +4,7 @@ import math
 import threading
 import time
 
-from drift_review import project, fresh_frame
+from drift_review import project, fresh_frame, residual_conflict
 from map_library import nearby, valid_pose
 
 
@@ -45,10 +45,14 @@ class PositionGuard:
                     print('Live localization: checking persistent wall disagreement', key[1], flush=True)
             elif not observation['drift']:
                 self.first_bad = None
+            # Never begin recovery from uncertainty alone. Only continue a
+            # confirmed drift episode observed in this same map session.
+            conflict = observation['state']=='disagree' or (
+                self.first_bad is not None and residual_conflict(observation))
             status = {k: observation.get(k) for k in ('state','drift','support','known','hits','median','rays','stamp','scan_id',
                      'source','extensionKnown','extensionSupport','newWallCells')}
             status.update(samples=self.samples, ambiguous=bool(self.first_bad is not None
-                          and time.monotonic()-self.first_bad>=6 and observation['state']=='disagree'))
+                          and time.monotonic()-self.first_bad>=6 and conflict))
             # Once sustained, keep the warning through a blind sector or a
             # short run of better scans. DriftReview clears it on six matches.
             status['wallConflict'] = bool(status['ambiguous'] or
@@ -82,7 +86,7 @@ class PositionGuard:
                 status['alignment'] = dict(observation['alignment'], instance=key[0], map=key[1], ticket=key[2])
             lib.position_status = status
             if (observation.get('confirmed') is not True or not observation['drift']
-                    or observation['state'] != 'disagree' or self.failed_key == key
+                    or not conflict or self.failed_key == key
                     or (self.worker and self.worker.is_alive())
                     or not stamp or not -.02 <= time.time()-stamp <= .35
                     or not all(valid_pose(observation.get(k)) for k in ('proposal','pose','odom'))

@@ -67,6 +67,30 @@ class CorrectionTest(unittest.TestCase):
         self.assertFalse(self.lib.status()['navigationBlocked'])
         self.suspend.assert_not_called()
 
+    def test_residual_conflict_requires_same_session_drift_and_verified_proposal(self):
+        remaining = dict(self.data,state='uncertain',known=109,sectors=5,support=.31,median=.13)
+        self.guard.report(self.key,remaining)
+        self.assertIsNone(self.guard.worker)
+        self.guard.report(self.key,dict(self.data,confirmed=False))
+        for fields in (dict(confirmed=False), dict(known=59), dict(sectors=2),
+                       dict(support=.45),dict(heldout=.59),dict(stamp=time.time()-2)):
+            self.guard.report(self.key,{**remaining,**fields})
+            self.assertIsNone(self.guard.worker)
+        self.ticket += 1
+        key = (*self.key[:2],self.ticket)
+        self.guard.report(key,remaining)
+        self.assertIsNone(self.guard.worker)
+        self.guard.report(key,dict(self.data,confirmed=False))
+        self.lib.parked = lambda a: 'armed'
+        self.lib.run = Mock()
+        self.guard.report(key,remaining)
+        self.assertIsNotNone(self.guard.worker)
+        self.stop.wait(.20)
+        self.stop.set()
+        self.guard.worker.join(1.)
+        self.suspend.assert_called_once()
+        self.lib.run.assert_not_called()
+
     def test_changed_origin_is_rejected(self):
         self.odom = [5.,0.,0.]
         self.guard.report(self.key,self.data)
