@@ -53,6 +53,19 @@ async function bench() {
   return {get,sent,set,enable,window,document,f,tick,poll:()=>poll(),advance:ms=>{now+=ms;}};
 }
 
+test('v1 reports output commands and wrapping counters, never measured flow', async()=>{
+  const b=await bench();
+  Object.assign(b.f,{applied:[25,0],sequence:0,commands:255});
+  await b.poll();
+  assert.equal(b.get('sprayerState').textContent,'Outputs active');
+  assert.match(b.get('sprayApplied1').textContent,/Output 25% · valve commanded open/);
+  assert.match(b.get('sprayApplied2').textContent,/Output off · valve commanded closed/);
+  assert.match(b.get('sprayerBus').textContent,/Seq 0 · Count 255/);
+  Object.assign(b.f,{applied:[0,0],faults:1});
+  await b.poll();
+  assert.match(b.get('sprayerBus').textContent,/Idle timeout/);
+});
+
 test('requires enable, confirmed OFF and a positive slider before any hold',async()=>{
   const b=await bench();
   b.set(1,27);
@@ -102,7 +115,12 @@ for (const what of ['drive stop','window blur','expired','feedback lost','page h
     assert.equal(b.sent.at(-1).seq,2);
     if (what==='drive stop') b.get('stop').fire('click');
     if (what==='window blur') b.window.fire('blur');
-    if (what==='expired') {b.advance(500); b.tick();}
+    if (what==='expired') {
+      b.advance(500); b.tick();
+      assert.equal(b.get('sprayerState').textContent,'Offline');
+      assert.equal(b.get('sprayApplied1').textContent,'No feedback');
+      assert.equal(b.get('sprayApplied2').textContent,'No feedback');
+    }
     if (what==='feedback lost') {b.f.ready=false; b.f.online=false; await b.poll();}
     if (what==='page hidden') {b.document.hidden=true; b.document.fire('visibilitychange');}
     b.f.online=true; await b.poll(); b.tick();

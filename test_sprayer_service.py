@@ -68,7 +68,8 @@ class Bench(unittest.TestCase):
         base=dict(online=True, armed=False, rpm=[0,0], estop=False, fault=0, rpm_stamp_ms=900)
         self.assertFalse(drive_block(base,1000))
         for update in (dict(online=False),dict(rpm_stamp_ms=0),dict(fault=1),
-                       dict(estop=True),dict(armed=True),dict(rpm=[0,1]),dict(follow_active=True)):
+                       dict(estop=True),dict(armed=True),dict(rpm=[0,1]),dict(odom_rpm=[0.1,0]),
+                       dict(follow_active=True)):
             self.assertTrue(drive_block({**base,**update},1000))
         self.active()
         self.reason='E-stop'
@@ -130,10 +131,91 @@ class Bench(unittest.TestCase):
         self.service.transmit(self.bus)
         self.assertEqual(self.bus.out[-1],command(0,0,3))
         self.assertFalse(self.service.status()['online'])
+        before = list(self.bus.out)
         self.service.receive(reply())
         self.service.transmit(self.bus)
+        self.assertEqual(self.bus.out, before)
         self.assertFalse(self.service.status()['enabled'])
         self.assertEqual(self.hold(2),409)
+
+    def test_heartbeat_while_awaiting_idle_timeout_reset(self):
+        idle = reply(240, 255, faults=1)
+        self.service.receive(idle)
+        self.assertEqual(self.service.request(dict(action='enable'))[0], 200)
+        self.service.transmit(self.bus)
+        self.assertEqual(self.bus.out, [command(0, 0, 241)])
+        self.now += .01
+        self.service.receive(idle)
+        self.assertFalse(self.service.status()['ready'])
+        self.now += .09
+        self.service.receive(reply(241, 0))
+        status = self.service.status()
+        self.assertTrue(status['ready'])
+        self.assertEqual((status['sequence'], status['commands'], status['feedbackAgeMs']), (241, 0, 0))
+
+    def test_wrong_zero_ack_cannot_enable(self):
+        # v1 echoes raw speed bytes even with flags cleared. They must
+        # also be zero in the reply to our specific OFF handshake.
+        self.service.receive(reply())
+        self.service.request(dict(action='enable'))
+        self.service.transmit(self.bus)
+        self.service.receive(reply(1, 1, first=25))
+        self.assertFalse(self.service.status()['enabled'])
+
+    def test_unexpected_on_during_owned_session_sends_off_only(self):
+        self.connect()
+        self.service.receive(reply(1, 1, 1, 25))
+        self.service.transmit(self.bus)
+        self.assertEqual(self.bus.out[-1], command(0, 0, 2))
+        self.assertFalse(self.service.status()['enabled'])
+        self.assertEqual(self.hold(), 409)
+
+    def test_stop_retries_only_on_new_active_feedback(self):
+        self.active()
+        self.assertEqual(self.service.request({'action':'stop'})[1], {'stopRequested':True})
+        self.service.transmit(self.bus)
+        self.assertEqual(self.bus.out[-1], command(0, 0, 3))
+        self.now += .105
+        self.service.transmit(self.bus)
+        self.assertEqual(len(self.bus.out), 3)
+        self.service.receive(reply(2, 2, 3, 25, 40))
+        self.service.transmit(self.bus)
+        self.assertEqual(self.bus.out[-1], command(0, 0, 4))
+        self.service.receive(reply(4, 3))
+        self.now += .11
+        self.service.transmit(self.bus)
+        self.assertEqual(len(self.bus.out), 4)
+        self.assertFalse(self.service.status()['enabled'])
+        self.assertFalse(self.service.node.ready)
+
+    def test_delayed_old_zero_does_not_ack_stop(self):
+        self.connect()
+        self.hold()
+        self.now += .1
+        self.service.transmit(self.bus)
+        self.service.stop()
+        self.service.transmit(self.bus)
+        self.service.receive(reply(1, 1))
+        self.assertEqual(self.service.request(dict(action='enable'))[0], 409)
+        self.now += .101
+        self.service.receive(reply(2, 2, 3, 25, 40))
+        self.service.transmit(self.bus)
+        self.assertEqual(self.bus.out[-1], command(0, 0, 4))
+
+    def test_off_retries_bounded_and_passive_connection_never_transmits(self):
+        self.active()
+        self.service.stop()
+        self.service.transmit(self.bus)
+        for _ in range(10):
+            self.now += .101
+            self.service.receive(reply(2, 2, 3, 25, 40))
+            self.service.transmit(self.bus)
+        self.assertEqual(self.bus.out[2:], [command(0, 0, n) for n in range(3, 8)])
+        self.assertEqual(self.service.status()['reason'], 'Unexpected active pump')
+        self.setUp()
+        self.service.receive(reply(2, 2, 3, 25, 40))
+        self.service.transmit(self.bus)
+        self.assertFalse(self.bus.out)
 
     def test_stale_request_and_wrong_ack(self):
         self.connect()

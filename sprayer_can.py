@@ -12,7 +12,9 @@ import struct
 COMMAND_ID, STATUS_ID = 0x120, 0x121
 FRAME = struct.Struct("=IB3x8s")  # Linux classic CAN, native byte order
 PERIOD = .100
-MAX_AGE = .250  # fail off before the Arduino's independent 500 ms timeout
+WATCHDOG = .500  # v1 checks elapsed millis() > CMD_TIMEOUT_MS
+MAX_AGE = WATCHDOG / 2
+FAULT_TIMEOUT, FAULT_BAD_FRAME, FAULT_CAN = 1, 2, 4
 
 
 def command(first, second, sequence):
@@ -68,14 +70,26 @@ class Sprayer:
         self.ready = False
         self.sequence = 0
         self.off_due = False
+        self.shutdown_at = None
         self.applied = (0, 0)
 
-    def stop(self):
-        self.off_due |= any(self.applied) or bool(self.pending and any(self.pending[0]))
+    def stop(self, *, reported_on=False):
+        self.off_due |= reported_on or any(self.applied) or bool(self.pending and any(self.pending[0]))
         self.wanted = (0, 0)
+        self.applied = (0, 0)
         self.ready = False
         self.pending = None
-        self.sent = self.hold_at = -math.inf
+        self.hold_at = -math.inf
+        if self.shutdown_at is None:
+            self.sent = -math.inf
+
+    def _disconnect(self):
+        # A new connection must start passive, even after a lost OFF reply.
+        self.stop()
+        self.shutdown_at = None
+        self.off_due = False
+        self.status = None
+        self.received = self.sent = -math.inf
 
     def receive(self, frame, now):
         try:
@@ -89,22 +103,38 @@ class Sprayer:
             self.stop()
             raise ValueError("Invalid feedback timestamp")
         if not 0 <= now - self.received < MAX_AGE:
-            self.stop()
+            self._disconnect()
             self.sequence = state.sequence
+        previous = self.status
         self.status, self.received = state, now
+        if self.shutdown_at is not None:
+            # A periodic v1 status also confirms the outputs are off, even
+            # if the immediate reply was lost or the watchdog fired.
+            if not state.flags and (state.sequence == self.sequence or
+                                    state.faults & FAULT_TIMEOUT):
+                self.shutdown_at = None
+                self.sent = -math.inf
+                self.sequence = state.sequence
+            return
+        if self.pending and previous == state:
+            # v1 publishes periodically as well as on command. An old
+            # heartbeat (including idle timeout) is never a new ACK.
+            return
         if state.faults or state.errors:
             self.stop()
-        elif self.pending and state.sequence == self.sequence:
+        elif self.pending:
             speeds, count = self.pending
-            if (state.applied == speeds and state.count == count and
+            if (state.sequence == self.sequence and state.count == count and
+                    state.applied == speeds == (state.first, state.second) and
                     0 <= now - self.sent < MAX_AGE):
                 self.ready = True
                 self.applied = speeds
                 self.pending = None
             else:
                 self.stop()
-        elif self.pending is None and (state.applied != self.applied or
-                                      (self.ready and state.sequence != self.sequence)):
+        elif self.ready and (state.applied != self.applied or
+                             state.sequence != self.sequence or
+                             state.count != previous.count):
             self.stop()
 
     def hold(self, first, second, now):
@@ -126,10 +156,20 @@ class Sprayer:
         if self.status is None:
             return None
         if not math.isfinite(now) or not 0 <= now - self.received < MAX_AGE:
-            was_on = self.off_due or any(self.wanted) or self.ready or any(self.applied)
             self.stop()
-            self.status = None
-            return command(0, 0, (self.sequence+1) % 256) if was_on else None
+            final = command(0, 0, (self.sequence+1) % 256) if self.off_due else None
+            self._disconnect()
+            return final
+        if self.shutdown_at is not None:
+            # Never renew ON here. Retry OFF only on fresh evidence that
+            # the last OFF failed, and only within one firmware watchdog.
+            if now - self.shutdown_at >= WATCHDOG:
+                self.shutdown_at = None
+                return None
+            if (not self.status.flags or self.received <= self.sent or
+                    now - self.sent < PERIOD - 1e-9):
+                return None
+            self.off_due = True
         if ((enabled is not True and (self.ready or any(self.wanted))) or
                 (any(self.wanted) and not 0 <= now - self.hold_at < MAX_AGE)):
             self.stop()
@@ -143,5 +183,9 @@ class Sprayer:
         self.sequence = (self.sequence + 1) % 256
         self.sent = now
         self.off_due = False
+        if enabled is not True:
+            if self.shutdown_at is None:
+                self.shutdown_at = now
+            return command(0, 0, self.sequence)
         self.pending = self.wanted, (self.status.count + 1) % 256
         return command(*self.wanted, self.sequence)
