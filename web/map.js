@@ -853,15 +853,20 @@ function createWaypointPlanner() {
     // suggest a straight segment, but no guide cell grants motion. Validate
     // the actual padded rectangle, turn disks and all current observations.
     function passageLeg(from, start, target, goal, normal) {
-      if (!normal || !request.allowPartial || request.exitRequired || goal.center ||
+      if (!request.allowPartial || request.exitRequired || goal.center ||
           !request.footprint?.length || goal.reason || !map.edges || step<.025) return null;
+      // Straight-only sweeps use the standard chassis padding. A caller
+      // asking for a larger envelope still requires full disk clearance.
+      if (request.radius>Math.max(...request.footprint.map(p=>Math.hypot(...p)))+.055+1e-9) return null;
       const length = leg => {
         let sum=0, a=from;
         for (const b of leg) {sum+=distance(a,b); a=b;}
         return sum;
       };
       const direct=distance(from,target);
-      const wide=length([...normal.slice(1,-1).map(world),target]);
+      // A turning disk may disconnect two rooms that are joined by a
+      // straight lane. Only compare savings when a wider route exists.
+      const wide=normal ? length([...normal.slice(1,-1).map(world),target]) : Infinity;
       const worthwhile = d => wide-d>Math.max(1,.2*d);
       if (!worthwhile(direct)) return null;
       const side=Math.max(...request.footprint.map(p=>Math.abs(p[1])))+.055;
@@ -888,7 +893,10 @@ function createWaypointPlanner() {
           }
       }
       if (!lane[start.index] || !lane[goal.index]) return null;
-      const guide=search(start.index,goal.index,18000,{w,h,open:lane,guideClearance});
+      // worthwhile(direct) already skips searches with little to gain.
+      // Finding a wide detour must not cut the passage search short.
+      const guideBudget=36000;
+      const guide=search(start.index,goal.index,guideBudget,{w,h,open:lane,guideClearance});
       if (!guide || guide.length>640 || !worthwhile((guide.length-1)*step)) return null;
       const turnAt=p=>!blocker(p,.03) && !rememberedAt(p) && !usedDetail;
       // The actual start was checked separately for pivotOrigin. A start
@@ -896,7 +904,34 @@ function createWaypointPlanner() {
       if (!turnAt(target)) return null;
       const nodes=[from], cells=[start.index];
       for(let j=1;j<guide.length-1;j++) {
-        if (!open[guide[j]]) continue;
+        if (!open[guide[j]]) {
+          // The approach can be parallel to a wall after waiting for a
+          // crossing. Project the middle of the throat into both rooms so
+          // we can line up before entry even if the guide bends too early.
+          // These are candidate pivots only, subject to the same checks.
+          const first=j;
+          while (j+1<guide.length-1 && !open[guide[j+1]]) j++;
+          if (normal || j-first<3) continue;
+          const inset=Math.floor((j-first)/4);
+          const a=world(guide[first+inset]), b=world(guide[j-inset]);
+          const d=distance(a,b);
+          if (!(d>0)) continue;
+          const ux=(b[0]-a[0])/d, uy=(b[1]-a[1])/d;
+          for (const [origin,sign] of [[a,-1],[b,1]]) {
+            for (let span=inset*step;span<=inset*step+request.radius;span+=step) {
+              const k=index(cell([origin[0]+sign*span*ux,origin[1]+sign*span*uy]));
+              if (!open[k]) continue;
+              const p=world(k);
+              if (!turnAt(p)) continue;
+              if (distance(p,nodes.at(-1))>=.14 && distance(p,target)>=.14) {
+                nodes.push(p);
+                cells.push(k);
+              }
+              break;
+            }
+          }
+          continue;
+        }
         const p=world(guide[j]);
         if (distance(p,nodes.at(-1))<.14 || distance(p,target)<.14 || !turnAt(p)) continue;
         nodes.push(p);
@@ -1174,7 +1209,8 @@ function createWaypointPlanner() {
             if (!hold && !direct && start.center) via.unshift(start.center);
             via.push(center);
             return {legs:[via], straight:[direct], pivotOrigin, usedDetail, partial,
-              adjusted:[label+' blocked · closest clear stop '+Math.round(offset*100)+' cm short']};
+              adjusted:[hold ? 'Blocked · rechecking' :
+                'Approach and recheck · '+offset.toFixed(1)+' m remaining']};
           }
         }
       }
@@ -4093,8 +4129,10 @@ if (typeof module !== 'undefined' && module.exports) {
         routeStatus.textContent = 'Route status unavailable · last update: ' + (guardMessage || 'Navigating');
       } else {
         const replayIssue = completedRoute() && !pending && !legs.length && planMessage;
-        const conflict = !running && window.savedMaps?.wallConflict && goals.length ?
-          'Waypoint paused · live scan and map disagree' : '';
+        const conflict = !running && goals.length && window.savedMaps?.wallConflict ?
+          'Waypoint paused · live scan and map disagree' :
+          !running && goals.length && window.savedMaps?.navigationBlocked ?
+          'Position unverified · verify location before starting' : '';
         routeStatus.textContent = sensorData?.ultrasonic_stop || conflict || replayIssue || guardMessage || planMessage ||
           (editing ? 'Tap explored floor to add waypoints.' : issue === 'Already home' ? issue : 'No waypoints');
       }
@@ -4154,7 +4192,8 @@ if (typeof module !== 'undefined' && module.exports) {
       if (running || data.generation !== generation || data.mapId !== tile?.id) return;
       pending = false;
       legs = data.legs || [];
-      planMessage = data.error || 'Route ready · ' + goals.length + ' waypoint' + (goals.length === 1 ? '' : 's');
+      planMessage = data.error || (data.partial ? data.partial.label :
+        'Route ready · ' + goals.length + ' waypoint' + (goals.length === 1 ? '' : 's'));
       if (data.adjusted?.length) planMessage += ' · ' + data.adjusted.join(' · ');
       if (data.pendingReturn) planMessage += ' · ' + data.pendingReturn;
       routeControls();

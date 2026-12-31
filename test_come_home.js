@@ -116,6 +116,14 @@ test('home cannot carry over a map change, missing pose or unverified map', asyn
   await controls.comeHome.onclick();
   assert.equal(starts.length, 0);
 });
+test('an unverified map explains why a draft waypoint cannot start', async () => {
+  const {context, controls, tick, starts} = await fixture();
+  context.savedMaps.navigationBlocked = true;
+  tick();
+  assert.equal(controls.routeStart.disabled,true);
+  assert.match(controls.routeStatus.textContent,/Position unverified/);
+  assert.equal(starts.length,0);
+});
 test('a map change during the voice handoff cancels dispatch', async () => {
   const {context, tick, controls, starts} = await fixture();
   context.robotVoice = {revokeMotion: () => {tick({reset: {ticket: 2}}); return true; }, discardDraft() {}};

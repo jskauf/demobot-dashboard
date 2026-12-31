@@ -215,7 +215,22 @@ test('native wall edges recover an offset passage without shrinking the disk or 
     assert.ok(p.plan({...crossing,...q}).partial);
     assert.deepEqual(p.plan(crossing).legs,route.legs);
   }
-  for (const closed of [doorway(195),doorway(194,255),doorway(210)]) {
+  // These narrower doorways revoke the full-disk route but still fit a
+  // straight chassis. Require alignment, clear pivots and a fresh sweep.
+  for (const narrow of [doorway(195),doorway(194,255),doorway(210)]) {
+    p.prepare(narrow);
+    const plan=p.plan(crossing);
+    assert.equal(plan.passageEntry,1);
+    const [a,b]=plan.legs[0], h=Math.atan2(b[1]-a[1],b[0]-a[0]);
+    const lane={...crossing,pose:[...a,h],goals:[b],remembered:[]};
+    assert.ok(p.checkPivot(lane));
+    assert.ok(p.checkPivot({...lane,pose:[...b,h]}));
+    assert.equal(p.checkPivot({...lane,pose:[16,2.43,h]}),false);
+    assert.ok(p.checkPassage(lane));
+    assert.equal(p.checkPassage({...lane,obstacles:hit}),false);
+    assert.ok(p.plan({...crossing,remembered:hit}).partial);
+  }
+  for (const closed of [doorway(240),doorway(240,255),doorway(295)]) {
     p.prepare(closed);
     assert.ok(p.plan(crossing).partial);
   }
