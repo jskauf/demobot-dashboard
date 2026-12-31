@@ -14,6 +14,10 @@
 </head>
 <body>
   <main class="shell">
+    <div id="batteryAlert" hidden>
+      <strong id="batteryWarning" role="status"></strong>
+      <span id="batteryReading" aria-hidden="true"></span>
+    </div>
     <div class="map-screen">
     <header class="masthead">
       <div class="brand">
@@ -24,7 +28,12 @@
         <span class="pill" id="connection" data-state="waiting"><i></i>Connecting</span>
         <span class="pill" id="rosStatus" data-state="waiting"><i></i>ROS 2 waiting</span>
         <a class="pill uwb-link" href="#uwb" aria-label="Jump to UWB distance">UWB ↘</a>
-        <span class="battery" id="battery">— V</span>
+        <a class="battery" id="batteryLink" href="#batteryHealth" title="Battery voltage and automatic return">
+          <svg width="19" height="14" viewBox="0 0 19 14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <rect x="1" y="2" width="14" height="10" rx="2"/><path d="M17.5 5v4M5 7h6M8 4v6"/>
+          </svg>
+          <span id="battery">— V</span>
+        </a>
       </div>
     </header>
 
@@ -255,6 +264,23 @@
       </div>
       <div class="card-foot"><span id="sprayerMessage" role="status">Waiting for sprayer</span>
         <span id="sprayerBus">CAN · 500 kbps</span></div>
+    </section>
+
+    <section id="batteryHealth" class="card" aria-labelledby="batteryHeading">
+      <div class="card-head">
+        <h2 id="batteryHeading">Battery</h2>
+        <span id="batteryProfile"></span>
+        <span class="tag" id="batteryState" data-state="waiting">Waiting</span>
+      </div>
+      <div class="battery-grid">
+        <div>Voltage <strong id="batteryVolts">— V</strong></div>
+        <div>Trend <strong id="batteryTrend">—</strong></div>
+        <div>Automatic return <strong id="batteryReturn">—</strong></div>
+      </div>
+      <div class="card-foot">
+        <span id="batteryMessage">Waiting for a voltage reading.</span>
+        <span id="batteryLimits"></span>
+      </div>
     </section>
 
     <section id="wifiHealth" class="card wifi-card" aria-labelledby="wifiHeading">

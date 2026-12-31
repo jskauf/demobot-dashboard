@@ -93,7 +93,11 @@ def command(d, request):
                     or drive.get('web_arm_session') != d.routes.arm_session):
                 return reject('Drive authorization changed')
         validated = time.monotonic_ns()
-        code,reply = d.forward_motion(dict(id=source,pin=d.routes.pin,v=v,w=w),token)
+        cmd = dict(id=source,pin=d.routes.pin,v=v,w=w)
+        if request.get('batteryHome') is True:
+            code,reply = d.forward_motion(cmd,token,battery_home=True)
+        else:
+            code,reply = d.forward_motion(cmd,token)
         acknowledged = time.monotonic_ns()
         mark_ack()
         if code != 200:

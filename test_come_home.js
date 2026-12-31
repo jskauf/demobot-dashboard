@@ -81,6 +81,21 @@ test('home uses the mapping origin and preserves the loop draft and stop command
   assert.equal(selection.loopToStart, true);
   assert.equal(JSON.stringify(selection.options.goals), '[[0,1]]');
 });
+test('a battery diversion preserves the interrupted draft without relaunching it', async () => {
+  const {context, starts, emit, tick} = await fixture();
+  const route = {routeId:'same', running:true, goals:[[0,1],[.8,1]], startPose:[.3,.4,0],
+    nextGoal:1, loopToStart:true};
+  emit('route',route);
+  const home = {routeId:'same', batteryHome:true, goals:[[1,0]], loopToStart:false};
+  emit('route',{...home, running:true, nextGoal:0});
+  emit('route',{...home, running:false, nextGoal:1, reason:'Arrived home'});
+  tick();
+  const selection = context.waypointNavigation.voiceSelection();
+  assert.deepEqual(JSON.parse(JSON.stringify(selection.options.goals)),route.goals);
+  assert.equal(selection.options.first,1);
+  assert.equal(selection.loopToStart,true);
+  assert.equal(starts.length,0);
+});
 test('no motion request if disarmed or the planner cannot find a path', async () => {
   for (const setup of [{armed: false}, {blocked: true}]) {
     const {controls, starts} = await fixture(setup);

@@ -168,6 +168,43 @@ function previousReturns(latest) {
 const WAYPOINT_HZ = 40, VOICE_MOVE_HZ = 20;
 const WAYPOINT_RECOVERY_US = 2000;
 
+// Reuse the running waypoint worker and its original arm lease. No timer
+// may initiate a return from rest. A new scan and wheel pair must be
+// acquired after the brake, even if an earlier sample already read zero.
+function batteryBrake(route, sample, brake, now, gridId, controller) {
+  const d = sample.drive, m = sample.mapping, target = route.batteryTarget;
+  const state = d.battery?.state;
+  if (state === 'critical' || state === 'stale' || state === 'unknown')
+    throw Error('Battery protection');
+  if (state !== 'reserve') {
+    if (brake) throw Error('Battery return authorization changed');
+    return null;
+  }
+  if (!target || route.voiceMove || route.level !== 0 || !d.battery.auto_return ||
+      !d.armed || d.estop || d.fault || d.follow_active ||
+      m?.home_ticket !== target.ticket || m.reset?.ticket !== target.ticket ||
+      m.reset.pending !== false || m.home?.length !== 2 ||
+      m.home.some((v, i) => v !== target.home[i])) throw Error('Battery reserve · return unavailable');
+  if (!brake) return {at: now, sent: false, ready: false};
+  if (brake.ready) return brake;
+  if (now - brake.at > 2250) throw Error('Battery reserve · unable to verify stop');
+  const stamp = d.rpm_stamp_ms;
+  if (!brake.sent || !Number.isFinite(stamp) || stamp <= brake.sent ||
+      now - stamp > 250 || stamp > now + 20 || d.rpm?.length !== 2 ||
+      !d.rpm.every(v => v === 0) || (d.odom_rpm && !d.odom_rpm.every(v => v === 0))) {
+    brake.still = null;
+    return brake;
+  }
+  brake.still ??= stamp;
+  const scan = sample.lidar;
+  if (stamp - brake.still < 80 || !scan?.timed || !(scan.period >= .06 && scan.period <= .14) ||
+      !(scan.stamp * 1000 - scan.period * 500 > brake.still) ||
+      m.id !== gridId || m.pose_stamp_ms !== m.odom_stamp_ms) return brake;
+  controller.returnHome(target.home);
+  brake.ready = true;
+  return brake;
+}
+
 // One observation and command at a time. Charge all work (including the
 // acknowledgement and publication) to this interval. A late cycle gets one
 // fresh read after yielding to I/O, never a queue of missed timer ticks.
@@ -266,6 +303,7 @@ function run() {
   let lastHealthy = performance.now();
   let lastDrive = null;
   let lastVoiceMotion = null;
+  let brake = null;
   const scheduler = createDriveScheduler((_, stamps) => driveTick(performance.now(), stamps));
   let finishing = null;
   let lastState = '';
@@ -318,6 +356,7 @@ function run() {
       const channel = finishing !== null && !v && !w && link.pending ?
         new RouteLink(controlPath) : link;
       result = await channel.call('command', {token:route.routeToken, id:route.id, v, w,
+        ...(brake?.ready ? {batteryHome:true} : {}),
         time_ms:Date.now(), ticket:resetTicket, level:route.level}, 650, stamps);
     } else {
       const response = await fetch(new URL('/api/drive/cmd', dashboard), {
@@ -470,7 +509,9 @@ function run() {
       if (finishing !== null) return;
       // Advance sensor freshness/recovery even on a failed HTTP read. We only
       // forward motion after both the transport and the controller are healthy.
-      const requested = controller.command();
+      if (!issue) brake = batteryBrake(route, latest, brake, Date.now(), gridId, controller);
+      const braking = brake && !brake.ready;
+      const requested = braking ? [0, 0] : controller.command();
       const command = issue ? [0, 0] : requested;
       const state = controller.status();
       if (!state.running || !requested) {
@@ -489,18 +530,19 @@ function run() {
       const decided = performance.now();
       const cycle = {...stamps,...gridTiming,...planTiming,tickMs, readMs, decisionMs:Math.round(decided-started), gridId, gridLoadMs,
         gridWaitMs:gridMismatchAt === null ? 0 : Math.round(decided-gridMismatchAt)};
-      if (command.some(Boolean) || lastDrive?.some(Boolean)) {
+      if (command.some(Boolean) || lastDrive?.some(Boolean) || (braking && !brake.sent)) {
         if (route.voiceMove && command.some(Boolean)) lastVoiceMotion = Date.now();
         lastDrive = command;
         inFlight = send(...command,cycle);
         const reply = await inFlight;
+        if (braking) brake.sent = Date.now();
         cycle.commandResumeUs=monoUs();
         if (link && reply.timing) Object.assign(cycle, reply.timing);
         if (command.some(Boolean)) timing.startToMotionMs ??= Date.now()-route.startedMs;
       }
       if (finishing === null) {
         const motion = command[0] ? 'driving' : command[1] ? 'turning' : 'holding';
-        const reason = issue ? 'Holding · ' + issue : state.reason;
+        const reason = issue ? 'Holding · ' + issue : braking ? 'Low battery · braking before return' : state.reason;
         const beforeTrace=monoUs();
         trace.sample(latest, state, {...timing, ...cycle, sendMs:Math.round(performance.now()-decided),
           motion, reason, velocity:command});
@@ -563,4 +605,4 @@ function run() {
 
 if (!isMainThread) void plannerThread();
 else if (require.main === module) run();
-else module.exports = {voicePlanIssue, voiceMoveIssue, createDriveScheduler, waypointIntervals};
+else module.exports = {voicePlanIssue, voiceMoveIssue, batteryBrake, createDriveScheduler, waypointIntervals};

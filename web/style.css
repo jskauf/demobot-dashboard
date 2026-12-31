@@ -31,7 +31,25 @@ h1 { font-size: clamp(1.55rem, 3vw, 2rem); line-height: 1.08; letter-spacing: -.
 h2 { font-size: 1.03rem; font-weight: 650; letter-spacing: -.012em; }
 .statusbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .pill, .battery { display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; font-size: .88rem; color: var(--muted); }
-.battery { color: var(--text); font-variant-numeric: tabular-nums; }
+.battery { min-width: 6.75rem; justify-content: center; color: var(--text); text-decoration: none; font-variant-numeric: tabular-nums; }
+.battery:is(:hover,:focus-visible) { border-color: currentColor; }
+#batteryAlert, #batteryHealth { font-variant-numeric: tabular-nums; }
+/* No layout shift or pointer interception when a warning arrives during a drive. */
+#batteryAlert {
+  position: fixed; z-index: 3; top: env(safe-area-inset-top, 0); left: 50%; transform: translateX(-50%);
+  pointer-events: none; max-width: calc(100vw - 12px); display: flex; align-items: center;
+  gap: 9px; padding: 3px 12px; background: #392f20; border: 1px solid currentColor;
+  border-top: 0; border-radius: 0 0 8px 8px; white-space: nowrap; font-size: .82rem;
+}
+#batteryAlert[data-state="fault"] { background: #482930; }
+#batteryWarning { overflow: hidden; text-overflow: ellipsis; }
+:is(#stop,#routeStop,#savedMapStop,#sprayerStop):enabled { position: relative; z-index: 4; }
+#batteryHealth { margin-top: 15px; scroll-margin-top: 32px; }
+#batteryHealth :is(.card-head,.card-foot) { flex-wrap: wrap; }
+#batteryProfile { margin-right: auto; color: var(--muted); font-size: .85rem; }
+.battery-grid { display: flex; flex-wrap: wrap; padding: 0 15px; gap: 8px; }
+.battery-grid div { flex: 1 1 10rem; display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; border-radius: 8px; padding: 9px 11px; color: var(--muted); background: var(--panel); font-size: .85rem; }
+.battery-grid strong { margin-left: auto; color: var(--text); font-size: 1rem; font-weight: 600; }
 .pill i { width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
 [data-state="live"] { color: var(--mint) !important; }
 [data-state="fault"] { color: var(--red) !important; }

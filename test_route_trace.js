@@ -24,7 +24,9 @@ test('full scan pairs with its decision, timing and geometry without credentials
   const telemetry = {clock_ms: 1000, lidar: {id: 52, points, timed:true, scan_odom:[1,2,.3], scan_ticket:2, ...privateData}, ros: {online: true},
     mapping: {id: 49, pose: [0, 1, 2], map_odom: [1, 2, .3], reset: {ticket: 2, ...privateData},
       pivot_clearance:{id:49,center:[0,1],ticket:2,radius:.48,poseMs:950,scanId:52,gridAgeMs:10,...privateData}},
-    drive: {armed: true, rpm: [10, 11], ...privateData}, ultrasonic: {0: {state: 'live', meters: .4, ...privateData}}};
+    drive: {armed: true, rpm: [10, 11], volts_sample_id:52,
+      battery:{state:'reserve',locked:true,trend_v_min:-.5,...privateData}, ...privateData},
+    ultrasonic: {0: {state: 'live', meters: .4, ...privateData}}};
   const state = {running: true, mapId: 43, reason: 'Planning', scanId: 52, correctionAngle: 3.4,
     blocker:{source:'occupied',x:2,y:3,cell:[3,4],gridId:43,cellSizeM:.01,...privateData},
     legs: [[[0, 1], [2, 3], [4, 5]], [[6, 7]]], check: 'grid mismatch', ...privateData};
@@ -40,6 +42,8 @@ test('full scan pairs with its decision, timing and geometry without credentials
   assert.equal((await fs.stat(file())).mode & 0o077, 0);
   const data = await logs();
   assert.equal(data.length, 2);
+  assert.equal(data[0][1].drive.volts_sample_id,52);
+  assert.deepEqual(data[0][1].drive.battery,{state:'reserve',locked:true,trend_v_min:-.5});
   assert.ok(!JSON.stringify(data).includes('private'));
   const [[a, first], [b, second]] = data;
   assert.equal(a.reason, 'Holding');

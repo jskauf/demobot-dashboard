@@ -66,6 +66,7 @@ class RouteService:
         self.control_path = None
         self.decision_slot = None
         self.arm_session = None
+        self.battery_target = None
         self.lock = lock
         self.proc = None
         self.occupancy = None  # Replace-only worker snapshot, never part of public status.
@@ -165,7 +166,7 @@ class RouteService:
                 and secrets.compare_digest(token.encode(), self.token.encode())
                 and (not moving or (self.state['running'] and not self.cancelled)))
 
-    def start(self, data, botdrive, *, voice_move=None):
+    def start(self, data, botdrive, *, voice_move=None, battery_target=None):
         started_ms = round(time.time() * 1000)
         data = validate_start(data)
         # This comes from the local voice lease only. HTTP request fields
@@ -185,6 +186,8 @@ class RouteService:
             code, drive = botdrive('/status')
             if code != 200:
                 return code, drive
+            if (drive.get('battery') or {}).get('locked'):
+                return 409, {'error': 'Check battery before starting a route'}
             if (not drive.get('online') or not drive.get('armed') or drive.get('estop')
                     or drive.get('fault') or drive.get('level') != data['level']):
                 return 409, {'error': 'Arm the drive and select the requested speed first'}
@@ -196,6 +199,7 @@ class RouteService:
             if code != 200:
                 return code, drive
             if (not drive.get('armed') or drive.get('estop') or drive.get('fault')
+                    or (drive.get('battery') or {}).get('locked')
                     or not drive.get('online') or drive.get('level') != data['level']
                     or drive.get('driver') not in (None, '', 'web:' + data['id'])):
                 return 409, {'error': 'Drive state changed before route start'}
@@ -212,6 +216,13 @@ class RouteService:
             self.owner = data['id']
             self.pin = data['pin']
             self.arm_session = drive.get('web_arm_session')
+            # Private Pi input only. validate_start strips any client-supplied
+            # diversion fields. Voice, Follow and idle never receive a target.
+            self.battery_target = None
+            if (battery_target and voice_move is None and data['level'] == 0
+                    and self.arm_session and self.control_path):
+                self.battery_target = battery_target
+                data['batteryTarget'] = battery_target
             self.token = secrets.token_hex(24)
             self.cancelled = False
             self.state = {k: data[k] for k in ('goals', 'level', 'loopToStart', 'startPose')}
@@ -349,7 +360,7 @@ class RouteService:
                     if proc is not self.proc or self.cancelled:
                         continue
                     for k in ('goals', 'loopToStart', 'startPose', 'level', 'nextGoal', 'legs', 'reason',
-                              'running', 'motion', *DIAGNOSTIC_FIELDS):
+                              'running', 'motion', 'batteryHome', *DIAGNOSTIC_FIELDS):
                         if k in data:
                             self.state[k] = data[k]
                     if not self.state['running']:
@@ -385,3 +396,4 @@ class RouteService:
                     self.proc = None
                     self.token = self.owner = self.pin = ''
                     self.arm_session = None
+                    self.battery_target = None

@@ -1500,6 +1500,7 @@ function blendSpeed(load, budget, aim) {
 
 function createRouteController({requestPlan, directOnly = false, now = () => performance.now(), wallClock = () => Date.now()}) {
   let running = false, goals = [], legs = [], nextGoal = 0, loopToStart = false, startPose = null, routeLevel = 0;
+  let batteryHome = null;
   let sensorData = null, layout = null, pose = null, bodyHits = [], obstacles = [], resetTicket = null;
   let mapId = null, generation = 0, pending = false, planningAt = -Infinity, plannedAt = -Infinity;
   let usedDetail = false, voiceMove = false, axial = null, side = null;
@@ -1552,6 +1553,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   }
   function start(params) {
     if (running) throw new Error('A route is already active');
+    batteryHome = null;
     if (![0, 1, 2].includes(params.level) || !Array.isArray(params.goals) || !params.goals.length || params.goals.length > 24 ||
         !params.goals.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) throw new Error('Invalid route');
     voiceMove = params.voiceMove === true;
@@ -1621,6 +1623,42 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       throw new Error('Invalid follow target');
     goals = [goal.slice()];
     invalidateRoute();
+    planRoute();
+  }
+  function matchesHome(m, target) {
+    return Number.isSafeInteger(resetTicket) && resetTicket >= 0 &&
+      m?.reset?.ticket === resetTicket && m.reset.pending === false && m.home_ticket === resetTicket &&
+      Array.isArray(m.home) && m.home.length === 2 && m.home[0] === target[0] && m.home[1] === target[1];
+  }
+  // The runner has already braked on the original lease. Change its goal once,
+  // keeping the live obstacle memory, map epoch and accumulated stall budget.
+  function returnHome(home) {
+    const m = sensorData?.mapping, d = sensorData?.drive;
+    if (!running || directOnly || voiceMove || batteryHome || routeLevel !== 0 ||
+        !Array.isArray(home) || home.length !== 2 || !home.every(Number.isFinite) ||
+        !matchesHome(m, home) || sensingIssue() || m.id !== mapId ||
+        !d?.armed || d.estop || d.fault || d.level !== 0 || sensorData.ultrasonic_stop ||
+        d.rpm?.length !== 2 || !d.rpm.every(v => v === 0) || !(Math.abs(wallClock()-d.rpm_stamp_ms) <= 250) ||
+        pose?.length !== 3 || !pose.every(Number.isFinite) ||
+        m.odom_pose?.length !== 3 || !m.odom_pose.every(Number.isFinite) || m.odom_stamp_ms !== m.pose_stamp_ms ||
+        frameHold || holdReason || needsPoseRecovery || waypointFrameChanged() ||
+        (m.frame_review && !(m.frame_review.ok && m.frame_review.settled)) ||
+        exitRequired || constrained || transit || now()-lastHealthyAt >= 2400) {
+      const reason = 'Low battery · cannot verify a safe return home';
+      stopRoute(reason);
+      throw new Error(reason);
+    }
+    batteryHome = home.slice();
+    goals = [home.slice()];
+    nextGoal = 0;
+    startPose = null;
+    loopToStart = aligningStart = recapturingStart = straightLeg = usedDetail = false;
+    routeCost = crossing = bendGoal = requestedScan = pivotOrigin = pivotWait = null;
+    arrival = partialStop = centerWait = steeringEstimate = lastProgress = pausedProgress = null;
+    guardMessage = check = '';
+    correctionAngle = null;
+    planMessage = 'Low battery · checking route home';
+    invalidateRoute(); // retire outstanding requests for the old waypoint
     planRoute();
   }
   const verifier = createWaypointPlanner();
@@ -1897,6 +1935,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const nextPose = data.mapping?.pose;
     const ticket = data.mapping?.reset?.ticket ?? 0;
     if (running && (data.mapping?.reset?.pending || (resetTicket !== null && ticket !== resetTicket))) stopRoute('Route stopped · map reset');
+    if (running && batteryHome && !matchesHome(data.mapping, batteryHome)) stopRoute('Low battery · Home changed');
     if (running && pose && nextPose && (distance(pose, nextPose) > 0.65 || Math.abs(angleDiff(pose[2], nextPose[2])) > 0.8)) stopRoute('Route stopped · pose changed');
     resetTicket = ticket;
     sensorData = data;
@@ -2128,7 +2167,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       mapId === null ||
       // setGridId can run just before update() installs the matching pose
       // and scan. Do not bind the new occupancy to an obsolete observation.
-      (directOnly && sensorData?.mapping?.id !== mapId) ||
+      ((directOnly || batteryHome) && sensorData?.mapping?.id !== mapId) ||
       !layout ||
       !pose ||
       !goals.length ||
@@ -2146,7 +2185,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     requestPlan({
       directOnly, generation, exitRequired, allowCorrection:freshCorrectionData(),
       ...(transit ? {transit} : {}),
-      allowPartial: !directOnly && !voiceMove, keepBend: bendGoal === nextGoal,
+      allowPartial: !directOnly && !voiceMove && !batteryHome, keepBend: bendGoal === nextGoal,
       mapId,
       pose,
       goals: targets.slice(nextGoal),
@@ -2201,6 +2240,19 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   }
   function acceptPlan(data) {
     if (!running || data.generation !== generation || data.mapId !== mapId) return;
+    if (batteryHome) {
+      if (sensorData.mapping.id !== mapId) { invalidateRoute(); return; }
+      // Even with partial planning disabled the planner may suggest a
+      // nearby stopping spot. Only a complete plan to Home is eligible.
+      const leg = data.legs?.[0];
+      if (data.error || data.partial || data.exitOnly || data.pendingReturn || data.adjusted?.length ||
+          data.legs?.length !== 1 || !Array.isArray(leg) || !leg.length ||
+          !leg.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)) ||
+          leg.at(-1)[0] !== batteryHome[0] || leg.at(-1)[1] !== batteryHome[1]) {
+        stopRoute('Low battery · no complete route home');
+        return;
+      }
+    }
     bendWait=null;
     pending = false;
     awaitingReplan = false;
@@ -2239,6 +2291,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     plannedAt = planningAt; // Freshness starts with the pose and scan used to request this plan.
     planError = data.error || '';
     planMessage = planError || (loopToStart && nextGoal === goals.length ? 'Returning to start' : 'Navigating to waypoint ' + (nextGoal + 1) + ' of ' + goals.length);
+    if (batteryHome) planMessage = 'Low battery · returning home';
     if (data.adjusted?.length) planMessage += ' · ' + data.adjusted.join(' · ');
     if (data.pendingReturn) planMessage += ' · ' + data.pendingReturn;
     return true;
@@ -2868,7 +2921,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     arrival ??= {since:tick};
     arrival.outsideAt = null;
     const odom = m.odom_pose;
-    const stopped = drive.rpm?.length === 2 && drive.rpm.every(v => Math.abs(v) <= 1) &&
+    const stopped = drive.rpm?.length === 2 && drive.rpm.every(v => batteryHome ? v === 0 : Math.abs(v) <= 1) &&
       Math.abs(wallClock()-drive.rpm_stamp_ms) <= 250 && odom?.length === 3 &&
       odom.every(Number.isFinite) && Math.abs(m.odom_stamp_ms-m.pose_stamp_ms) <= 50;
     // A change in stopped status, distance classification or odometry resets
@@ -2896,7 +2949,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return true;
     }
     lastProgress = null;
-    guardMessage = inside ? 'Settling at start' : 'Confirming distance to start';
+    guardMessage = batteryHome ? 'Confirming Home' : inside ? 'Settling at start' : 'Confirming distance to start';
     return false;
   }
 
@@ -2980,6 +3033,26 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return followCommand(intent);
     }
     if (side) return sideCommand();
+    if (batteryHome) {
+      if (sensorData.mapping.id !== mapId || awaitingReplan || !legs.length || now()-plannedAt > 1200) {
+        if (arrival) arrival.inside = null;
+        guardMessage = 'Low battery · checking route home';
+        return pauseForExitCheck();
+      }
+      // Dashboard Home has a position but no heading. Use the same arrival
+      // radius as Come Home, plus stopped odometry and a post-stop scan.
+      const inside = distance(pose, batteryHome) < .15;
+      if (arrival && (!inside || now()-arrival.since >= 1200)) {
+        stopRoute('Low battery · could not confirm Home');
+        return null;
+      }
+      if (inside) {
+        if (!settleReturn(true)) return [0,0];
+        nextGoal++;
+        stopRoute('Arrived home');
+        return null;
+      }
+    }
     if (crossing) {
       guardMessage='Holding · checking for a crossing';
       return pauseForExitCheck();
@@ -3358,7 +3431,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       stampMs:Math.round(sensorData.lidar.stamp*1000), obstacles:obstacles.map(pack),
       remembered:Array.from(detourHits.values(),hit=>pack(hit.point))};
   }
-  return {occupancy, start, beginFollowSession, retarget, update, followOutput, confirmFollowOutput, pauseFollowMotion, stoppedAfterMotion, setGridId, acceptPlan, command, stop: stopRoute, nearbyReturns, sensingIssue, status: () => ({
+  return {occupancy, start, beginFollowSession, retarget, returnHome, update, followOutput, confirmFollowOutput, pauseFollowMotion, stoppedAfterMotion, setGridId, acceptPlan, command, stop: stopRoute, nearbyReturns, sensingIssue, status: () => ({
+    ...(batteryHome ? {batteryHome:true} : {}),
     running, check, correctionAngle, maneuver:followStep?.kind, reason: guardMessage || planMessage, nextGoal, legs, goals, loopToStart, startPose,
     detour:followStep?.detour, blocker:guardBlocker??plannedBlocker, stepMeters:followStep?.d, shortCurve:!!followStep?.shortCurve,
     rpmStampMs: sensorData?.drive?.rpm_stamp_ms ?? null,
@@ -4112,6 +4186,10 @@ if (typeof module !== 'undefined' && module.exports) {
       }
       if (state.voiceMove && state.running && !running && !homeTrip)
         homeTrip = {id: state.routeId, goals, nextGoal, loopToStart, startPose, voice: true};
+      // A diversion keeps the route ID. Retain the interrupted draft locally,
+      // but never relaunch it or replace it with the temporary Home goal.
+      if (state.batteryHome && !homeTrip && running && state.routeId === latestRouteId)
+        homeTrip = {id:state.routeId, goals, nextGoal, loopToStart, startPose, battery:true};
       // A finished route can arrive before the first map packet on refresh.
       // Wait for a matching map before restoring its markers. Leave it complete.
       const finished = !state.running && state.goals?.length &&
@@ -4171,7 +4249,8 @@ if (typeof module !== 'undefined' && module.exports) {
       // A new loop returns to where this run starts. A paused loop keeps its original anchor.
       startPose = finished ? null : state.startPose || null;
       guardMessage = completion || (running ? 'Navigating' : 'Route stopped');
-      if (homeTrip?.id && running) guardMessage = (homeTrip.voice ? 'Voice move · ' : 'Coming home · ') + guardMessage;
+      if (homeTrip?.id && running && !homeTrip.battery)
+        guardMessage = (homeTrip.voice ? 'Voice move · ' : 'Coming home · ') + guardMessage;
       if (!running) { invalidateRoute(); planRoute(); }
       routeControls();
       redraw();

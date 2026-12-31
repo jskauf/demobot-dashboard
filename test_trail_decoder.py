@@ -109,7 +109,9 @@ class DisplayTests(unittest.TestCase):
         self.assertEqual(q.poll(), [[1., 2.]])
 
     def test_dashboard_missing_viewer_field_preserves_original_behavior(self):
+        from correction_clock import CorrectionClock
         node = Mock(trail_decoder=self.q, reset_future=None, reset_done=None, server_ticket=1,
+                    correction_clock=CorrectionClock(),
                     graph_op=None, loaded_after_ms=0, last_speed=1.,
                     odom_wheels=(900, 9), wheel_stamp_ms=950, wheel_sample_id=10)
         node.buffer.lookup_transform.side_effect = LookupError

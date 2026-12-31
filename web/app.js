@@ -502,13 +502,70 @@ function canDrive() {
   return enabledHere && !document.hidden && !driveStale && performance.now() - driveReceived < 2400 && drive?.online && drive.armed && !drive.estop && !drive.fault && !actionPending;
 }
 
+let batteryLocked = false;
+let batteryReport = null;
+let batteryRendered = '';
+let lastBatteryReading = '';
+
+// Only public telemetry carries the onboard policy. A command acknowledgement
+// can contain raw volts but must never clear a warning or a drive lock.
+function showBattery(data, delayed = false) {
+  if (data?.battery && !delayed) {
+    batteryReport = data.battery;
+    if (batteryLocked !== Boolean(batteryReport.locked)) {
+      batteryLocked = Boolean(batteryReport.locked);
+      updateButtons();
+    }
+  }
+  const b = batteryReport || {};
+  const legacy = !batteryReport && data?.drive?.online && Number.isFinite(data.drive.volts);
+  const stale = delayed || (batteryReport && !data?.battery) || b.state === 'stale';
+  const state = stale ? 'stale' : legacy ? 'legacy' : b.state || 'unknown';
+  const volts = stale ? null : legacy ? data.drive.volts : b.volts;
+  const value = Number.isFinite(volts) ? volts.toFixed(2) + ' V' : '— V';
+  if (Number.isFinite(volts)) lastBatteryReading = value;
+  const trend = !stale && Number.isFinite(b.trend_v_min) ? b.trend_v_min.toFixed(2) + ' V/min' : '—';
+  const signature = [state, value, trend, b.message, b.returning, b.locked, b.profile, b.auto_return,
+                     b.warn_v, b.return_v, b.critical_v].join('|');
+  if (signature === batteryRendered) return;
+  batteryRendered = signature;
+
+  const returning = !stale && b.returning && state !== 'critical';
+  const status = returning ? 'Returning home' : ({
+    low: 'Low battery', reserve: 'Battery reserve', critical: 'Critical battery',
+    normal: 'Normal', stale: 'Battery data delayed', legacy: 'Voltage only',
+  })[state] || 'Waiting';
+  const warn = stale || returning || batteryLocked || ['low', 'reserve', 'critical'].includes(state);
+  const tone = state === 'critical' || (batteryLocked && !returning && !stale) ? 'fault'
+    : !warn && state === 'normal' ? 'live' : 'waiting';
+  display('battery', value);
+  element('batteryLink').dataset.state = tone;
+  display('batteryVolts', value);
+  display('batteryTrend', trend);
+  display('batteryState', status, tone);
+  display('batteryProfile', b.profile || (batteryReport ? 'Pack unconfirmed' : ''));
+  display('batteryReturn', !batteryReport || stale ? '—' : b.auto_return ? 'Slow waypoints only' : 'Off');
+  display('batteryMessage', stale ? (lastBatteryReading ? 'Last reported ' + lastBatteryReading + '.' : 'Waiting for fresh battery data.')
+    : legacy ? 'Battery monitoring unavailable.' : b.message || 'Waiting for a voltage reading.');
+  const limits = [['Low', b.warn_v], ['Reserve', b.return_v], ['Critical', b.critical_v]]
+    .filter(([, v]) => Number.isFinite(v)).map(([name, v]) => name + ' ' + Number(v.toFixed(2)) + ' V');
+  display('batteryLimits', (!b.profile && limits.length ? 'Provisional · ' : '') + limits.join(' · '));
+  const alert = element('batteryAlert');
+  alert.hidden = !warn;
+  alert.dataset.state = tone;
+  const warning = returning ? 'Low battery · Returning home'
+    : batteryLocked && !stale ? status + ' · Arming blocked' : status;
+  if (element('batteryWarning').textContent !== warning) display('batteryWarning', warning);
+  display('batteryReading', stale ? '' : value);
+}
+
 function updateButtons() {
   const held = heldDirections();
   for (const button of directionButtons) {
     button.disabled = !canDrive();
     button.dataset.held = String(held.has(button.dataset.dir) && canDrive());
   }
-  element('arm').disabled = driveStale || !drive?.online || Boolean(drive.estop || drive.fault || enabledHere || actionPending);
+  element('arm').disabled = batteryLocked || driveStale || !drive?.online || Boolean(drive.estop || drive.fault || enabledHere || actionPending);
   element('arm').textContent = enabledHere ? 'Web controls armed' : 'Arm web controls';
   element('stop').disabled = !drive || stopPending;
 }
@@ -522,7 +579,6 @@ function showDrive(status) {
   if (!status) {
     display('driveState', 'Offline', 'fault');
     display('driveHint', 'Waiting for the motor controller.');
-    display('battery', '— V');
     display('wheelSpeed', '— RPM');
     element('speedRow').replaceChildren();
     updateButtons();
@@ -538,6 +594,8 @@ function showDrive(status) {
     [state, tone, hint] = ['Fault', 'fault', 'Motor controller fault ' + status.fault + '.'];
   } else if (ultrasonicStop) {
     [state, tone, hint] = ['Proximity stop', 'waiting', ultrasonicStop];
+  } else if (batteryLocked && !status.armed) {
+    [state, tone, hint] = ['Battery lock', 'fault', 'Check battery status before arming.'];
   } else if (enabledHere) {
     [state, tone, hint] = ['Armed', 'live', 'Hold an arrow to drive. Release to stop moving.'];
   } else if (status.armed) {
@@ -545,7 +603,6 @@ function showDrive(status) {
   }
   display('driveState', state, tone);
   display('driveHint', hint);
-  display('battery', Number.isFinite(status.volts) ? status.volts.toFixed(1) + ' V' : '— V');
   display('wheelSpeed', status.rpm ? status.rpm.join(' / ') + ' RPM' : '— RPM');
 
   const row = element('speedRow');
@@ -1007,6 +1064,7 @@ function showTelemetry(data) {
   observeClock(data.clock_ms);
   const rpm = data.lidar?.measuredRpm;
   lidarRate = Number.isFinite(rpm) ? ' · ' + (rpm / 60).toFixed(1) + ' Hz' : '';
+  showBattery(data, Date.now() + driveOffset - data.clock_ms > 1800);
   ultrasonicStop = data.ultrasonic_stop || '';
   if (data.drive) {
     driveReceived = performance.now();
@@ -1467,6 +1525,7 @@ function checkFreshness() {
     display('cameraState', now - cameraReceived > 9000 ? 'Last frame' : 'Delayed', 'waiting');
   }
   if (telemetryReceived && now - telemetryReceived > 1800) {
+    showBattery(null, true);
     const offline = now - telemetryReceived > 9000;
     display('connection', offline ? 'Bot offline' : 'Connection delayed', offline ? 'fault' : 'waiting');
     display('lidarState', lastScanCount ? 'Last scan · ' + lastScanCount + ' points' : 'Waiting for scan');

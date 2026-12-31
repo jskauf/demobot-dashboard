@@ -19,13 +19,19 @@ function numbers(source, fields) {
   return result;
 }
 
+function traceDrive(d, rpm) {
+  return {...numbers(d, 'online armed fault estop volts volts_sample_id volts_mono_ms level rpm_stamp_ms rpm_sample_id status_received_ms'),
+    ...(d?.battery ? {battery:{state:text(d.battery.state),
+      ...numbers(d.battery,'locked trend_v_min auto_return')}} : {}), rpm};
+}
+
 function record(data, state, meta, seq, dropped, stamp) {
   // Never serialize the raw drive, route, or configuration objects. They
   // also contain the private control lease, operator ID and PIN.
   const m = data?.mapping, d = data?.drive, l = data?.lidar;
   const gridId = meta.gridId ?? state.mapId;
   const status = {
-    seq, dropped, time_ms: stamp,
+    seq, dropped, time_ms: stamp, ...numbers(state, 'batteryHome'),
     ...numbers(state, 'running nextGoal level loopToStart scanId mapId scanAgeMs planAgeMs poseAgeMs poseStampMs poseReceiptAgeMs poseEmittedMs mapOdomStampMs odomStampMs odomWheelSampleId odomWheelStampMs rpmSampleId rpmStampMs rpmAgeMs'),
     ...numbers(state, 'correctionAngle'),
     requestedMapId: Number.isSafeInteger(m?.id) ? m.id : null,
@@ -64,7 +70,7 @@ function record(data, state, meta, seq, dropped, stamp) {
   }
   return JSON.stringify([status, {
     ...numbers(data, 'clock_ms'), ros: numbers(data?.ros, 'online'),
-    drive: {...numbers(d, 'online armed fault estop volts level rpm_stamp_ms rpm_sample_id status_received_ms'), rpm: status.rpm},
+    drive: traceDrive(d, status.rpm),
     mapping: {...numbers(m, 'id trajectory_id wheels_online pose_stamp_ms pose_received_ms pose_emitted_ms map_odom_stamp_ms odom_stamp_ms wheel_sample_id wheel_stamp_ms home_ticket'),
       reset: numbers(m?.reset, 'ticket pending'), pose: vector(m?.pose), odom_pose: vector(m?.odom_pose), map_odom: vector(m?.map_odom),
       ...(m?.pivot_clearance ? {pivot_clearance:{
@@ -193,7 +199,7 @@ function createRouteTrace({cacheDir = path.join(os.homedir(), '.cache'), maxByte
       const drive = data.drive;
       const packet = {
         clock_ms:data.clock_ms, ros:{online:data.ros?.online}, load:data.load,
-        drive:drive && {...numbers(drive, 'online armed fault estop volts level rpm_stamp_ms rpm_sample_id status_received_ms'),rpm:drive.rpm},
+        drive:drive && traceDrive(drive, drive.rpm),
         mapping:{...data.mapping, floor:undefined},
         lidar:repeat ? {...l, points:undefined} : l,
         ultrasonic:data.ultrasonic, ultrasonic_stop:data.ultrasonic_stop,

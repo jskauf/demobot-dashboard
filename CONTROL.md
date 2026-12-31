@@ -221,3 +221,51 @@ row. Compare sharedMiss, sharedSnapshot, commandResumeUs minus commandEnqueuedUs
 and motorDecodedUs minus motorSendUs. Match the interval with the CPU window
 ending at cpuSampleMs. Consecutive channelRunqueueUs differences are meaningful
 only within the same channelTid. Compare the motor slot counter separately.
+
+## Battery monitoring and automatic Home return
+
+Tap the voltage in the header for battery details above Wi-Fi health. The
+motor controller reports loaded voltage at 2 Hz. A 30-second trend becomes
+available after ten seconds. The dashboard shows delayed readings separately.
+Voltage alone cannot establish charge percentage or available driving time.
+
+Use the 8S LiFePO₄ motor policy in botbox-pi, documented in
+`botdrive/OUTPUTS.md`. The defaults are initial operating thresholds for
+this robot. Validate them against real pack behavior under load.
+
+| At or below | Required duration | Action |
+| --- | --- | --- |
+| 25.8 V | 3 s | Show a persistent low-battery warning |
+| 25.4 V | First reading | Block new arming |
+| 25.4 V | 2 s | Brake, then divert an eligible active Slow waypoint route or disarm |
+| 23.6 V | 1 s | Stop and disable drive, including a return in progress |
+| 22.4 V | First reading | Stop and disable drive immediately |
+
+Only a Slow waypoint route started from the dashboard can divert. At route
+start the Pi records the verified floor identity, map ticket and dashboard
+Home. A route start point may be different. Manual, voice, Follow, scan,
+Medium and Fast sessions stop at reserve. A parked robot never arms itself.
+The dashboard tab and network connection are outside the control loop.
+
+The existing runner brakes and waits for fresh zero wheel speeds and a new
+LiDAR revolution. Its private arm session and owner must still match. The
+controller retires the original plan, retains measured obstacles and requires
+a full path to the exact Home point. An alternate endpoint cannot count as
+Home. Normal scan, localization, E-stop, ultrasonic, stall and clearance
+checks stay active. The handoff expires after five seconds and the entire
+diversion after three minutes. Arrival requires stopped wheels, consistent
+odometry and a new scan within 15 cm of Home. Stop cancels the return.
+The original route never resumes automatically.
+
+On stale motor voltage the motor service stops independently at two seconds.
+A reserve or critical latch clears after 15 seconds above 26.4 V while
+stationary and disarmed. The latches are held in memory for the current
+motor-service instance. Restarting requires a fresh voltage before arming.
+Motor shutdown does not remove power from the Raspberry Pi.
+
+Install the matching motor and dashboard versions together while parked and
+disarmed. The motor service needs both `botdrive.py` and `battery_policy.py`.
+The dashboard needs `battery_guard.py` alongside the updated route and web
+files. Check the root `battery` object on `/api/telemetry` and confirm that
+`drive.volts_sample_id` advances while parked. A legacy motor service can
+only supply the voltage display. Verify Home and position after restart.

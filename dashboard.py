@@ -4,6 +4,7 @@ import argparse
 import sys
 from control_bus import ADDRESS, Service, profile, channel_delay
 from motor_link import MotorLink
+from battery_guard import BatteryGuard, home_target
 from decision_slot import DRIVE_MAX_AGE
 from correction_clock import FrameReview
 import asyncio
@@ -73,6 +74,7 @@ drive_turn_gain = 0.6
 lock = threading.RLock()
 drive_lock = threading.RLock()
 drive_snapshots = DriveSnapshots()
+battery = BatteryGuard()
 sensor_update = threading.Condition(lock)
 sensor_revision = 0
 scan_received = threading.Event()
@@ -818,7 +820,7 @@ def botdrive(path, data=None):
         if path in ('/cmd', '/status'):
             if path == '/cmd' and (data.get('v') or data.get('w')):
                 current = sample('drive_status',.55)[1] or {}
-                if current.get('web_arm_session'):
+                if current.get('web_arm_session') and 'arm_session' not in data:
                     data = dict(data, arm_session=current['web_arm_session'])
             code,status = motor_link.call(path,data)
             if code != 200:
@@ -833,7 +835,8 @@ def botdrive(path, data=None):
         reply = {key: status[key] for key in (
             'drive_generation', 'drive_seq', 'drive_skipped_slots', 'drive_ticks', 'rpm_mono_ms', 'odom_rpm',
             'wheel_target_hz', 'wheel_armed_hz', 'wheel_overruns',
-            'armed', 'online', 'estop', 'fault', 'volts', 'level', 'levels',
+            'armed', 'online', 'estop', 'fault', 'volts', 'volts_mono_ms', 'volts_sample_id',
+            'battery', 'battery_braked', 'level', 'levels',
             'message', 'web_arm_session', 'driver', 'rpm', 'rpm_stamp_ms', 'rpm_sample_id', 'remote', 'pin', 'mine', 'follow_active', 'follow_capable',
         ) if key in status}
         if code == 200:
@@ -935,7 +938,7 @@ bearings = BearingFeed(camera_source, people)
 follow = FollowService(ROOT, drive_lock, botdrive, send_follow, follow_snapshot, follow_interlock, inputs,
                        latest_grid=latest_follow_grid,windows=FollowWindows)
 
-def forward_motion(data, route_token=None, *, voice_ack=False, spin=False, following=False):
+def forward_motion(data, route_token=None, *, voice_ack=False, spin=False, following=False, battery_home=False):
     global last_web_motion
     with drive_lock:
         moving = bool(data['v'] or data['w'])
@@ -950,6 +953,28 @@ def forward_motion(data, route_token=None, *, voice_ack=False, spin=False, follo
             return 409, {'error': 'Wait for map localization'}
         if route_token is not None and not routes.valid_command(route_token, data['id'], moving):
             return 409, {'error': 'The onboard route has ended'}
+        if moving or route_token is not None:
+            drive = sample('drive_status', .55)[1] or {}
+            if (route_token and battery.trip is None and
+                    (drive.get('battery') or {}).get('state') == 'reserve'):
+                # The first brake from the 40 Hz worker may beat watch_drive.
+                # Capture the current route before it publishes 'holding'.
+                battery.watch(sys.modules[__name__], drive)
+                if not routes.valid_command(route_token, data['id'], moving):
+                    return 409, {'error': 'Battery reserve · route stopped'}
+        if moving:
+            if not battery.permit(sys.modules[__name__], drive, route_token, battery_home):
+                # A command decided just before the reserve transition can
+                # still be in flight. Brake it while the same runner diverts.
+                if (not battery_home and route_token and routes.battery_target
+                        and (drive.get('battery') or {}).get('state') == 'reserve'):
+                    data = dict(data, v=0, w=0)
+                    moving = False
+                else:
+                    if battery.trip is not None:
+                        routes.stop('Battery return cancelled', block_zero=True)
+                        botdrive('/stop', {})
+                    return 409, {'error': 'Battery protection · motion blocked'}
         if moving and route_token is None and not voice_ack and not spin and not following:
             if follow.session and data.get('id')==follow.session['id']:
                 follow.stop('Manual control')
@@ -966,9 +991,16 @@ def forward_motion(data, route_token=None, *, voice_ack=False, spin=False, follo
                 last_web_motion = (0.0, 0.0, 0.0)
             report_sonar(channel)
             return 409, {'error': sample('ultrasonic_stop', math.inf)[1]}
+        if route_token is not None and moving:
+            # Pin every route command to its original arm epoch.
+            data = dict(data, arm_session=routes.arm_session)
+            if battery_home:
+                data['battery_home'] = True
         code, status = botdrive('/cmd', data)
         if code == 200 and status.get('mine'):
-            if status.get('armed'):
+            if status.get('battery_braked'):
+                last_web_motion = (0.0, 0.0, 0.0)
+            elif status.get('armed'):
                 last_web_motion = (time.monotonic(), linear, yaw)
             if moving:
                 if route_token is None and not voice_ack and not spin and not following:
@@ -987,6 +1019,7 @@ def watch_drive():
             voice.watch(status)
             if status and sonar_stops and status.get('armed'):
                 stop_approach(status)
+            battery.watch(sys.modules[__name__], status)
         due = next_slot(due, .04 if sweep.key else .05, time.monotonic())
         stop_event.wait(max(0., due - time.monotonic()))
 
@@ -1161,6 +1194,7 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
             navigation = frame
     packet = {
         **({'navigation': navigation} if navigation else {}),
+        'battery': battery.report(drive_status),
         'camera': {'id': camera_id},
         'lidar': lidar_data,
         'slam_wall_restore': map_library.wall_restore,
@@ -1578,7 +1612,7 @@ class Handler(BaseHTTPRequestHandler):
                             voice.cancel('Route controlled manually')
                         else:
                             voice.cancel('Route controlled manually')
-                            response = routes.start(data, botdrive)
+                            response = routes.start(data, botdrive, battery_target=home_target(sys.modules[__name__]))
                 self.send(*response)
             except (KeyError, TypeError, ValueError, OverflowError):
                 self.send(400, {'error': 'Invalid route or voice request'})
