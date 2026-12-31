@@ -8,10 +8,11 @@ import struct
 import threading
 import time
 
-from sprayer_can import COMMAND_ID, STATUS_ID, FRAME, MAX_AGE, Sprayer, decode
+from sprayer_can import (COMMAND_ID, STATUS_ID, FRAME, MAX_AGE, PERIOD,
+                         FAULT_TIMEOUT, FAULT_BAD_FRAME, FAULT_CAN, Sprayer, decode)
 
 IDLE = 30.0
-ACK_LIMIT = .1
+ACK_LIMIT = PERIOD
 
 
 def drive_block(drive, now_ms):
@@ -26,6 +27,7 @@ def drive_block(drive, now_ms):
     if not isinstance(stamp, (int, float)) or not 0 <= now_ms - stamp <= 750:
         return 'Waiting for wheel feedback'
     if (drive.get('armed') is not False or drive.get('rpm') != [0, 0]
+            or drive.get('odom_rpm', drive.get('rpm')) != [0, 0]
             or drive.get('driver') or drive.get('follow_active')):
         return 'Park and disarm the drive'
     return ''
@@ -60,7 +62,10 @@ class SprayerService:
         self.confirmed = False
 
     def _cancel(self):
-        self.node.stop()
+        # While we own the board, believe a fresh ON report even if it
+        # disagrees with our last ACK. A passive listener never takes over.
+        state = self.node.status
+        self.node.stop(reported_on=bool(self.owner and state and state.flags))
         self.owner = None
         self.confirmed = False
         self.until = -math.inf
@@ -75,25 +80,28 @@ class SprayerService:
             return 'Another sprayer controller detected'
         if self.error or state is None or not 0 <= now - self.node.received < MAX_AGE:
             return self.error or 'Waiting for sprayer'
-        if state.errors or state.faults & 4:
+        if state.errors or state.faults & FAULT_CAN:
             return 'CAN fault'
-        if state.faults & 2:
-            return 'Bad command frame'
-        if state.faults & ~7:
+        if state.faults & FAULT_BAD_FRAME:
+            return 'Bad CAN frame · check controller and reset board'
+        if state.faults & ~(FAULT_TIMEOUT | FAULT_BAD_FRAME | FAULT_CAN):
             return 'Unknown board fault'
-        if state.faults & 1 and (state.flags or self.confirmed):
+        if state.faults & FAULT_TIMEOUT and (state.flags or self.confirmed):
             return 'Board timeout'
+        if not self.owner and (self.node.off_due or self.node.shutdown_at is not None):
+            return 'Waiting for outputs off'
         if not self.owner and state.flags:
             return 'Unexpected active pump'
         return self.interlock()
 
-    def _check(self, now):
+    def _check(self, now, *, receiving=False):
         if not self.owner:
             return
         node = self.node
         if (self._reason(now) or now >= self.until or
                 (any(node.wanted) and now - self.last_hold >= MAX_AGE) or
-                (node.pending and now - node.sent >= ACK_LIMIT) or
+                (node.pending and (now - node.sent > ACK_LIMIT + 1e-9 or
+                                   (not receiving and now - node.sent >= ACK_LIMIT))) or
                 (self.confirmed and not node.ready)):
             self._cancel()
 
@@ -108,6 +116,9 @@ class SprayerService:
                         ready=bool(self.owner and node.ready and not reason),
                         pin=bool(self.pin), reason=reason, clockMs=int(now*1000),
                         applied=list(state.applied) if state else None,
+                        sequence=state.sequence if state else None,
+                        commands=state.count if state else None,
+                        feedbackAgeMs=int((now-node.received)*1000) if state else None,
                         faults=state.faults if state else None,
                         errors=state.errors if state else None,
                         version=state.version if state else None)
@@ -120,7 +131,7 @@ class SprayerService:
             action = data.get('action')
             if action == 'stop':
                 self._cancel()
-                return 200, {'stopped': True}
+                return 200, {'stopRequested': True}
             self._check(now)
             if action == 'enable':
                 supplied = data.get('pin', '')
@@ -173,9 +184,12 @@ class SprayerService:
                     return
                 if decode(packet) is None:
                     return
-                self._check(now)
+                self._check(now, receiving=True)
+                awaiting = self.node.pending is not None
                 self.node.receive(packet, now)
                 self.error = ''
+                if self.owner and awaiting and not self.node.pending and not self.node.ready:
+                    self._cancel()
                 if self.owner and self.node.ready:
                     self.confirmed = True
                 self._check(now)

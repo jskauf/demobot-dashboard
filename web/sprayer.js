@@ -28,17 +28,20 @@
     const f = feedback;
     enable.disabled = Boolean(!f?.online || f.reason || f.enabled || pending || session);
     state.textContent = !f?.online ? 'Offline' : f.errors || (f.faults & ~1) ? 'Fault' :
-      f.applied?.some(Boolean) ? 'Spraying' : !session && f.enabled ? 'In use' :
+      f.applied?.some(Boolean) ? 'Outputs active' : !session && f.enabled ? 'In use' :
       session ? (f.ready ? 'Ready' : 'Checking') : 'Connected';
     state.dataset.state = !f?.online ? 'waiting' : f.reason ? 'fault' : 'live';
-    message.textContent = notice || f?.reason || (session ?
+    message.textContent = notice || f?.reason || (!f?.online ? 'Waiting for sprayer' : session ?
       'Release to stop. Each valve follows its pump.' : 'Set a speed and enable while parked.');
     el('sprayerBus').textContent = f?.online ?
-      'CAN · v' + f.version + (f.errors ? ' · EFLG 0x' + f.errors.toString(16) : '') : 'CAN · 500 kbps';
+      'CAN · v' + f.version + (f.errors ? ' · EFLG 0x' + f.errors.toString(16) :
+        f.faults & 1 ? ' · Idle timeout' :
+        Number.isInteger(f.sequence) ? ' · Seq ' + f.sequence + ' · Count ' + f.commands : '') :
+      'CAN · 500 kbps';
     pumps.forEach((p, i) => {
       p.value.textContent = p.input.value + '%';
       p.applied.textContent = !f?.online ? 'No feedback' : f.applied[i] ?
-        'Applied ' + f.applied[i] + '% · valve open' : 'Off · valve closed';
+        'Output ' + f.applied[i] + '% · valve commanded open' : 'Output off · valve commanded closed';
       p.button.disabled = !ready() || Number(p.input.value) === 0;
       p.button.dataset.held = String(p.contact !== null);
     });
@@ -179,7 +182,10 @@
     if (document.hidden && (session || pending)) cancel();
   });
   setInterval(() => {
-    if (session && !fresh()) cancel('Control link expired');
+    if (session && !fresh()) {
+      feedback = null;
+      cancel('Control link expired');
+    }
     else if (held()) void send();
   }, 80);
   render();
