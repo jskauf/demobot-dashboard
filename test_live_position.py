@@ -89,6 +89,44 @@ class Detector(unittest.TestCase):
             self.assertIsNone(self.d.candidate)
             self.assertFalse(r['confirmed'])
 
+    def test_foreground_requires_stable_background_and_independent_visible_walls(self):
+        # A temporary nearer arc replaces 100 of 172 previously visible rays.
+        # The other 72 still match in three independent directions.
+        yy, xx = np.indices(self.grid['free'].shape)
+        self.grid['distance'] = np.abs(np.hypot(yy-250, xx-250)*.01 - 2.)
+        def sweep(index, close=False, turn=False, sparse=False):
+            frame = sample(100.+index*.1, index)
+            angles = list(range(100)) + [a+i for a in (130, 210, 300) for i in range(24)]
+            if sparse:
+                angles = angles[:-24]
+            points = [[a, .7 if a<100 and close else 2., 48] for a in angles]
+            return replace(frame, scan={**frame.scan, 'points': points},
+                           odom=[0., 0., .1 if turn else 0.])
+        for i in (1,2):
+            self.assertEqual(self.d.observe(self.grid, sweep(i))['state'], 'agree')
+        for i in range(3,9):
+            f = sweep(i, close=True)
+            self.assertEqual(wall_check(self.grid, f.scan, f.geometry, f.pose)['state'], 'disagree')
+            result = self.d.observe(self.grid, f)
+            self.assertFalse(result['drift'])
+            self.assertEqual(result['state'], 'uncertain')
+            self.assertEqual(result['visible_state'], 'agree')
+            self.assertEqual(result['raw_state'], 'disagree')
+            self.assertEqual(result['occluded'], 100)
+            self.assertEqual(self.d.good, 0)
+        self.assertEqual(self.d.observe(self.grid, sweep(9))['state'], 'agree')
+        for flags in [dict(sparse=True), dict(turn=True)]:
+            d = DriftReview()
+            for i in (1,2):
+                d.observe(self.grid, sweep(i))
+            for i in range(3,8):
+                result = d.observe(self.grid, sweep(i, close=True, **flags))
+            self.assertTrue(result['drift'])
+        # Permanent change must eventually be treated as conflicting evidence.
+        for i in range(10,34):
+            result = self.d.observe(self.grid, sweep(i, close=True))
+        self.assertTrue(result['drift'])
+
     def test_single_direction_does_not_warn(self):
         f = sample(100., 1)
         partial = dict(f.scan, points=[[i/2, 1., 1] for i in range(80)])

@@ -94,6 +94,8 @@ def command(d, request):
                 return reject('Drive authorization changed')
         validated = time.monotonic_ns()
         cmd = dict(id=source,pin=d.routes.pin,v=v,w=w)
+        if moving and type(request.get('wallEpoch')) is int:
+            cmd['_wall_epoch'] = request['wallEpoch']
         if request.get('batteryHome') is True:
             code,reply = d.forward_motion(cmd,token,battery_home=True)
         else:
@@ -103,6 +105,8 @@ def command(d, request):
         if code != 200:
             return reject(reply.get('error','Drive command rejected'),code)
         state = {k:reply.get(k) for k in ('armed','online','mine','fault','estop')}
+        if reply.get('wallHeld'):
+            state['wallHeld'] = True
         state['timing'] = dict(d.motor_link.timing,lockWaitMs=wait)
         if request.get('profile') is True:
             state['timing'].update(commandQueuedUs=queued//1000,commandLockedUs=locked//1000,

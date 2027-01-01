@@ -66,6 +66,53 @@ class LocalRunner(fixture.Startup):
         self.commands.append((command['v'],command['w']))
         return 200,dict(self.drive(),mine=True)
 
+    def test_live_conflict_brakes_inflight_command_and_replans_same_waypoint(self):
+        from route_localization import RouteLocalization
+        gate=RouteLocalization()
+        d=self.d
+        d.invalidate_decision=Mock()
+        d.map_library=NS(instance='ros',active_id='map',position_status={},blocked=False)
+        def motor(path,data):
+            self.assertEqual(path,'/cmd')
+            self.commands.append((data['v'],data['w']))
+            return 200,dict(self.drive(),mine=True)
+        d.botdrive=motor
+        def forward(command,token):
+            if command['v'] or command['w']:
+                if len(self.commands)==2:
+                    # The controller read a clear snapshot before the worker
+                    # reported the conflict. Exercise the final dispatch check.
+                    d.map_library.position_status=dict(state='disagree',drift=True)
+                if not gate.poll(d,moving=True,echo=command.get('_wall_epoch')):
+                    return 200,dict(self.drive(),mine=True,wallHeld=True)
+            return self.forward(command,token)
+        d.forward_motion=forward
+        def read():
+            t=self.telemetry()
+            with d.drive_lock:
+                if d.map_library.position_status.get('state')=='agree':
+                    d.map_library.position_status['stamp']=time.time()-.01
+                gate.poll(d)
+                check=gate.snapshot(d.routes.token)
+                t['mapping']['wheel_stamp_ms']=t['clock_ms']-5
+                if check:t['mapping']['wall_check']=check
+            return t
+        d.telemetry=read
+        inputs=dict(id='abcdefgh',pin='sim-pin',level=0,loopToStart=False,
+                    startPose=[0,0,0],goals=[[1.,0]])
+        code,reply=self.service.start(inputs,lambda *_:(200,self.drive()))
+        self.assertEqual(code,200)
+        self.wait_for(lambda:gate.pending)
+        self.wait_for(lambda:self.service.state.get('motion')=='holding')
+        self.assertEqual(self.commands[-1],(0,0))
+        self.assertTrue(all(pair==(0,0) for pair in self.commands[2:]))
+        d.map_library.position_status=dict(state='agree',drift=False,stationarySupport=True)
+        self.wait_for(lambda:not gate.pending and self.commands[-1][0]>0)
+        self.assertEqual(self.service.state['routeId'],reply['routeId'])
+        self.assertEqual(self.service.state['goals'],inputs['goals'])
+        self.shutdown()
+        self.assertEqual(self.commands[-1],(0,0))
+
     def test_route_trace_separates_supervisor_delay_from_motor_timing(self):
         # Exercise the real Node runner, private socket and Python dispatcher.
         forward=self.forward

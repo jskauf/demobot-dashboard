@@ -24,6 +24,46 @@ def wall_check(grid, scan, geometry, pose):
     return summarize(points, *ray_evidence(grid, points, pose))
 
 
+def foreground_evidence(grid, scan, geometry, pose, history):
+    """Compare only repeated, stationary sight lines with their former range.
+
+    A closer return remains a collision obstacle. This independent check can
+    explain missing wall evidence, never verify a pose or clear a drift hold.
+    """
+    mount = geometry['lidar']
+    origin = np.array([mount['x'], mount['y']])
+
+    def ranges(frame):
+        pts, bins = scan_points(frame, geometry, degrees_per_bin=1., with_bins=True)
+        out = np.full(360, np.nan)
+        out[bins] = np.linalg.norm(pts-origin, axis=1)
+        return out
+
+    # Require consistent background in two prior sweeps. No interpolating
+    # across masked beams, unknown ranges, or missing measurements.
+    a, b = (ranges(old) for old in history)
+    far = np.minimum(a, b)
+    far[np.abs(a-b) > .12] = np.nan
+    points, bins = scan_points(scan, geometry, degrees_per_bin=.5, with_bins=True)
+    if not len(points):
+        return None
+    known, hit, dist = ray_evidence(grid, points, pose)
+    now = np.linalg.norm(points-origin, axis=1)
+    shorter = known & ~hit & (now <= 1.5) & (far[bins//2]-now >= .35)
+    # Scattered solitary misses are not a moving foreground. Require a
+    # contiguous angular cluster and retain every agreeing endpoint.
+    mask = np.zeros(360, dtype=bool)
+    mask[bins[shorter]//2] = True
+    cluster = mask & (np.roll(mask, 1) | np.roll(mask, -1))
+    hidden = shorter & cluster[bins//2]
+    if hidden.sum() < 6:
+        return None
+    visible = summarize(points, known & ~hidden, hit, dist)
+    return dict(occluded=int(hidden.sum()), visible_support=visible['support'],
+                visible_known=visible['known'], visible_sectors=visible['sectors'],
+                visible_state=visible['state'], matching_sectors=int(sectors(points[hit])))
+
+
 def ray_evidence(grid, points, pose):
     """Return known, agreeing, and distance arrays in input ray order."""
     # Work per ray, never over the full map. A wall may fall just across a

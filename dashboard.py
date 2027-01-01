@@ -44,6 +44,7 @@ from lidar_rates import ScanRate, stable_pose
 from lidar_motion import motion_window, midpoint_odom, missed_odometry
 from map_sweep import MapSweep, NeedsSeed
 from route_service import RouteService
+from route_localization import RouteLocalization
 from home_scan import parked_view
 from voice_service import VoiceService
 from person_detector import People
@@ -84,6 +85,7 @@ empty_floor = Edits()
 floor_edits = empty_floor
 pose_history = deque(maxlen=math.ceil(.6 / POSE_PERIOD))  # Preserve the LiDAR alignment window.
 frame_review = FrameReview()
+route_localization = RouteLocalization()
 home_history = deque(maxlen=12)
 routes = RouteService(ROOT, drive_lock, lambda ticket: settled_sample(ticket),
                       lambda ticket: home_view(ticket))
@@ -93,7 +95,7 @@ voice = VoiceService(
     ROOT, drive_lock, routes, lambda *args: botdrive(*args),
     lambda: (telemetry(), sample('map', math.inf), robot_geometry),
     lambda command: forward_motion(command, voice_ack=True),
-    lambda: (map_reset['ticket'], map_reset['pending'] or map_library.blocked),
+    lambda: (map_reset['ticket'], map_reset['pending'] or map_library.blocked or map_library.wall_conflict or map_library.waiting_after_save),
     spin_inputs=lambda: voice_turn_inputs(),
     move_inputs=lambda: voice_move_inputs(),
 )
@@ -237,6 +239,18 @@ def map_parked(action):
         return 'Waiting for fresh wheel speeds'
     if drive.get('rpm') != [0, 0]:
         return 'Park the robot before saving or loading a map'
+    if action == 'save':
+        # Called while holding drive_lock. The cached stream may predate
+        # a just-acknowledged arm, so confirm against the motor service.
+        if voice.status()['enabled'] or sweep.key:
+            return 'Stop voice control and scanning before saving'
+        if drive.get('armed') is not False or drive.get('driver') or drive.get('follow_active'):
+            return 'Press Stop to disarm before saving the map'
+        code, live = botdrive('/status')
+        if (code != 200 or not live.get('online') or live.get('armed') is not False or
+                live.get('driver') or live.get('follow_active') or live.get('rpm') != [0,0] or
+                not -.05 <= time.time() - (live.get('rpm_stamp_ms') or 0)/1000 <= .9):
+            return 'Wait for a parked, disarmed drive before saving'
     if action == 'load' and drive.get('armed'):
         return 'Press Stop to disarm the drive before loading a map'
     return ''
@@ -942,6 +956,8 @@ def forward_motion(data, route_token=None, *, voice_ack=False, spin=False, follo
     global last_web_motion
     with drive_lock:
         moving = bool(data['v'] or data['w'])
+        if moving and map_library.saving:
+            return 409, {'error':'Map save in progress · wait until it finishes'}
         if following:
             if not follow.session or data.get('follow')!=follow.session['token'] or follow_interlock():
                 return 409, {'error':'Follow was revoked'}
@@ -975,6 +991,15 @@ def forward_motion(data, route_token=None, *, voice_ack=False, spin=False, follo
                         routes.stop('Battery return cancelled', block_zero=True)
                         botdrive('/stop', {})
                     return 409, {'error': 'Battery protection · motion blocked'}
+        if route_token is not None:
+            echo = data.pop('_wall_epoch', None)
+            if moving and not route_localization.poll(sys.modules[__name__], moving=True, echo=echo):
+                if not routes.valid_command(route_token, data['id'], True):
+                    return 409, {'error':'Route stopped · check map position'}
+                # A command computed from an earlier snapshot may race a
+                # supervisor brake. Never acknowledge it as forward motion.
+                code, ack = botdrive('/cmd', dict(data, v=0, w=0, arm_session=routes.arm_session))
+                return code, dict(ack, wallHeld=True)
         if moving and route_token is None and not voice_ack and not spin and not following:
             if follow.session and data.get('id')==follow.session['id']:
                 follow.stop('Manual control')
@@ -1016,6 +1041,8 @@ def watch_drive():
         code, _ = botdrive('/status')
         with drive_lock:
             status = sample('drive_status', .35)[1] if code == 200 else None
+            if routes.proc is not None:
+                route_localization.poll(sys.modules[__name__])
             voice.watch(status)
             if status and sonar_stops and status.get('armed'):
                 stop_approach(status)
@@ -1115,6 +1142,9 @@ def telemetry(compact=False, *, viewer=False, sensor_bridge=False, decision=Fals
     map_id, _ = latest('map', math.inf)
     trajectory_id, _ = latest('trajectory', math.inf)
     _, pose = latest('map_pose', 4)
+    wall = route_localization.snapshot(routes.token)
+    if wall and pose:
+        pose = dict(pose, wall_check=wall)
     drive_status = None if split_drive else latest('drive_status', DRIVE_MAX_AGE)[1]
     readings = [] if split_sonar else [latest(f'ultrasonic_{ch}', SONAR_MAX_AGE) for ch in channels]
     sonar = latest('ultrasonic_stop',math.inf)[1] or ''
@@ -1595,6 +1625,9 @@ class Handler(BaseHTTPRequestHandler):
                                 self.send(409, {'error':'Stop following first'})
                                 return
                             follow.stop('Route stopped')
+                        if self.path == '/api/route/start' and map_library.waiting_after_save:
+                            self.send(409, {'error':'Waiting for a fresh position after map save'})
+                            return
                         if self.path == '/api/route/start' and (map_library.blocked or map_library.wall_conflict):
                             self.send(409, {'error': 'Verify the loaded map position before starting a route'})
                             return
@@ -1630,7 +1663,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(503, {'error': 'Mapping service unavailable'})
                 return
             with drive_lock:
-                if map_library.operation['state'] == 'working':
+                if map_library.saving or map_library.operation['state'] == 'working':
                     self.send(409, {'error': 'Wait for the current map operation'})
                     return
                 follow.stop('Map reset')
@@ -1702,6 +1735,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(409, {'error':'Stop the scan first'})
                 return
             if action == 'arm':
+                if map_library.saving:
+                    self.send(409, {'error':'Map save in progress · wait until it finishes'})
+                    return
                 if map_library.loading or (data.get('voice') is True and map_library.blocked):
                     self.send(409, {'error': 'Wait for map localization'})
                     return

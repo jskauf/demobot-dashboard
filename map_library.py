@@ -57,6 +57,10 @@ class MapLibrary:
         self.map_restarted = map_restarted
         self.condition = threading.Condition()
         self.request = self.answer = None
+        # A timeout waiting for ROS does not cancel a delivered serializer.
+        # Only its matching completion or a replacement bridge can retire it.
+        self._saving_id = None
+        self._saved_at = 0.
         self.operation = {'state': 'idle', 'action': None, 'id': None, 'message': ''}
         self.active_id = None
         self.recovery = self.root / 'recovery.json'
@@ -84,8 +88,29 @@ class MapLibrary:
             return self.operation['state'] == 'working' and self.operation['action'] == 'load'
 
     @property
+    def saving(self):
+        with self.condition:
+            return self._saving_id is not None or (
+                self.operation['state'] == 'working' and self.operation['action'] == 'save')
+
+    @property
+    def waiting_after_save(self):
+        # Let the wall monitor finish rebuilding its saved raster before
+        # starting a new route. Unknown (new floor) is a valid fresh report.
+        with self.condition:
+            if self.saving:
+                return True
+            if self.operation.get('action') != 'save' or not self.active_id:
+                return False
+            status = self.position_status or {}
+            return (status.get('state') in (None, 'unavailable') or
+                    (status.get('stamp') or 0) <= self._saved_at)
+
+    @property
     def blocked(self):
-        return self.loading or self.unverified or self.position_lost
+        with self.condition:
+            return (self.operation['state'] == 'working' or self._saving_id is not None
+                    or self.unverified or self.position_lost)
 
     @property
     def wall_conflict(self):
@@ -189,6 +214,8 @@ class MapLibrary:
 
     def operation_update(self, **fields):
         with self.condition:
+            if self.operation.get('action') == 'save' and fields.get('state') in ('done','error'):
+                self._saved_at = time.time()
             self.operation.update(fields)
 
     def begin(self, action, data):
@@ -218,7 +245,7 @@ class MapLibrary:
             if seed is not None and not valid_pose(seed):
                 raise ValueError('Select a valid position and heading')
         with self.drive_lock, self.condition:
-            if self.operation['state'] == 'working':
+            if self.operation['state'] == 'working' or self._saving_id is not None:
                 return 409, {'error': 'A map operation is already running'}
             reason = self.parked(action)
             if reason:
@@ -273,6 +300,8 @@ class MapLibrary:
                 if self.selected_id:
                     self.active_id = None
                     self.unverified = self.awaiting_restore = True
+                if restarted:
+                    self._saving_id = None
                 if restarted and self.request:
                     self.answer = {'ok': False, 'reason': 'ROS restarted during the map operation'}
                     self.condition.notify_all()
@@ -280,11 +309,16 @@ class MapLibrary:
                     and time.monotonic() >= self.next_attempt):
                 restore = self.selected_id
                 self.next_attempt = time.monotonic() + 1.0
-            if (self.request and isinstance(result, dict) and result.get('id') == self.request['id']
-                    and type(result.get('ok')) is bool):
-                self.answer = result
-                self.condition.notify_all()
+            if isinstance(result, dict) and type(result.get('ok')) is bool:
+                if self._saving_id is not None and result.get('id') == self._saving_id:
+                    self._saving_id = None
+                    self._saved_at = time.time()
+                if self.request and result.get('id') == self.request['id'] and not restarted:
+                    self.answer = result
+                    self.condition.notify_all()
             request = None if self.answer is not None else self.request
+            if request and request['action'] == 'save':
+                self._saving_id = request['id']
         if restarted and self.selected_id:
             self.map_restarted()
         if restore:

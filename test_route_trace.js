@@ -22,7 +22,8 @@ test('full scan pairs with its decision, timing and geometry without credentials
   const privateData = {routeToken: 'private', driver: 'private', pin: 'private', web_arm_session: 'private'};
   const points = Array.from({length: 8192}, (_, i) => [i / 100, 0.41, 47]);
   const telemetry = {clock_ms: 1000, lidar: {id: 52, points, timed:true, scan_odom:[1,2,.3], scan_ticket:2, ...privateData}, ros: {online: true},
-    mapping: {id: 49, pose: [0, 1, 2], map_odom: [1, 2, .3], reset: {ticket: 2, ...privateData},
+    mapping: {floor:{scanId:51,stampMs:950,points:[[0,1]],motion:{ready:true,
+      tracks:[{id:5,x:.3,y:.4,vx:0,vy:1,predicted:false,...privateData}]}},id: 49, pose: [0, 1, 2], map_odom: [1, 2, .3], reset: {ticket: 2, ...privateData},
       pivot_clearance:{id:49,center:[0,1],ticket:2,radius:.48,poseMs:950,scanId:52,gridAgeMs:10,...privateData}},
     drive: {armed: true, rpm: [10, 11], volts_sample_id:52,
       battery:{state:'reserve',locked:true,trend_v_min:-.5,...privateData}, ...privateData},
@@ -51,6 +52,10 @@ test('full scan pairs with its decision, timing and geometry without credentials
   assert.equal(a.correctionAngle, 3.4);
   assert.deepEqual(a.blocker,{source:'occupied',x:2,y:3,cell:[3,4],gridId:43,cellSizeM:.01});
   assert.equal(a.check, 'grid mismatch');
+  assert.equal(a.movingScan,51);
+  assert.equal(a.movingStamp,950);
+  assert.deepEqual(a.movers,[{id:5,x:.3,y:.4,vx:0,vy:1,predicted:false}]);
+  assert.equal(first.mapping.floor,undefined);
   assert.equal(a.gridWaitMs, 110);
   assert.equal(a.gridMismatch, true);
   assert.equal(a.requestedMapId,49);
@@ -163,4 +168,30 @@ test('validated sweep reuse preserves every decision and the first acquisition',
   assert.equal(y.drive.armed,false);
   assert.deepEqual(y.lidar,x.lidar);
   assert.equal(b.seq,2);
+});
+
+test('passage brake stores replayable local cells once per revision without private state', async t => {
+  const {cacheDir,logs}=await fixture(t);
+  const trace=createRouteTrace({cacheDir});
+  const data={lidar:{id:10,points:[]},mapping:{wall_check:{epoch:1,blocked:false,checked:123,key:'secret'}}};
+  const grid={width:4,height:3,step:.05,origin:[0,0,0],crc:1234,private:'secret',
+    free:new Uint8Array(12).fill(1),edges:new Uint16Array(12)};
+  grid.free[6]=0;
+  grid.edges[6]=513;
+  const state={pose:[.1,.1,.2],mapId:7,passageCheck:{waiting:true,lateral:.047,
+    target:[1,2],oldTarget:[1,1],reason:'alignment',token:'secret'}};
+  for(let i=0;i<2;i++)trace.sample(data,state,{motion:'holding'},grid);
+  trace.sample(data,state,{motion:'holding'},{...grid,crc:1235});
+  await trace.close();
+  const rows=await logs();
+  assert.ok(!JSON.stringify(rows).includes('secret'));
+  const [a,b,c]=rows.map(r=>r[0]);
+  assert.equal(a.passageCheck.lateral,.047);
+  assert.equal(a.gridCrc,1234);
+  assert.equal(b.floorWindow,undefined);
+  assert.equal(c.floorWindow.crc,1235);
+  const unpack=k=>require('node:zlib').inflateRawSync(Buffer.from(a.floorWindow[k],'base64'));
+  assert.deepEqual(unpack('free'),Buffer.from(grid.free));
+  assert.equal(unpack('edges').readUInt16LE(12),513);
+  assert.equal(rows[0][1].mapping.wall_check.epoch,1);
 });

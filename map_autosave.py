@@ -96,7 +96,8 @@ def candidate(status, sample):
             or check.get('drift') or check.get('ambiguous') or check.get('state') in ('disagree','unavailable')
             or not m.get('pose') or not m.get('id') or not m.get('wheels_online') or m['reset']['pending']
             or not sample.get('ros',{}).get('online') or not drive.get('online') or drive.get('fault')
-            or drive.get('rpm')!=[0,0] or drive.get('follow_active') or drive.get('driver')
+            or drive.get('armed') is not False or drive.get('rpm')!=[0,0]
+            or drive.get('follow_active') or drive.get('driver')
             or not 0<=now-(drive.get('rpm_stamp_ms') or 0)<=500
             or not 0<=now-(m.get('pose_stamp_ms') or 0)<=350
             or not 0<=now-(sample['lidar'].get('stamp') or 0)*1000<=350):
@@ -186,7 +187,7 @@ class Autosave:
 
 def main():
     watch=Autosave()
-    print('Watching the active floor every five minutes. Only changed, verified maps are saved while parked.',flush=True)
+    print('Watching the active floor every five minutes. Only changed, verified maps are saved while parked and disarmed.',flush=True)
     while True:
         try:
             watch.tick(time.monotonic())

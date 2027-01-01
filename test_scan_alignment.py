@@ -11,7 +11,7 @@ import numpy as np
 
 from drift_review import Frame, at_scan_time, fresh_frame
 from live_position import LivePosition
-from scan_alignment import Alignment, Check, Sweep, direction, growing
+from scan_alignment import Alignment, Check, Sweep, direction, growing, persistent_offset
 from travel_model import TravelModel, MAX_BIAS, SLEW
 
 GEOM=json.loads(Path(__file__).with_name('geometry.json').read_text())
@@ -89,6 +89,43 @@ class Calibration(unittest.TestCase):
         self.assertFalse(growing(rows(.009,False)))
         self.assertFalse(growing(rows(-.009,offset=.16)))
         self.assertFalse(growing(rows(.009)[:7]))
+
+    def test_early_edit_guard_requires_consistent_held_out_evidence(self):
+        def checks(side=.08, gain=.21, travel=.05):
+            return [Check([i*travel,0.,0.],side,gain,True) for i in range(6)]
+        for offset in [.08,-.08]:
+            self.assertTrue(persistent_offset(checks(offset)))
+        for items in [checks()[:5], checks(.05), checks(gain=.1),
+                      checks(travel=.0), checks(travel=-.05)]:
+            self.assertFalse(persistent_offset(items))
+        for key, value in [('valid',False), ('side',-.08), ('side',.15),
+                           ('odom',[.25,.0,.2])]:
+            rows=checks()
+            setattr(rows[-1],key,value)
+            self.assertFalse(persistent_offset(rows))
+
+    def test_early_edit_guard_checks_current_walls_and_holds_across_turn(self):
+        a=Alignment()
+        a.checks.extend(Check([i*.05,0.,0.],.08,.23,True) for i in range(6))
+        a.samples.extend([(1.,.01),(2.,.01)])
+        angles=np.linspace(-1.2,1.2,120)
+        sweep=Sweep(sample(1),np.column_stack((np.cos(angles),np.sin(angles))))
+        def observe(miss, known=True):
+            n=len(sweep.points)
+            with patch('scan_alignment.ray_evidence', return_value=(
+                    np.full(n,known), np.full(n,known), np.full(n,miss))):
+                a.check_edits(None,sweep)
+            return a.defer_edits
+        # Even a sustained better fit cannot freeze edits at a good pose.
+        self.assertFalse(observe(.021))
+        self.assertFalse(observe(.10,False))
+        self.assertTrue(observe(.06))
+        a.break_chain()
+        self.assertTrue(observe(.02))
+        self.assertTrue(observe(.06,False))
+        self.assertTrue(observe(.02))
+        self.assertFalse(observe(.02))
+        self.assertAlmostEqual(a.estimate(3.),.01)
 
     def test_raw_input_is_aligned_independently(self):
         def packet(t,x):

@@ -50,13 +50,15 @@ class PositionGuard:
             conflict = observation['state']=='disagree' or (
                 self.first_bad is not None and residual_conflict(observation))
             status = {k: observation.get(k) for k in ('state','drift','support','known','hits','median','rays','stamp','scan_id',
-                     'source','extensionKnown','extensionSupport','newWallCells')}
+                     'source','extensionKnown','extensionSupport','newWallCells',
+                     'raw_state','occluded','visible_support','visible_known','visible_sectors',
+                     'visible_state','matching_sectors')}
             status.update(samples=self.samples, ambiguous=bool(self.first_bad is not None
                           and time.monotonic()-self.first_bad>=6 and conflict))
-            # Once sustained, keep the warning through a blind sector or a
-            # short run of better scans. DriftReview clears it on six matches.
-            status['wallConflict'] = bool(status['ambiguous'] or
-                (status['drift'] and (lib.position_status or {}).get('wallConflict')))
+            # DriftReview already requires four independent disagreements
+            # and clears only on six matches. Do not wait another six seconds
+            # for the ambiguity label before braking an active waypoint.
+            status['wallConflict'] = bool(status['drift'] or status['ambiguous'])
             # Relative voice moves use the already verified map frame. A
             # parked sequence can corroborate it even when a partial view
             # lacks the wall coverage for a fresh global fix.

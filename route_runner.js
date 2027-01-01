@@ -130,7 +130,7 @@ async function plannerThread() {
         // The controller compares known-free cells around the current leg when a grid arrives.
         const free = grid.free.slice(), single = grid.single?.slice(), edges = grid.edges?.slice();
         parentPort.postMessage({type, id: tile.id, ticket:tile.ticket, gridCacheHit, gridBuildMs,
-          grid: {width: grid.width, height: grid.height,
+          grid: {width: grid.width, height: grid.height, crc:packet.readUInt32BE(0),
           origin: grid.origin, step: grid.step, free, single, edges}},
           [free,single,edges].filter(Boolean).map(a=>a.buffer));
         if (!gridCacheHit) planner.prepare(grid);
@@ -296,7 +296,7 @@ function run() {
   let controller = null;
   let geometry = null;
   let latest = null;
-  let gridId = null;
+  let gridId = null, traceGrid = null;
   let resetTicket = null;
   let loadingGrid = false;
   let gridMismatchAt = null;
@@ -312,7 +312,7 @@ function run() {
   let occupancyKey;
   let inFlight = Promise.resolve();
   let previousTick = null, gridLoadMs = null;
-  let lastOutput, planSent, planTiming;
+  let lastOutput, planSent, planTiming, exitDecision;
   const gridTiming = {};
   const trace = createRouteTrace();
   const fd = Number(process.env.BOTBOX_DECISION_FD);
@@ -347,7 +347,7 @@ function run() {
     }), running, reason};
   }
 
-  async function send(v, w, stamps) {
+  async function send(v, w, stamps, wallEpoch) {
     let result;
     if (link) {
       // finish() has already awaited the last command. A sensor read can
@@ -356,6 +356,7 @@ function run() {
       const channel = finishing !== null && !v && !w && link.pending ?
         new RouteLink(controlPath) : link;
       result = await channel.call('command', {token:route.routeToken, id:route.id, v, w,
+        ...(wallEpoch ? {wallEpoch} : {}),
         ...(brake?.ready ? {batteryHome:true} : {}),
         time_ms:Date.now(), ticket:resetTicket, level:route.level}, 650, stamps);
     } else {
@@ -447,6 +448,7 @@ function run() {
       timing.gridCacheHit = message.gridCacheHit;
       timing.gridBuildMs = message.gridBuildMs;
       gridId = message.id;
+      traceGrid = message.grid;
       gridTiming.gridAcceptedUs=monoUs();
       gridMismatchAt = null;
       controller.setGridId(gridId, message.grid);
@@ -456,7 +458,11 @@ function run() {
         void finish(issue);
         return;
       }
-      if (controller.acceptPlan(message.result)) {
+      const accepted=controller.acceptPlan(message.result);
+      if (message.result.exitSearch) {
+        exitDecision={...message.result.exitSearch,accepted:accepted===true,receivedUs:monoUs()};
+      }
+      if (accepted) {
         planTiming={planRequestedUs:planSent,planAcceptedUs:monoUs(),planGridId:message.result.mapId};
       }
     }
@@ -512,7 +518,7 @@ function run() {
       if (!issue) brake = batteryBrake(route, latest, brake, Date.now(), gridId, controller);
       const braking = brake && !brake.ready;
       const requested = braking ? [0, 0] : controller.command();
-      const command = issue ? [0, 0] : requested;
+      let command = issue ? [0, 0] : requested;
       const state = controller.status();
       if (!state.running || !requested) {
         void finish(issue ? 'Route stopped · ' + issue : state.reason);
@@ -530,12 +536,18 @@ function run() {
       const decided = performance.now();
       const cycle = {...stamps,...gridTiming,...planTiming,tickMs, readMs, decisionMs:Math.round(decided-started), gridId, gridLoadMs,
         gridWaitMs:gridMismatchAt === null ? 0 : Math.round(decided-gridMismatchAt)};
+      // Attach each worker decision once to the first resulting tick.
+      if (exitDecision) { cycle.exitSearch=exitDecision; exitDecision=undefined; }
       if (command.some(Boolean) || lastDrive?.some(Boolean) || (braking && !brake.sent)) {
         if (route.voiceMove && command.some(Boolean)) lastVoiceMotion = Date.now();
         lastDrive = command;
-        inFlight = send(...command,cycle);
+        inFlight = send(...command,cycle,state.wallEpoch);
         const reply = await inFlight;
         if (braking) brake.sent = Date.now();
+        if (reply.wallHeld) {
+          lastDrive = command = [0,0];
+          issue = 'checking position against live walls';
+        }
         cycle.commandResumeUs=monoUs();
         if (link && reply.timing) Object.assign(cycle, reply.timing);
         if (command.some(Boolean)) timing.startToMotionMs ??= Date.now()-route.startedMs;
@@ -545,7 +557,7 @@ function run() {
         const reason = issue ? 'Holding · ' + issue : braking ? 'Low battery · braking before return' : state.reason;
         const beforeTrace=monoUs();
         trace.sample(latest, state, {...timing, ...cycle, sendMs:Math.round(performance.now()-decided),
-          motion, reason, velocity:command});
+          motion, reason, velocity:command},traceGrid);
         const beforePublish=monoUs();
         publish({...state, reason, motion, velocity: command, rpm: latest?.drive?.rpm || null});
         const done=monoUs();

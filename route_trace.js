@@ -6,6 +6,7 @@ const fs = require('node:fs/promises');
 const {constants} = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const {deflateRawSync} = require('node:zlib');
 
 const MAX_PENDING = 24, MAX_BUFFER = 1024 * 1024, FILES = 4;
 const text = value => typeof value === 'string' ? value.slice(0, 256) : undefined;
@@ -25,6 +26,47 @@ function traceDrive(d, rpm) {
       ...numbers(d.battery,'locked trend_v_min auto_return')}} : {}), rpm};
 }
 
+function traceExit(e) {
+  const hit=h=>h && {...numbers(h,'x y distanceM alongM lateralM cellSizeM gridId'),
+    source:text(h.source),cell:vector(h.cell,2)};
+  return {...numbers(e,'mapId scanId goalIndex limitM tested searchedM diskBlocked remembered selectedM accepted receivedUs'),
+    pivotReason:text(e.pivotReason),goalReason:text(e.goalReason),outcome:text(e.outcome),
+    originHit:hit(e.originHit),goalHit:hit(e.goalHit),laneHit:hit(e.laneHit),lastDiskHit:hit(e.lastDiskHit)};
+}
+
+// A bounded planner window once per passage brake or grid revision.
+// Motor acknowledgement precedes the copy. Compression runs off the
+// controller thread. Never include the grid packet header or control lease.
+function localWindow(g, pose) {
+  if (!g?.free || !pose || !g.origin || !(g.step>0)) return;
+  const [ox,oy,h]=g.origin, dx=pose[0]-ox, dy=pose[1]-oy;
+  const c=Math.cos(h), s=Math.sin(h);
+  const x=Math.floor((dx*c+dy*s)/g.step), y=Math.floor((dy*c-dx*s)/g.step);
+  const r=Math.min(64,Math.ceil(3.1/g.step));
+  const x0=Math.max(0,x-r),y0=Math.max(0,y-r);
+  const width=Math.min(g.width,x+r)-x0,height=Math.min(g.height,y+r)-y0;
+  if (!(width>0 && height>0)) return;
+  const window={width,height,x0,y0,step:g.step,origin:vector(g.origin),crc:g.crc};
+  for (const [key,Type] of [['free',Uint8Array],['single',Uint8Array],['edges',Uint16Array]]) {
+    const src=g[key];
+    if (!(src instanceof Type)) continue;
+    const cells=new Type(width*height);
+    for (let i=0;i<height;i++) {
+      const start=(y0+i)*g.width+x0;
+      cells.set(src.subarray(start,start+width),i*width);
+    }
+    window[key]=cells;
+  }
+  return window;
+}
+function packWindow(w) {
+  const result={...numbers(w,'width height x0 y0 step crc'),origin:vector(w.origin)};
+  for (const key of ['free','single','edges']) {
+    if (ArrayBuffer.isView(w[key])) result[key]=deflateRawSync(w[key],{level:1}).toString('base64');
+  }
+  return result;
+}
+
 function record(data, state, meta, seq, dropped, stamp) {
   // Never serialize the raw drive, route, or configuration objects. They
   // also contain the private control lease, operator ID and PIN.
@@ -33,10 +75,20 @@ function record(data, state, meta, seq, dropped, stamp) {
   const status = {
     seq, dropped, time_ms: stamp, ...numbers(state, 'batteryHome'),
     ...numbers(state, 'running nextGoal level loopToStart scanId mapId scanAgeMs planAgeMs poseAgeMs poseStampMs poseReceiptAgeMs poseEmittedMs mapOdomStampMs odomStampMs odomWheelSampleId odomWheelStampMs rpmSampleId rpmStampMs rpmAgeMs'),
-    ...numbers(state, 'correctionAngle'),
+    ...numbers(state, 'correctionAngle yielding'),
+    ...(state.passageCheck ? {passageCheck:{
+      ...numbers(state.passageCheck,'generation resetTicket scan brakeScan revision attempts waiting ageMs forward lateral brakeOffset pivot'),
+      trigger:text(state.passageCheck.trigger),
+      reason:text(state.passageCheck.reason),target:vector(state.passageCheck.target,2),
+      oldTarget:vector(state.passageCheck.oldTarget,2)}} : {}),
+    ...(meta.floorWindow ? {floorWindow:packWindow(meta.floorWindow)} : {}),
+    ...numbers(meta,'gridCrc'),
+    ...(m?.floor?.motion?.ready ? {movingScan:m.floor.scanId,movingStamp:m.floor.stampMs,
+      movers:m.floor.motion.tracks.slice(0,8).map(t=>numbers(t,'id x y vx vy hits radius spread predicted age'))} : {}),
+    ...(meta.exitSearch ? {exitSearch:traceExit(meta.exitSearch)} : {}),
     requestedMapId: Number.isSafeInteger(m?.id) ? m.id : null,
     ...numbers(m, 'slam_scan_ms slam_result_ms slam_latency_ms slam_age_ms slam_tf_seen_ms'),
-    ...(m?.frame_review ? {frameReview:numbers(m.frame_review,'id stamp checked ok')} : {}),
+    ...(m?.frame_review ? {frameReview:numbers(m.frame_review,'id stamp checked ok started settled')} : {}),
     ...numbers(meta, 'controlIntervals controlMaxUs controlMisses50ms snapshotWriteReturnUs commandWriteReturnUs commandWriteCpuUs commandWaitUs snapshotWaitUs'),
     ...numbers(meta, 'schedulerDueUs schedulerStartUs previousWorkUs skippedSlots'),
     ...numbers(meta, 'snapshotSampleLockUs commandSampleLockUs snapshotFirstUs snapshotHandlerCpuUs snapshotPriorWriteUs commandFirstUs commandHandlerCpuUs commandPriorWriteUs'),
@@ -72,6 +124,7 @@ function record(data, state, meta, seq, dropped, stamp) {
     ...numbers(data, 'clock_ms'), ros: numbers(data?.ros, 'online'),
     drive: traceDrive(d, status.rpm),
     mapping: {...numbers(m, 'id trajectory_id wheels_online pose_stamp_ms pose_received_ms pose_emitted_ms map_odom_stamp_ms odom_stamp_ms wheel_sample_id wheel_stamp_ms home_ticket'),
+      ...(m?.wall_check ? {wall_check:numbers(m.wall_check,'epoch blocked checked')} : {}),
       reset: numbers(m?.reset, 'ticket pending'), pose: vector(m?.pose), odom_pose: vector(m?.odom_pose), map_odom: vector(m?.map_odom),
       ...(m?.pivot_clearance ? {pivot_clearance:{
         ...numbers(m.pivot_clearance,'id ticket radius poseMs scanId gridAgeMs'),
@@ -180,7 +233,8 @@ function createRouteTrace({cacheDir = path.join(os.homedir(), '.cache'), maxByte
     worker.on('error', () => { closed = true; });
     done = new Promise(resolve => worker.once('exit', () => { closed = true; resolve(); }));
   } catch { closed = true; }
-  function sample(data, state, meta = {}) {
+  let lastWindow;
+  function sample(data, state, meta = {}, grid) {
     if (closed) return;
     seq++;
     const l = data?.lidar, points = l?.points;
@@ -188,7 +242,10 @@ function createRouteTrace({cacheDir = path.join(os.homedir(), '.cache'), maxByte
     // Re-send the full sweep after any dropped record.
     const repeat = Boolean(meta.snapshotReused && lastScan && points === lastScan &&
                            points.length === l.count);
-    const cost = 8192 + (repeat ? 0 : (points?.length || 0) * 48);
+    const capture = !!grid && state.passageCheck && meta.motion==='holding';
+    if (!capture) lastWindow=undefined;
+    const needWindow=capture && lastWindow!==grid;
+    const cost = 8192 + (needWindow ? 65536 : 0) + (repeat ? 0 : (points?.length || 0) * 48);
     if (queued >= MAX_PENDING || cost + buffered > MAX_BUFFER) {
       lastScan = null;
       dropped++;
@@ -196,16 +253,20 @@ function createRouteTrace({cacheDir = path.join(os.homedir(), '.cache'), maxByte
     }
     try {
       // Exclude large occupancy grids, private drive fields and planner paths.
-      const drive = data.drive;
+      const drive = data.drive, frame=data.mapping?.floor;
+      const floor=frame?.motion?.ready && Array.isArray(frame.motion.tracks) ?
+        {...numbers(frame,'scanId stampMs'),motion:{ready:true,tracks:frame.motion.tracks.slice(0,8)}} : undefined;
       const packet = {
         clock_ms:data.clock_ms, ros:{online:data.ros?.online}, load:data.load,
         drive:drive && traceDrive(drive, drive.rpm),
-        mapping:{...data.mapping, floor:undefined},
+        mapping:{...data.mapping, floor},
         lidar:repeat ? {...l, points:undefined} : l,
         ultrasonic:data.ultrasonic, ultrasonic_stop:data.ultrasonic_stop,
       };
+      if (grid) meta={...meta,gridCrc:grid.crc,...(needWindow ? {floorWindow:localWindow(grid,state.pose)} : {})};
       worker.postMessage({data:packet,state:{...state,legs:state.legs?.slice(0,1).map(leg => leg.slice(0,2))},
                           meta,seq,dropped,stamp:Date.now(),repeat,cost});
+      if (needWindow) lastWindow=grid;
       queued++;
       buffered += cost;
       lastScan = points;

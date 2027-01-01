@@ -83,6 +83,72 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(new.blocked)
         self.assertEqual(new.rows()[0]['name'], 'Main floor')
 
+    def test_save_excludes_navigation_from_acceptance_through_commit(self):
+        # Block the graph callback while the drive lock is free, then block
+        # metadata commit separately. An arm/start request may race either.
+        lib=self.library
+        entered,release=threading.Event(),threading.Event()
+        committing,finish=threading.Event(),threading.Event()
+        serialize=lib.ros.side_effect
+        def pause(action,path,pose=None):
+            entered.set()
+            if not release.wait(3):
+                raise RuntimeError('Test graph timeout')
+            return serialize(action,path,pose)
+        def capture(tile):
+            committing.set()
+            if not finish.wait(3):
+                raise RuntimeError('Test commit timeout')
+            return tile,None
+        lib.ros.side_effect=pause
+        lib.capture_floor=capture
+        try:
+            self.assertEqual(lib.begin('save',{'name':'Floor'})[0],202)
+            for event in (entered,committing):
+                self.assertTrue(event.wait(1))
+                with lib.drive_lock:
+                    self.assertTrue(lib.saving)
+                    self.assertTrue(lib.blocked)
+                    self.assertTrue(lib.status()['navigationBlocked'])
+                    self.assertFalse(lib.loading)
+                self.assertEqual(lib.begin('save',{'name':'Other'})[0],409)
+                release.set()
+        finally:
+            release.set()
+            finish.set()
+        with lib.condition:
+            self.assertTrue(lib.condition.wait_for(lambda: not lib.saving, 2))
+            self.assertEqual(lib.operation['state'],'done')
+            self.assertFalse(lib.blocked)
+
+    def test_ros_timeout_retains_only_delivered_save_until_matching_completion(self):
+        for delivered, restarted in ((False,False),(True,False),(True,True)):
+            with self.subTest(delivered=delivered,restarted=restarted):
+                lib=self.open()
+                lib.bridge(None,'a'*32)
+                sent=[]
+                def timeout(*args,**kwargs):
+                    if delivered:
+                        sent.append(lib.bridge(None,'a'*32))
+                    return False
+                with patch.object(lib.condition,'wait_for',side_effect=timeout):
+                    with self.assertRaisesRegex(RuntimeError,'timed out'):
+                        lib.ros('save',self.root/'graph')
+                self.assertIsNone(lib.request)
+                self.assertEqual(lib.saving,delivered)
+                self.assertEqual(lib.blocked,delivered)
+                if delivered:
+                    self.assertEqual(lib.begin('save',{'name':'Other'})[0],409)
+                    self.assertIsNone(lib.bridge({'id':'wrong','ok':True},'a'*32))
+                    self.assertIsNone(lib.bridge({'id':sent[0]['id'],'ok':None},'a'*32))
+                    self.assertTrue(lib.saving)
+                    if restarted:
+                        lib.bridge(None,'b'*32)
+                    else:
+                        lib.bridge({'id':sent[0]['id'],'ok':False},'a'*32)
+                    self.assertFalse(lib.saving)
+                    self.assertFalse(lib.blocked)
+
     def test_updates_keep_one_name_and_retain_original_graph(self):
         original = self.start('save', {'name':'Floor'})['id']
         previous = self.library.rows()[0]

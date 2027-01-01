@@ -8,6 +8,10 @@ const returnGoal = Object.freeze({pivot: .02, aim: .03, radius: .05, heading: Ma
 const preferredSideGap = .18;
 // Reserve the smaller margin only for a verified, straight-only crossing.
 const passageSideGap = .10;
+// A forward exit must fit the entire padded turn disk within the same
+// near-field range used to project raw obstacle hits. Re-evaluate each plan.
+const localLidarRange = 2.5;
+const exitReach = radius => localLidarRange - radius - .03;
 
 // Preserve native extents only at wall edges on downsampled 1 cm maps.
 // A zero entry means the entire non-free tile stays blocked. Unknown-only
@@ -216,7 +220,7 @@ function createWaypointPlanner() {
     }
     return true;
   }
-  function plan(request, checkStraightOnly = false) {
+  function plan(request, checkStraightOnly = false, audit = null) {
     const { width: w, height: h, step } = map;
     const radius = request.radius / step;
     let open = null;
@@ -279,34 +283,37 @@ function createWaypointPlanner() {
       const costs = new Float64Array(w * h).fill(Infinity),
         parent = new Int32Array(w * h).fill(-1);
       const closed = new Uint8Array(w * h),
-        heap = [];
+        heap = [], scores = [];
       const gx = goal % w,
         gy = Math.floor(goal / w);
       function push(i, score) {
-        const item = [i, score];
+        // Parallel numeric arrays avoid allocating a pair for every
+        // relaxation on a long search. Keep the same cost and tie ordering.
         let n = heap.length;
-        heap.push(item);
         while (n > 0) {
           const p = (n - 1) >> 1;
-          if (heap[p][1] <= score) break;
+          if (scores[p] <= score) break;
           heap[n] = heap[p];
+          scores[n] = scores[p];
           n = p;
         }
-        heap[n] = item;
+        heap[n] = i;
+        scores[n] = score;
       }
       function pop() {
-        const i = heap[0][0],
-          last = heap.pop();
+        const i = heap[0], last = heap.pop(), score = scores.pop();
         if (heap.length) {
           let n = 0;
           while (n * 2 + 1 < heap.length) {
             let child = n * 2 + 1;
-            if (child + 1 < heap.length && heap[child + 1][1] < heap[child][1]) child++;
-            if (last[1] <= heap[child][1]) break;
+            if (child + 1 < heap.length && scores[child + 1] < scores[child]) child++;
+            if (score <= scores[child]) break;
             heap[n] = heap[child];
+            scores[n] = scores[child];
             n = child;
           }
           heap[n] = last;
+          scores[n] = score;
         }
         return i;
       }
@@ -315,7 +322,10 @@ function createWaypointPlanner() {
       while (heap.length) {
         const i = pop();
         if (closed[i]) continue;
-        if (--budget < 0) return null;
+        if (--budget < 0) {
+          if (grid.guideClearance) grid.exhausted=true;
+          return null;
+        }
         if (i === goal) {
           const path = [i];
           while (path[path.length - 1] !== start) path.push(parent[path[path.length - 1]]);
@@ -374,11 +384,14 @@ function createWaypointPlanner() {
     // its centre. Keep the coarse A* grid, live guards, voice and Follow
     // unchanged. An ambiguous or incomplete block has no such refinement.
     const stride = Math.round(step/.01);
-    let passageSweep=false;
+    let passageSweep=false, nextBlocked=null;
     let projectedHits;
     function nativeSquare(x,y,i) {
-      if (passageSweep || !request.allowPartial || request.directOnly || checkStraightOnly ||
-          i<0 || !map.single?.[i] || map.unknown?.[i] || stride<2 ||
+      // The straight-exit verifier must project exactly the same occupied
+      // square as the worker. Reject missing, mixed and incomplete detail.
+      const exitProof = checkStraightOnly==='exit' || (checkStraightOnly==='pivot' && request.exitRelease);
+      if (passageSweep || request.directOnly || (!exitProof && (!request.allowPartial || checkStraightOnly)) ||
+          i<0 || map.single?.length!==map.free.length || !map.single[i] || map.unknown?.[i] || stride<2 ||
           stride>15 || Math.abs(step-.01*stride)>1e-9) return null;
       const bit=map.single[i]-1;
       if (bit<0 || bit>=stride*stride) return null;
@@ -480,7 +493,12 @@ function createWaypointPlanner() {
       for (let y = Math.floor(my - ey); y <= Math.floor(my + ey); y++) {
         for (let x = Math.floor(mx - ex); x <= Math.floor(mx + ex); x++) {
           const i = x>=0 && x<w && y>=0 && y<h ? y*w+x : -1;
-          if (i >= 0 && map.free[i]) continue;
+          if (i >= 0 && map.free[i]) {
+            // Skip only consecutive free cells on this row. The next
+            // occupied/unknown square still gets the full projection test.
+            if (nextBlocked) x=nextBlocked[i]-1;
+            continue;
+          }
           const dx = x + 0.5 - mx, dy = y + 0.5 - my;
           // The rectangular sweep has square rear corners that extend past
           // the padded chassis radius. A cell wholly behind the axle and
@@ -582,6 +600,61 @@ function createWaypointPlanner() {
       }
       return leg;
     }
+    // Improve only the first two *broad* spans. The far join stays fixed,
+    // so later doorways, compulsory passage bearings and goals cannot move.
+    function widenApproach(leg) {
+      if (!request.allowPartial || !pivotOrigin || request.exitRequired || request.transit ||
+          request.straightRecovery || !request.footprint || leg.length<2 || usedDetail) return;
+      const a=request.pose, mid=leg[0], b=leg[1], pad=request.radius+.03;
+      const l=distance(a,mid), r=distance(mid,b), span=Math.min(l,r);
+      if (span<request.radius || Math.max(l,r)>step*240) return;
+      const cap=preferredSideGap-passageSideGap;
+      const fits=(p,bonus,near=false)=>{
+        if (!arcClear(a,p,pad+bonus,request.obstacles,memory)) return false;
+        const t=near?Math.min(1,2*pad/distance(p,b)):1;
+        const end=t===1?b:[p[0]+(b[0]-p[0])*t,p[1]+(b[1]-p[1])*t];
+        return arcClear(p,end,pad+bonus,request.obstacles,memory);
+      };
+      if (fits(mid,cap)) return;
+      const length=l+r, reach=Math.min(request.radius,span/2);
+      // Compare minimum extra radius on both spans, with diminishing returns
+      // once the preferred margin is reached. Bound the sampling effort.
+      function margin(p,near=false) {
+        let lo=0,hi=cap;
+        for (let n=0;n<4;n++) {
+          const test=(lo+hi)/2;
+          if (fits(p,test,near)) lo=test;
+          else hi=test;
+        }
+        return lo;
+      }
+      // A far pinch shared by every candidate should not obscure the
+      // clearance available at this turn. Preserve the full sweep too.
+      const floor=margin(mid);
+      let best=mid, bestScore=2*floor+margin(mid,true);
+      function consider(p,retain) {
+        const da=distance(a,p), db=distance(p,b), extra=da+db-length;
+        if (Math.min(da,db)<span/2 || extra>cap*3 || distance(p,mid)>reach+1e-6 ||
+            !fits(p,Math.min(cap,floor+cap/16))) return;
+        const bonus=margin(p);
+        if (!bonus) return;
+        const score=2*bonus+margin(p,true)-Math.max(0,extra)+(retain?cap/4:0);
+        if (score<=bestScore+.005 || !straightCorridor(a,p,true,null,preferredSideGap) ||
+            !straightCorridor(p,b,true,null,preferredSideGap)) return;
+        best=p;
+        bestScore=score;
+      }
+      if (request.previousBend) consider(request.previousBend,true);
+      const heading=Math.atan2(b[1]-a[1],b[0]-a[0]);
+      for(let i=0;i<12;i++) {
+        const angle=heading+i*Math.PI/6;
+        for(let j=1;j<=4;j++) {
+          const d=reach*j/4;
+          consider([mid[0]+d*Math.cos(angle),mid[1]+d*Math.sin(angle)],false);
+        }
+      }
+      if (best!==mid) leg[0]=best;
+    }
     function correctionClear(target) {
       const [x,y,h] = request.pose;
       const dx=target[0]-x, dy=target[1]-y, length=Math.hypot(dx,dy);
@@ -609,7 +682,7 @@ function createWaypointPlanner() {
         const [x,y,h] = request.pose;
         const dx=target[0]-x, dy=target[1]-y, c=Math.cos(h), s=Math.sin(h);
         const along=dx*c+dy*s, lateral=dy*c-dx*s;
-        const limit=checkStraightOnly==='passage' ? 2.5 : .85;
+        const limit=checkStraightOnly==='passage' ? 2.5 : exitReach(request.radius);
         // Near the end, even a few mm of lateral error can swing the
         // bearing. A passage stops on the projected line, never steers
         // toward the old point. Verify that actual stopping disk below.
@@ -848,10 +921,13 @@ function createWaypointPlanner() {
     const memory = request.remembered || [];
     const rememberedAt = center => memory.some(hit =>
       Math.hypot(center[0]-hit[0],center[1]-hit[1]) <= request.radius+.03+(hit[2] || 0));
-    const pivotOrigin = blocker(request.pose, 0.03) || rememberedAt(request.pose) ? null : request.pose.slice(0, 2);
+    let pivotHit;
+    const pivotReason = blocker(request.pose,.03,h=>{pivotHit=h;}) || (rememberedAt(request.pose) ? 'remembered' : '');
+    const pivotOrigin = pivotReason ? null : request.pose.slice(0, 2);
     // A full disk is required at bends. Between them a narrower guide can
     // suggest a straight segment, but no guide cell grants motion. Validate
     // the actual padded rectangle, turn disks and all current observations.
+    let searchLimited=false;
     function passageLeg(from, start, target, goal, normal) {
       if (!request.allowPartial || request.exitRequired || goal.center ||
           !request.footprint?.length || goal.reason || !map.edges || step<.025) return null;
@@ -895,9 +971,14 @@ function createWaypointPlanner() {
       if (!lane[start.index] || !lane[goal.index]) return null;
       // worthwhile(direct) already skips searches with little to gain.
       // Finding a wide detour must not cut the passage search short.
-      const guideBudget=36000;
-      const guide=search(start.index,goal.index,guideBudget,{w,h,open:lane,guideClearance});
-      if (!guide || guide.length>640 || !worthwhile((guide.length-1)*step)) return null;
+      // A disconnected disk grid makes the passage search the only way
+      // to reach the goal. Reserve extra worker effort in that case only.
+      // Bound both the frontier and the work along the reconstructed guide.
+      const guideBudget=normal ? 36000 : 72000;
+      const corridor={w,h,open:lane,guideClearance};
+      const guide=search(start.index,goal.index,guideBudget,corridor);
+      if (corridor.exhausted || (guide && guide.length>1024)) searchLimited=true;
+      if (!guide || searchLimited || !worthwhile((guide.length-1)*step)) return null;
       const turnAt=p=>!blocker(p,.03) && !rememberedAt(p) && !usedDetail;
       // The actual start was checked separately for pivotOrigin. A start
       // without that disk must prove a zero-yaw exit below.
@@ -963,6 +1044,19 @@ function createWaypointPlanner() {
       // Score backwards. Open spans keep normal steering and the wider
       // margin. Charge extra for lining up, straight-only distance and each
       // loss of side clearance, even if a diagonal would be shorter.
+      // Index long guides once per request, never across grid changes.
+      // Each free run ends at the first non-free square or the map edge.
+      if (nodes.length>64) {
+        nextBlocked=new Int32Array(w*h);
+        for (let y=0;y<h;y++) {
+          let end=w;
+          for (let x=w-1;x>=0;x--) {
+            const i=y*w+x;
+            if (!map.free[i]) end=x;
+            nextBlocked[i]=end;
+          }
+        }
+      }
       const last=nodes.length-1, next=new Int32Array(nodes.length).fill(-1);
       const costs=new Float64Array(nodes.length).fill(Infinity);
       const narrow=new Uint8Array(nodes.length);
@@ -986,7 +1080,7 @@ function createWaypointPlanner() {
             (!i && pivotOrigin && !usedDetail && d<=2.5 &&
               arcClear(a,b,request.radius+.03,request.obstacles,memory));
           if (!broad && (d>2.45 || cost+d+1>=costs[i])) continue;
-          if (++probes>10000) return null;
+          if (++probes>10000) {searchLimited=true; return null;}
           let gap=preferredSideGap;
           if (!straightCorridor(a,b,true,null,gap)) {
             if (broad) continue;
@@ -1062,17 +1156,6 @@ function createWaypointPlanner() {
       if (blocker(center) || rememberedAt(center)) return null;
       return {index:best, center, offset};
     }
-    // While between pivots, the former leg supplies a direction only. A
-    // fresh swept lane and a safe stopping disk must still exist. Never
-    // substitute a turn in place if the forward lane becomes obstructed.
-    if (request.allowPartial && request.transit && !request.directOnly) {
-      const leg=request.transit;
-      if (leg.length && distance(leg.at(-1),request.goals[0])<1e-6 &&
-          plan({...request,goals:[leg[0]],transit:null},'passage')) {
-        return {legs:[leg],straight:[false],passage:true,constrained:true,continuing:true,pivotOrigin,adjusted:[]};
-      }
-      if (!pivotOrigin) return {error:'Holding · checking straight passage'};
-    }
     const legs = [];
     const adjusted = [];
     let passageInfo={};
@@ -1110,28 +1193,98 @@ function createWaypointPlanner() {
       const localExit = n===0 && request.allowPartial && !pivotOrigin &&
         (aligned || continuingExit) && (request.exitRequired || goal.reason ||
           !straightCorridor(segmentStart,point));
-      if (n === 0 && !pivotOrigin &&
-          (localExit || (!goal.reason && (!aligned || request.exitRequired))) &&
-          (exitBearing <= .30 || continuingExit) &&
-          request.footprint && Number.isFinite(segmentStart[2])) {
+      // The waypoint can be well off the nose even though the only
+      // immediately useful motion is straight. If a checked through-route
+      // exists prefer it. Otherwise look for a turn pocket on the current
+      // heading, bounded by forward progress and current sensor reach.
+      // A near live or masked return still gets the existing crossing or
+      // observation behavior. A fresh plan cannot rotate a latched exit.
+      const independentExit=n===0 && !aligned && !pivotOrigin && request.allowPartial &&
+        !request.directOnly && !request.transit && request.footprint?.length &&
+        Number.isFinite(segmentStart[2]) && Math.cos(exitBearing)>0 &&
+        pivotHit?.source==='occupied' && !rememberedAt(segmentStart) &&
+        (!request.exitRequired || (Number.isFinite(request.exitAxis) &&
+          Math.abs(Math.atan2(Math.sin(request.exitAxis-segmentStart[2]),
+            Math.cos(request.exitAxis-segmentStart[2])))<=.05));
+      const ordinaryExit=n===0 && !pivotOrigin &&
+        (localExit || (!goal.reason && (!aligned || request.exitRequired))) &&
+        (exitBearing <= .30 || continuingExit) &&
+        request.footprint && Number.isFinite(segmentStart[2]);
+      let pocket=null;
+      if (ordinaryExit || independentExit) {
         const ux = Math.cos(segmentStart[2]), uy = Math.sin(segmentStart[2]);
         const along = (point[0]-segmentStart[0])*ux + (point[1]-segmentStart[1])*uy;
         let exit = null;
-        for (let i=0; i<29; i++) {
+        const limit = Math.min(along-.07, request.allowPartial ? exitReach(request.radius) : .80);
+        const search = {mapId:request.mapId, scanId:request.scanId, goalIndex:request.first,
+          pivotReason, goalReason:goal.reason || '', limitM:limit, tested:0,
+          diskBlocked:0, remembered:0, outcome:'no turning space'};
+        if (audit) audit.exitSearch=search;
+        // Collect one representative blocker at the axle and one for the
+        // rejected lane, never the whole obstacle array or a log per probe.
+        if (pivotReason==='remembered') {
+          const hit=memory.find(p=>distance(p,request.pose)<=request.radius+.03+(p[2]||0));
+          if (hit) search.originHit=describeBlocker(request.pose,hit,'remembered');
+        } else blocker(request.pose,.03,h=>{search.originHit=h;});
+        if (goal.reason) blocker(point,0,h=>{search.goalHit=h;});
+        let lastDisk;
+        const laneHit=h=>{search.laneHit=h;};
+        for (let i=0; .10+i*.025<=limit; i++) {
           const d = .10 + i*.025;
-          if (d > along-.07) break;
+          search.tested++;
+          search.searchedM=d;
           const center = [segmentStart[0]+ux*d, segmentStart[1]+uy*d];
-          if (blocker(center, .03) || rememberedAt(center)) continue;
-          if (!straightCorridor(segmentStart, center, true)) break;
+          if (blocker(center,.03)) {search.diskBlocked++; lastDisk=center; continue;}
+          if (rememberedAt(center)) {search.remembered++; continue;}
+          // All farther candidates share this sweep. Never skip a blocked
+          // or unknown section to reach an otherwise clear disk beyond it.
+          if (!straightCorridor(segmentStart,center,true,laneHit)) {
+            search.outcome='lane blocked';
+            break;
+          }
+          // A replacement must meet the controller's stricter passage
+          // sweep too. A disk right on a cell edge may pass the exit check
+          // but fail the early stop. Try the next center along the same ray.
+          if (request.straightRecovery &&
+              !plan({...request,goals:[center],transit:null},'passage')) continue;
+          // A separate straight command ends before the turn. Check the
+          // earliest braking point as well as the nominal stop. Never feed
+          // the distant goal to the steering controller for this maneuver.
+          if (independentExit && !localExit && !usedDetail && !pocket) {
+            const early=[center[0]-.065*ux,center[1]-.065*uy];
+            if (!blocker(early,.03) && !rememberedAt(early) && !usedDetail) {
+              const stop=[center[0]+.05*ux,center[1]+.05*uy];
+              if (straightCorridor(segmentStart,stop,true,laneHit)) {
+                pocket={legs:[[center]],straight:[true],exitOnly:true,pivotOrigin:null,exitAxis:segmentStart[2],
+                  adjusted:['Straight to turning space · recheck ahead'],usedDetail};
+                search.selectedM=d;
+                search.outcome='straight exit';
+                if (!ordinaryExit) break;
+              }
+            }
+          }
+          if (!ordinaryExit) continue;
           if (localExit && !usedDetail) {
             const stop = [center[0]+.05*ux, center[1]+.05*uy];
-            if (!straightCorridor(segmentStart,stop,true)) break;
+            if (!straightCorridor(segmentStart,stop,true,laneHit)) {
+              search.outcome='braking space blocked';
+              break;
+            }
+            if (lastDisk) blocker(lastDisk,.03,h=>{search.lastDiskHit=h;});
+            search.outcome='straight exit';
+            search.selectedM=d;
             return {legs:[[center]], straight:[true], exitOnly:true, pivotOrigin:null, adjusted, usedDetail};
           }
-          if (goal.reason || !straightCorridor(center, point, true)) continue;
+          if (goal.reason || !straightCorridor(center, point, true)) {
+            search.outcome=usedDetail ? 'incomplete clearance' : 'next leg blocked';
+            continue;
+          }
+          search.outcome='exit before bend';
+          search.selectedM=d;
           exit = center;
           break;
         }
+        if (lastDisk) blocker(lastDisk,.03,h=>{search.lastDiskHit=h;});
         if (exit) {
           legs.push([exit, point]);
           straight.push(true);
@@ -1140,6 +1293,7 @@ function createWaypointPlanner() {
           continue;
         }
       }
+      if (pocket && (request.exitRequired || start.reason || goal.reason)) return pocket;
       if (n === 0 && request.exitRequired && !pivotOrigin) {
         return {error: 'Holding · checking straight exit'};
       }
@@ -1159,7 +1313,7 @@ function createWaypointPlanner() {
           }
         }
       }
-      if (!goal.reason && (!start.reason || aligned) &&
+      if (!independentExit && !goal.reason && (!start.reason || aligned) &&
           straightCorridor(segmentStart, point, false, n===0 && !start.reason ? reportFirst : null)) {
         if (n===0) obstruction=null;
         const wider = widerLeg(segmentStart,start,point,goal,n===0);
@@ -1180,9 +1334,11 @@ function createWaypointPlanner() {
         passageSweep=false;
         usedDetail=detail;
         if (via) {
+          if (pocket && audit) delete audit.exitSearch;
           obstruction=null;
           passageInfo=via.entry===0 ? {passage:true,constrained:true} :
             via.entry>0 ? {passageEntry:via.entry} : {};
+          if (via.entry<0 || via.entry>=2) widenApproach(via.leg);
           legs.push(via.leg);
           straight.push(false);
           start=goal;
@@ -1190,8 +1346,11 @@ function createWaypointPlanner() {
           continue;
         }
       }
+      if (pocket) return pocket;
+      if (independentExit && !goal.reason)
+        return {error:'Holding · no clear straight exit to turning space'};
       if (!path && request.allowPartial) {
-        const why = goal.reason || 'no clear route';
+        const why = goal.reason || (searchLimited ? 'passage search limit' : 'no clear route');
         // A future obstruction cannot cancel a valid earlier leg. Do not
         // route through a substitute or count it as a completed waypoint.
         if (legs.length) return {legs, straight, pivotOrigin, usedDetail, correction, adjusted, ...passageInfo,
@@ -1204,13 +1363,20 @@ function createWaypointPlanner() {
           const offset = hold ? remaining : near.offset;
           const partial = {label, offset, why};
           const direct = !hold && straightCorridor(request.pose, center, true);
-          const via = hold || direct ? [] : search(start.index, near.index)?.slice(1,-1).map(world);
+          // The blocked waypoint changes only the endpoint. Give its
+          // reachable approach the same clearance preference as a full leg.
+          // center is already the grid cell center, so it needs no extra join.
+          const wider = direct && widerLeg(request.pose,start,center,{index:near.index},true);
+          const via = wider || (hold || direct ? [] : search(start.index, near.index)?.slice(1,-1).map(world));
           if (via) {
-            if (!hold && !direct && start.center) via.unshift(start.center);
-            via.push(center);
-            return {legs:[via], straight:[direct], pivotOrigin, usedDetail, partial,
+            if (!wider) {
+              if (!hold && !direct && start.center) via.unshift(start.center);
+              via.push(center);
+              if (!hold && !direct) smoothDeparture(via);
+            }
+            return {legs:[via], straight:[direct && !wider], pivotOrigin, usedDetail, partial,
               adjusted:[hold ? 'Blocked · rechecking' :
-                'Approach and recheck · '+offset.toFixed(1)+' m remaining']};
+                'Partial path · ends '+offset.toFixed(1)+' m short · will recheck']};
           }
         }
       }
@@ -1239,15 +1405,31 @@ function createWaypointPlanner() {
         }
       }
       if (!path) {
-        const reason = goal.reason ? label + ' needs a clear stopping spot · ' + goal.reason : 'No clear route to ' + (returning ? 'start' : label.toLowerCase()) + '.';
+        const reason = goal.reason ? label + ' needs a clear stopping spot · ' + goal.reason : searchLimited ? 'Holding · passage search incomplete' : 'No clear route to ' + (returning ? 'start' : label.toLowerCase()) + '.';
         if (returning && legs.length) return { legs, straight, pivotOrigin, usedDetail, ...passageInfo, ...(correction ? {correction} : {}), adjusted, pendingReturn: reason };
+        // An obstructed destination still needs a fresh partial approach
+        // after leaving the tight lane. Hold zero for this plan, then retry
+        // from the verified disk without consuming the original waypoint.
+        if (n===0 && request.exitRequired && pivotOrigin && request.allowPartial) {
+          if (audit) audit.exitSearch={mapId:request.mapId,scanId:request.scanId,
+            goalIndex:request.first,goalReason:goal.reason || '',outcome:'recheck from clear disk'};
+          return {error:reason,pivotOrigin};
+        }
+        // An observation request is never a pivot grant. Only the controller
+        // can authorize its bounded sweep after checking newer measurements.
+        if (!n && !returning && request.allowPartial && !request.exitRequired &&
+            !request.transit && !usedDetail && !goal.reason && pivotReason==='remembered')
+          return {error:reason, reobserve:true};
         return { error: reason };
       }
       const leg = path.slice(1, -1).map(world);
       if (start.center) leg.unshift(start.center);
       if (goal.center) leg.push(goal.center);
       leg.push(destination);
-      if (n===0) smoothDeparture(leg);
+      if (n===0) {
+        smoothDeparture(leg);
+        widenApproach(leg);
+      }
       legs.push(leg);
       straight.push(false);
       segmentStart = destination;
@@ -1256,9 +1438,46 @@ function createWaypointPlanner() {
     return { legs, straight, pivotOrigin, usedDetail, ...passageInfo, ...(correction ? {correction} : {}),
       ...(obstruction ? {blocker:obstruction} : {}), adjusted };
   }
-  return {prepare, arcClear, plan: request => plan(request), checkStraight: request => plan(request, true),
+  return {prepare, arcClear, plan(request) {
+    // A committed segment needs a fresh, local swept-lane check. Skip
+    // inflating the entire floor and running the global search until it
+    // fails or we reach the next turn. This never grants a pivot.
+    const leg=request.transit;
+    if (request.allowPartial && !request.directOnly && leg?.length &&
+        distance(leg.at(-1),request.goals[0])<1e-6 &&
+        plan({...request,goals:[leg[0]],transit:null},'passage')) {
+      const lane={legs:[leg],straight:[false],passage:true,constrained:true,
+        continuing:true,pivotOrigin:null,adjusted:[],localPassage:true};
+      // Start the expensive route search on the worker while the last
+      // straight section is still valid. A preview alone grants no turn.
+      if (request.prepareBend && plan(request,'pivot')) {
+        const ahead=plan({...request,transit:null,allowCorrection:false});
+        if (ahead?.pivotOrigin && !ahead.error && !ahead.partial && !ahead.pendingReturn &&
+            !ahead.adjusted?.length && !ahead.usedDetail && !ahead.passage && !ahead.exitOnly &&
+            !ahead.correction && ahead.legs?.[0]?.length &&
+            distance(ahead.legs[0].at(-1),request.goals[0])<1e-6)
+          return {...lane,localPassage:false,ahead};
+      }
+      return lane;
+    }
+    if (request.allowPartial && leg && !request.directOnly &&
+        !plan({...request,remembered:request.remembered||[]},'pivot'))
+      return {error:'Holding · checking straight passage',localPassage:true};
+    const audit={};
+    const result=plan(request,false,audit);
+    if (result && audit.exitSearch) result.exitSearch=audit.exitSearch;
+    return result;
+  }, checkStraight: request => plan(request, true),
     checkApproach: (request,travel) => sweepClear(request,0,travel),
     checkPivot: request => plan(request,'pivot'),
+    checkViewSweep(request, angle) {
+      // Keep the original 4° swept hull, including braking on both sides.
+      if (!Number.isFinite(angle) || !angle || Math.abs(angle)>12*Math.PI/180) return false;
+      const [x,y,h]=request.pose, delta=angle/3;
+      for (let i=0;i<3;i++)
+        if (!sweepClear({...request,pose:[x,y,h+i*delta]},delta)) return false;
+      return true;
+    },
     checkPassage: request => plan(request,'passage'),
     checkCorrection: request => plan(request, 'correction'),
     checkExit: request => plan(request, 'exit')};
@@ -1281,6 +1500,28 @@ function robotPoint(x, y, robot) {
 
 // Combine the current guards with the Pi's confirmed returns, in the same
 // map frame as the SLAM grid. Never promote a historical cell to a new ray.
+function movingFrame(data,pose,clock) {
+  const m=data?.mapping, f=m?.floor, odom=m?.odom_pose, tracks=f?.motion?.tracks;
+  if (!f?.motion?.ready || !Array.isArray(tracks) || tracks.length>8 || !pose ||
+      !m.wheels_online || m.reset?.pending || f.ticket!==m.reset?.ticket ||
+      !(f.scanId>0 && f.scanId<=data.lidar?.id) || !Array.isArray(odom) ||
+      odom.length!==3 || !odom.every(Number.isFinite) ||
+      !(clock>=f.stampMs-20 && clock-f.stampMs<=300)) return null;
+  const h=pose[2]-odom[2], c=Math.cos(h), s=Math.sin(h);
+  const items=[];
+  for (const t of tracks) {
+    if (!t || !Number.isSafeInteger(t.id) || !(t.hits>=4) ||
+        ![t.x,t.y,t.vx,t.vy,t.radius,t.age,t.spread].every(Number.isFinite) ||
+        t.radius<0 || t.radius>.34 || t.age<0 || t.age>.24 || t.spread<0 || t.spread>.07 ||
+        Math.hypot(t.vx,t.vy)>2.81 || Math.hypot(t.vx,t.vy)<.19) continue;
+    const dx=t.x-odom[0],dy=t.y-odom[1];
+    if (Math.hypot(dx,dy)>4.5) continue;
+    items.push({...t,x:pose[0]+c*dx-s*dy,y:pose[1]+s*dx+c*dy,
+      vx:c*t.vx-s*t.vy,vy:s*t.vx+c*t.vy});
+  }
+  return {id:f.scanId,stamp:f.stampMs,items};
+}
+
 function floorObstacles(data, pose, obstacles) {
   const m = data.mapping, floor = m?.floor, odom = m?.odom_pose;
   if (!floor || !pose || !odom || !m.wheels_online || m.reset?.pending ||
@@ -1380,7 +1621,7 @@ function projectScan(data, layout, pose, coverage) {
       coverage[i]=coverage[i] ? Math.min(range,coverage[i]) : range;
     }
     if (range <= 6) bodyHits.push([x, y]);
-    if (measured && range < 2.5) obstacles.push([...robotPoint(x, y, measured), 0, 'LiDAR']);
+    if (measured && range < localLidarRange) obstacles.push([...robotPoint(x, y, measured), 0, 'LiDAR']);
   }
   floorObstacles(data,pose,obstacles);
   return {scan, polar, bodyHits, obstacles};
@@ -1542,7 +1783,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   let usedDetail = false, voiceMove = false, axial = null, side = null;
   let followStep = null;
   let plannedBlocker=null, guardBlocker=null, lastMotionWall=null, brakeWall=null;
-  let exitRequired = false, exitOnly = false, exitWaitSince = null;
+  let exitRequired = false, exitOnly = false, exitWaitSince = null, exitAxis = null;
   let correction = false, check = '', correctionAngle = null;
   let bendGoal = null;
   let straightLeg = false, pivotOrigin = null, planMessage = '', planError = '', guardMessage = '';
@@ -1552,7 +1793,17 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   const progress = {driving: {amount: 0, elapsed: 0}, turning: {amount: 0, elapsed: 0}};
   let observation = 0, requestedObservation = -1, approvedObservation = -1;
   let holdReason = '', recoveryScan = null, recoveryPose = null, needsPoseRecovery = false;
-  let frameHold = null, lastFrameReview = null;
+  let frameHold = null, lastFrameReview = null, wallEpoch = null;
+  // FrameReview.update in correction_clock.py retains an explicit LiDAR
+  // review for 3.2 s from its pose timestamp. Its 250 ms settling period
+  // starts anew on a lost vote. Keep the wheels braked for that review,
+  // including the fresh plan, using one non-renewable monotonic deadline.
+  // Unreviewed jumps and wall conflicts keep their own watchdogs.
+  const frameReviewWindowMs = 3200;
+  function frameBudget(review,clock) {
+    if (review?.id==null || !Number.isFinite(review.stamp) || review.stamp>clock) return 2400;
+    return Math.max(0, frameReviewWindowMs-(clock-review.stamp));
+  }
   let grid = null, awaitingReplan = false;
   let steeringEstimate = null, pivotWait = null, bendWait = null;
   let voiceMotion = null;
@@ -1560,12 +1811,23 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   const memoryCell = .08;
   let lastMemoryScan = null;
   let routeCost = null, crossing = null, requestedScan = null;
+  let approachRef = null, diversion = null;
+  let yielding=null, motionScan=null;
+  let viewRequested=false, view=null, viewedGoal=null, drivenGoal=null;
   let passage=false, constrained=false, transit=null, passageEntry=-1;
+  // Keep the operator goal and the zero-yaw restriction while replacing
+  // only the interim point. No motion is authorized by this state.
+  let rejoin=null, passageWatch=null, passageLog=null;
+  let passageAhead=null, bendRequested=false;
+  // The bend sweep and the steering law must use the same curvature bound.
+  const shallowAngle=.16, steeringGain=.75, approachGain=1.9, cruiseLimit=.58;
+  const bendLookahead=.15, minBendLength=.30;
   const routeTargets = () => loopToStart && startPose ? [...goals, startPose] : goals;
   function stopRoute(reason) {
     if (!running) return;
     if (directOnly) pauseFollowMotion();
     running = false;
+    yielding=motionScan=null;
     guardMessage = reason;
     invalidateRoute();
   }
@@ -1610,8 +1872,11 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     goals = params.goals.map(p => p.slice());
     loopToStart = Boolean(params.loopToStart);
     nextGoal = params.first ?? 0;
+    rejoin=passageWatch=passageLog=passageAhead=null;
+    bendRequested=false;
     transit=null;
     exitRequired = false;
+    exitAxis = null;
     exitWaitSince = null;
     aligningStart = recapturingStart = false;
     centerWait = null;
@@ -1630,6 +1895,9 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     routeLevel = params.level;
     routeCost = crossing = requestedScan = null;
+    approachRef = diversion = null;
+    yielding=motionScan=null;
+    view=null; viewedGoal=drivenGoal=null;
     bendGoal = null;
     steeringEstimate = pivotWait = null;
     running = true;
@@ -1638,6 +1906,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     lastProgress = pausedProgress = recoveryScan = recoveryPose = null;
     needsPoseRecovery = false;
     frameHold = null;
+    wallEpoch = null;
     lastFrameReview = sensorData?.mapping?.frame_review?.id ?? null;
     if (!directOnly) {
       detourHits.clear();
@@ -1685,6 +1954,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       throw new Error(reason);
     }
     batteryHome = home.slice();
+    yielding=motionScan=null;
+    approachRef=diversion=view=viewedGoal=drivenGoal=null;
     goals = [home.slice()];
     nextGoal = 0;
     startPose = null;
@@ -1988,12 +2259,22 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     bodyHits = hits.bodyHits;
     obstacles = hits.obstacles;
     observation++;
+    if (running && lastProgress?.mode==='driving' && lastProgress.goal===nextGoal &&
+        data.drive?.rpm?.length===2 && data.drive.rpm.every(r=>r>0)) drivenGoal=nextGoal;
     // Observe each revolution, even while the planner worker is busy.
     if (pose && (directOnly || (running && !voiceMove))) rememberObstacles(updatedAt,hits.polar);
+    if (running && !directOnly && !voiceMove && !side && pose && !batteryHome)
+      observeCrossing();
     planRoute();
   }
   function invalidateRoute() {
     generation++;
+    if (rejoin) {
+      rejoin.ref=null;
+      rejoin.ready=false;
+      rejoin.reply=null;
+    }
+    viewRequested=false;
     bendWait=null;
     passage=constrained=false;
     passageEntry=-1;
@@ -2078,7 +2359,60 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const sweeps = moving || (registered && crossing) ? [...(prev.sweeps || []).slice(-4),
       {origin,heading:measured[2],rays,travel,yaw,stamp:lidar.stamp}] : [];
     lastMemoryScan.sweeps=sweeps;
-    return (point,hitStamp)=>{
+    // Near a mask boundary the measured endpoint can be visible while part
+    // of its bookkeeping bin never is. Require fresh, independent beams on
+    // BOTH sides of the actual hit. No timer ever clears a blind return.
+    const stable=registered && prev.feedback && prev.stationary &&
+      !sensorData.ultrasonic_stop && clock-m.pose_stamp_ms<=220 && m.pose_stamp_ms<=clock+30;
+    if (stable) lastMemoryScan.stationaryRun=prev.stationaryRun || {};
+    function endpointClear(hit) {
+      const point=hit.point, run=lastMemoryScan.stationaryRun;
+      if (!run || point[2] || !(lidar.stamp>hit.stamp)) return false;
+      const range=distance(origin,point);
+      if (!(range>.12 && range<=1.3)) return false;
+      const bearing=wrap(laser.yaw_deg+(measured[2]-Math.atan2(point[1]-origin[1],point[0]-origin[0]))*180/Math.PI);
+      const span=Math.atan(.01/range)*180/Math.PI;
+      if (Math.abs(bearing)+span>=180 || laser.wheel_masks_deg.some(([lo,hi])=>
+          (bearing+360)%360>=lo && (bearing+360)%360<=hi)) return false;
+      let votes=hit.proof;
+      if (!votes || votes.run!==run || distance(votes.origin,origin)>.005 ||
+          Math.abs(angleDiff(votes.heading,measured[2]))>.01)
+        votes=hit.proof={run,origin,heading:measured[2],samples:[]};
+      let left=-Infinity,right=Infinity;
+      // Do not count one exact ray as both sides. Invalid samples and
+      // nearer objects in the measurement window break the sequence.
+      let lo=0,hi=rays.length;
+      while(lo<hi) {
+        const mid=(lo+hi)>>>1;
+        if (rays[mid][0]<bearing-span) lo=mid+1; else hi=mid;
+      }
+      for (let i=lo;i<rays.length && rays[i][0]<=bearing+span;i++) {
+        const [a,r]=rays[i];
+        if (!(r>range+memoryCell)) {votes.samples.length=0;return false;}
+        if (a<bearing) left=a;
+        if (a>bearing) right=Math.min(right,a);
+      }
+      if (!Number.isFinite(left) && !Number.isFinite(right)) return false;
+      const samples=votes.samples;
+      while (samples.length && lidar.stamp-samples[0].stamp>1.5) samples.shift();
+      samples.push({stamp:lidar.stamp,left,right});
+      // Complementary scan phases fill millimetre gaps. A run of only
+      // one-sided returns can never release an endpoint near a mask.
+      let pairs=0, close=0, spread=false;
+      for (const v of samples) {
+        if (Number.isFinite(v.left+v.right)) pairs++;
+        if (Math.min(bearing-v.left,v.right-bearing)<span/2) close++;
+        if ((Number.isFinite(v.left+left) && Math.abs(v.left-left)>.1) ||
+            (Number.isFinite(v.right+right) && Math.abs(v.right-right)>.1)) spread=true;
+      }
+      if (!spread || !Number.isFinite(left+right)) return false;
+      if (pairs>=3) return true;
+      if (samples.length<6 || close<3) return false;
+      const phases=side=>new Set(samples.map(v=>v[side]).filter(Number.isFinite)
+        .map(angle=>Math.round(angle*10))).size;
+      return Math.max(phases('left'),phases('right'))>=4;
+    }
+    function cellClear(point,hitStamp) {
       // Cover the entire quantized cell, plus registration uncertainty.
       const dx=Math.round(point[0]/memoryCell)*memoryCell-origin[0];
       const dy=Math.round(point[1]/memoryCell)*memoryCell-origin[1];
@@ -2179,6 +2513,11 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         if (coverage[i]-coverage[i-1]>gap) return false;
       }
       return true;
+    }
+    return hit => {
+      if (cellClear(hit.point,hit.stamp)) hit.clearScans=(hit.clearScans||0)+1;
+      else hit.clearScans=0;
+      return hit.clearScans>=3 || endpointClear(hit);
     };
   }
   function transientHit(point, at) {
@@ -2201,8 +2540,8 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       const clears=freeSpaceEvidence(polar);
       for (const [cell,hit] of detourHits) {
         if (hit.point[3]!=='LiDAR' || (directOnly && hit.point[2]) || cell.startsWith('prior:')) continue;
-        hit.clearScans=clears?.(hit.point,hit.stamp) ? (hit.clearScans||0)+1 : 0;
-        if (hit.clearScans>=3) detourHits.delete(cell);
+        if (!clears) {hit.clearScans=0;hit.proof=null;}
+        else if (clears(hit)) detourHits.delete(cell);
       }
     }
     for (const point of obstacles) {
@@ -2212,7 +2551,64 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       detourHits.set(cell, transientHit(point,at));
     }
   }
+  // Tracks can request a pause only. The original measurements, including
+  // hidden hits, stay in the planner. Never drive on an extrapolated point.
+  function observeCrossing() {
+    const tick=now(), clock=wallClock();
+    const frame=movingFrame(sensorData,pose,clock);
+    if (yielding && (yielding.goal!==nextGoal || tick-yielding.last>550)) {
+      // Loss of the advisory stream hands back to normal obstacle checks
+      // with a new plan, never to an old motion command.
+      yielding=null;
+      invalidateRoute();
+    }
+    if (!frame || (motionScan && (frame.id<=motionScan.id || frame.stamp<=motionScan.stamp)) ||
+        !scanOdom(sensorData) || sensingIssue() || holdReason || frameHold) return;
+    motionScan=frame;
+    if (exitRequired || transit || passage || correction || view || aligningStart || recapturingStart) return;
+    const end=yielding?.end || legs[0]?.find(p=>distance(pose,p)>.065);
+    if (!end || (!yielding && (awaitingReplan || tick-plannedAt>400))) return;
+    const heading=Math.atan2(end[1]-pose[1],end[0]-pose[0]);
+    if (!yielding && Math.abs(angleDiff(heading,pose[2]))>.45) return;
+    const c=Math.cos(heading),s=Math.sin(heading);
+    const front=Math.max(...layout.footprint.map(p=>p[0]));
+    const side=Math.max(...layout.footprint.map(p=>Math.abs(p[1])));
+    const reach=Math.min(distance(end,pose)+front+.12,[.80,1.0,1.22][routeLevel]??.8);
+    const conflict=frame.items.find(t=>{
+      if ((t.predicted && (!yielding || t.id!==yielding.id)) || t.age*1000+clock-frame.stamp>300) return false;
+      const a=c*(t.x-pose[0])+s*(t.y-pose[1]), b=c*(t.y-pose[1])-s*(t.x-pose[0]);
+      const along=c*t.vx+s*t.vy, lateral=c*t.vy-s*t.vx;
+      const pad=t.radius+.08+Math.min(.07,t.spread);
+      if (a < -pad || (a>reach+pad && along>=0)) return false;
+      // Intersect the intervals when the measured cluster occupies the
+      // upcoming lane. Reject receding and side-by-side traffic.
+      const crossing=Math.abs(lateral)>.18 && (b*lateral<0 || Math.abs(b)<=side+pad);
+      if (!crossing && along>=-.2) return false;
+      let lo=0,hi=.95;
+      for(const [p,v,min,max] of [[a,along,-pad,reach+pad],[b,lateral,-side-pad,side+pad]]){
+        if(Math.abs(v)<.001){if(p<min || p>max)return false; continue;}
+        const ta=(min-p)/v, tb=(max-p)/v;
+        lo=Math.max(lo,Math.min(ta,tb));hi=Math.min(hi,Math.max(ta,tb));
+      }
+      return hi>=lo;
+    });
+    if (conflict) {
+      if (!yielding) {
+        yielding={goal:nextGoal,end:end.slice()};
+        invalidateRoute();
+      }
+      Object.assign(yielding,{last:tick,clear:0,id:conflict.id,x:conflict.x,y:conflict.y});
+    } else if (yielding) {
+      // Three distinct post-crossing worker frames are required even if the
+      // next plan appears clear. Only a *new* checked plan can then resume.
+      if (++yielding.clear>=3 && tick-yielding.last>=120) {
+        yielding=null;
+        invalidateRoute();
+      }
+    }
+  }
   function planRoute() {
+    if (yielding || (rejoin && (!rejoin.ready || rejoin.reply))) return;
     if (frameHold && !frameHold.ready) return;
     if (side) return; // no waypoint steering or detours for a relative translation
     const targets = routeTargets();
@@ -2230,15 +2626,52 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       now() - planningAt < (directOnly ? 110 : 200)
     )
       return;
+    // Let decide() resolve a lateral correction against this very scan
+    // before posting an obsolete endpoint to a fast or synchronous worker.
+    if (transit && !rejoin && lastProgress?.passage && passageShift(transit[0])) return;
+    // A straight exit already has a fixed endpoint. Re-sweep it locally
+    // against a new scan rather than moving that endpoint every worker
+    // cycle. This can only sustain a current zero-yaw command. Reaching
+    // the endpoint, braking or losing any evidence requires a worker plan.
+    const end=exitOnly && exitRequired && legs[0]?.[0];
+    const localExit=end && !directOnly && !voiceMove && !batteryHome && routeLevel===0 &&
+      !rejoin && !frameHold && !holdReason && !awaitingReplan && !usedDetail &&
+      lastProgress?.mode==='driving' && lastProgress.goal===nextGoal &&
+      now()-lastProgress.at<=75 && now()-plannedAt<=450 &&
+      sensorData.mapping.id===mapId && sensorData.lidar?.id>requestedScan?.id &&
+      sensorData.lidar.stamp>requestedScan.stamp && !sensorData.ultrasonic_stop &&
+      !sensingIssue() && scanOdom(sensorData) && recheckExit(end);
+    // Recheck the old lane on a NEW scan before starting one background
+    // search. It can keep going straight under that local check for the
+    // usual 450 ms, even if the worker is late. Never renew on a retry.
+    const prepareBend=transit?.length>1 && !bendRequested && !rejoin &&
+      forwardDelta(pose,transit[0])<=bendLookahead && sensorData.lidar?.id>requestedScan?.id &&
+      sensorData.lidar.stamp>requestedScan.stamp && !sensingIssue() &&
+      rollingPassage(transit[0]) && openBend(transit[0]);
     pending = true;
     planningAt = now();
     requestedObservation = observation;
+    passageAhead=null;
     requestedScan = {id:sensorData?.lidar?.id,stamp:sensorData?.lidar?.stamp};
     if (!directOnly && voiceMove) rememberObstacles(planningAt);
     const radius = Math.max(...layout.footprint.map(([x, y]) => Math.hypot(x, y))) + 0.055;
+    if (localExit && verifier.checkPassage({pose,goals:[end],radius,obstacles,
+        footprint:layout.footprint,remembered:Array.from(detourHits.values(),h=>h.point)})) {
+      acceptPlan({generation,mapId,legs:[[end]],straight:[true],exitOnly:true,
+        pivotOrigin:null,exitAxis,adjusted:['Straight to turning space · recheck ahead']});
+      return;
+    }
+    if (prepareBend) {
+      bendRequested=true;
+      plannedAt=planningAt;
+    }
     requestPlan({
-      directOnly, generation, exitRequired, allowCorrection:freshCorrectionData(),
-      ...(transit ? {transit} : {}),
+      directOnly, generation, exitRequired, exitAxis, scanId:requestedScan.id, allowCorrection:freshCorrectionData(),
+      ...(transit && !rejoin ? {transit} : {}),
+      ...(prepareBend ? {prepareBend:true} : {}),
+      ...(bendGoal===nextGoal && legs[0]?.length>1 && !passage && !transit &&
+        !partial && !directOnly && !voiceMove ? {previousBend:legs[0][0]} : {}),
+      ...(rejoin ? {straightRecovery:true,allowCorrection:false} : {}),
       allowPartial: !directOnly && !voiceMove && !batteryHome, keepBend: bendGoal === nextGoal,
       mapId,
       pose,
@@ -2271,6 +2704,67 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   function sameDetour(a,b) {
     return a && a.partial===b.partial && Math.abs(a.length-b.length)<=Math.max(.5,.10*a.length) &&
       distance(a.approach,b.approach)<.45 && distance(a.middle,b.middle)<1;
+  }
+  // A shorter partial path can actually lose metres of progress. Compare
+  // its remaining gap and approach before allowing a new steering target.
+  function reviewApproach(data) {
+    if (approachRef?.goal!==nextGoal) approachRef=diversion=null;
+    if (directOnly || voiceMove || batteryHome || crossing || exitRequired || data.exitOnly || data.passage ||
+        data.correction || data.constrained || data.passageEntry>=0 || data.continuing) {
+      approachRef=diversion=null;
+      return data;
+    }
+    const leg=data.legs?.[0];
+    if (!leg?.length || data.error) { diversion=null; return data; }
+    if (!data.partial || !Number.isFinite(data.partial.offset)) {
+      approachRef=diversion=null;
+      return data;
+    }
+    const tick=now(), gap=data.partial.offset, old=approachRef;
+    let length=0, a=pose;
+    for (const b of leg) {length+=distance(a,b);a=b;}
+    const choice=detourSample(leg,length,data.partial);
+    const recent=old && (tick-old.at<1500 || distance(pose,old.origin)<.5);
+    const worse=recent && (gap-old.gap>Math.max(.5,.10*old.gap) ||
+      (gap>=old.gap-.1 && length-old.length>Math.max(1,.20*old.length)));
+    if (worse) {
+      const scan=requestedScan, age=wallClock()-scan?.stamp*1000;
+      const fresh=scan && age>=0 && age<300 && sensorData.mapping.id===mapId &&
+        tick-planningAt<=350 && !sensingIssue() && !frameHold && !holdReason;
+      if (!fresh || !diversion || !sameDetour(diversion.choice,choice) ||
+          scan.stamp-diversion.scan.stamp>=.6) {
+        diversion=fresh ? {at:planningAt,choice,scan,votes:1} : null;
+      } else if (scan.id>diversion.scan.id && scan.stamp>diversion.scan.stamp) {
+        diversion.scan=scan;
+        diversion.votes++;
+      }
+      if (!diversion || diversion.votes<2 || planningAt-diversion.at<3500) {
+        // A distant crossing need not stop a rolling robot. Only a new,
+        // fully checked forward segment can be used, never the old path.
+        const m=sensorData.mapping, d=sensorData.drive;
+        const reach=Math.min(1,forwardDelta(pose,old.tip));
+        if (diversion && routeLevel===0 && tick-old.at<3500 && lastProgress?.mode==='driving' &&
+            lastProgress.goal===nextGoal && tick-lastProgress.at<100 && d.rpm.every(r=>r>0) &&
+            freshCorrectionData() && scanOdom(sensorData) && !sensorData.ultrasonic_stop &&
+            !m.reset?.pending && !data.usedDetail && data.pivotOrigin && distance(data.pivotOrigin,pose)<.03 &&
+            grid?.free && grid.free.length===grid.width*grid.height && reach>=.65 &&
+            Math.abs(angleDiff(Math.atan2(old.tip[1]-pose[1],old.tip[0]-pose[0]),pose[2]))<=.16) {
+          const target=robotPoint(reach,0,pose), body=layout.footprint;
+          const radius=Math.max(...body.map(p=>Math.hypot(...p)))+.055;
+          const memory=Array.from(detourHits.values(),h=>h.point);
+          verifier.prepare(grid,true);
+          if (verifier.arcClear(pose,target,radius+.03,obstacles,memory) &&
+              verifier.checkStraight({pose,goals:[target],radius,footprint:body,obstacles,remembered:memory}))
+            return {legs:[[target]],straight:[true],pivotOrigin:pose.slice(0,2),
+              partial:{...data.partial,offset:distance(target,routeTargets()[nextGoal]),provisional:true},
+              adjusted:['Checking for a crossing']};
+        }
+        return {legs:[],error:'Holding · checking for a crossing'};
+      }
+    }
+    diversion=null;
+    approachRef={at:tick,goal:nextGoal,length,gap,origin:pose.slice(),tip:leg[0].slice()};
+    return data;
   }
   // A newly obstructed aisle can turn one replan into an entire lap of
   // the floor. Brake first and keep asking for the original waypoint.
@@ -2327,6 +2821,19 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
   }
   function acceptPlan(data) {
     if (!running || data.generation !== generation || data.mapId !== mapId) return;
+    if (rejoin) {
+      // Worker completion is asynchronous. Consume it only in decide(),
+      // after sampling current drive, pose, wall, sonar and LiDAR state.
+      if (!pending || !rejoin.ready || rejoin.reply) return false;
+      rejoin.reply=data;
+      return true;
+    }
+    if (data.ahead) {
+      // A new scan may arrive between the worker reply and the next tick.
+      if (!transit || !pending || !data.continuing || !bendRequested || passageAhead) return false;
+      passageAhead=data;
+      return true;
+    }
     if (batteryHome) {
       if (sensorData.mapping.id !== mapId) { invalidateRoute(); return; }
       // Even with partial planning disabled the planner may suggest a
@@ -2350,6 +2857,21 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       invalidateRoute();
       return;
     }
+    if ((exitRequired || transit) && data.pivotOrigin && !data.continuing) {
+      // The worker may have planned before a new scan, grid or pose arrived.
+      // Never drop the zero-yaw latch based on the worker's older pivot.
+      const radius=Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055;
+      const fresh=grid?.free && pose && sensorData.mapping?.id===mapId &&
+        !sensorData.ultrasonic_stop && now()-planningAt<=450 && distance(pose,data.pivotOrigin)<=.03;
+      if (fresh) verifier.prepare(grid,true);
+      if (!fresh || !verifier.checkPivot({pose,goals:[pose],radius,obstacles,exitRelease:true,
+          remembered:Array.from(detourHits.values(),h=>h.point)})) {
+        invalidateRoute();
+        return false;
+      }
+    }
+    data=reviewApproach(data);
+    viewRequested=!batteryHome && data.reobserve===true && !!data.error && !data.legs?.length;
     reviewDetour(data);
     if (crossing) {
       // A proposed diversion must never become a displayed or executable
@@ -2367,13 +2889,19 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     passage=data.passage===true && !directOnly && !voiceMove;
     passageEntry=data.passageEntry ?? -1;
     constrained=passage && data.constrained===true;
-    if (data.pivotOrigin && !data.continuing) transit=null;
+    if (data.pivotOrigin && !data.continuing) {
+      if (transit && passageLog) passageLog={...passageLog,reason:'pivot rechecked',pivot:true,
+        revision:mapId,scan:sensorData.lidar.id,ageMs:now()-planningAt};
+      transit=null;
+      bendRequested=false;
+      passageWatch=null;
+    }
     legs = data.legs || [];
     if (sensorData?.mapping?.id===mapId) pivotWait=null;
     partial = data.partial || null;
     if (!partial) partialStop = null;
     straightLeg = data.straight?.[0] === true;
-    bendGoal = !straightLeg && !partial && legs[0]?.length>1 ? nextGoal : null;
+    bendGoal = !straightLeg && legs[0]?.length>1 ? nextGoal : null;
     pivotOrigin = data.pivotOrigin;
     correction = data.correction === true;
     exitOnly = data.exitOnly === true;
@@ -2381,9 +2909,13 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     // exit. Only a fresh clear pivot disk releases the zero-steering limit.
     if (pivotOrigin) {
       exitRequired = false;
+      exitAxis = null;
       exitWaitSince = null;
     }
-    else if (!directOnly && straightLeg && (exitOnly || legs[0]?.length === 2)) exitRequired = true;
+    else if (!directOnly && straightLeg && (exitOnly || legs[0]?.length === 2)) {
+      if (!exitRequired) exitAxis=data.exitAxis ?? null;
+      exitRequired=true;
+    }
     followStep = data.followStep || null;
     plannedBlocker = data.blocker ?? null;
     approvedObservation = requestedObservation;
@@ -2429,36 +2961,68 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const ref=p.anchor && m.pose_stamp_ms-p.anchor.stamp<=150 ? p.anchor : p;
     return Math.abs(forwardDelta(ref.pose,pose)-forwardDelta(ref.odom,m.odom_pose))>.03;
   }
-  function recoverWaypointFrame() {
-    const tick=now(), clock=wallClock(), {mapping:m,drive,lidar}=sensorData;
+  function watchWaypointFrame(issue) {
+    if (directOnly) return;
+    const m=sensorData?.mapping, wall=m?.wall_check, review=m?.frame_review;
+    // Even an already clear epoch needs a stop and a new plan. The supervisor
+    // may have braked between two reads or while a command was in flight.
+    const pendingWall=wall!=null && (wall.epoch!==wallEpoch || wall.blocked!==false);
+    if (pendingWall && (voiceMove || !Number.isSafeInteger(wall.epoch) || wall.epoch<=0)) {
+      stopRoute(voiceMove ? 'Voice move stopped · check position' : 'Route stopped · invalid wall check');
+      return;
+    }
+    if (voiceMove) return;
+    const newReview=review?.id!=null && review.id!==lastFrameReview;
+    if (!issue && review?.id!=null) lastFrameReview=review.id;
+    const changed=!issue && ((newReview && lastProgress) || waypointFrameChanged());
+    if (!frameHold && !pendingWall && !changed) return;
+    const tick=now(), clock=wallClock();
     if (!frameHold) {
       // Keep accumulated stall time. Neither the jump nor time spent braking
       // is evidence of progress. Repeated corrections cannot buy more drive time.
-      const mode=lastProgress.mode;
-      progress[mode].elapsed+=tick-lastProgress.at;
-      if (progress[mode].elapsed>1200) {
-        stopRoute('Route stopped · pose did not advance while '+mode);
-        return null;
+      if (lastProgress) {
+        const mode=lastProgress.mode;
+        progress[mode].elapsed+=tick-lastProgress.at;
+        if (progress[mode].elapsed>1200) {
+          stopRoute('Route stopped · pose did not advance while '+mode);
+          return;
+        }
       }
-      frameHold={at:tick,wall:clock};
+      // A localization hold supersedes a pending passage replacement.
+      rejoin=null;
+      frameHold={at:tick,wall:clock,epoch:pendingWall ? wall.epoch : null,review:review?.id,
+        budget:frameBudget(review,clock)};
       lastProgress=pausedProgress=centerWait=arrival=steeringEstimate=pivotWait=null;
       pivotOrigin=null;
       invalidateRoute();
     }
     const h=frameHold;
-    const review=m.frame_review;
-    if (review && h.review!==review.id) {
-      h.review=review.id;
+    if ((pendingWall && wall.epoch!==h.epoch) || (review && review.id!==h.review)) {
+      if (pendingWall) h.epoch=wall.epoch;
+      if (review) h.review=review.id;
+      h.wall=clock;
       h.ref=null;
       h.ready=false;
       invalidateRoute();
     }
-    if (tick-h.at>=2400) {
-      stopRoute('Route stopped · map correction could not be verified');
-      return null;
+    // A changing conflict may invalidate evidence, never extend the deadline.
+    if (tick-h.at>=(h.epoch ? 8000 : h.budget)) {
+      stopRoute(h.epoch ? 'Route stopped · walls could not be verified' :
+                          'Route stopped · map correction could not be verified');
     }
-    guardMessage='Holding · checking map correction';
+  }
+  function recoverWaypointFrame() {
+    const h=frameHold, clock=wallClock(), {mapping:m,drive,lidar}=sensorData;
+    const review=m.frame_review, wall=m.wall_check;
+    guardMessage=h.epoch ? 'Holding · checking position against walls' : 'Holding · checking map correction';
     const fresh=(s,limit=300)=>Number.isFinite(s) && s>h.wall && clock-s>=-30 && clock-s<limit;
+    const verified=s=>Number.isFinite(s) && s>h.wall && clock-s>=-30 && clock-s<=350;
+    if (h.epoch && (wall?.epoch!==h.epoch || wall.blocked!==false || !verified(wall.checked))) {
+      if (h.ready) invalidateRoute();
+      h.ref=null;
+      h.ready=false;
+      return [0,0];
+    }
     // Parked wheel reports can be 500 ms apart. Retain the stationary
     // reference between them, but never resume on an aging report.
     const stopped=drive.rpm?.length===2 && drive.rpm.every(v=>v===0) &&
@@ -2477,27 +3041,232 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     if (!fresh(drive.rpm_stamp_ms) || !fresh(m.wheel_stamp_ms)) return [0,0];
     if (!ref) {
       h.ref={pose:pose.slice(),odom:m.odom_pose.slice(),stamp:m.pose_stamp_ms,
-        wheel:m.wheel_stamp_ms,scan:lidar.id,laser:lidar.stamp};
+        wheel:m.wheel_stamp_ms,rpm:drive.rpm_stamp_ms,scan:lidar.id,laser:lidar.stamp};
       return [0,0];
     }
-    if (h.review!=null && (review?.id!==h.review || !review.ok || !review.settled ||
-        !(review.checked>h.wall && clock-review.checked>=-30 && clock-review.checked<=350))) {
-      guardMessage='Holding · confirming correction against current walls';
+    if (h.review!=null && (review?.id!==h.review || !review.ok || !review.settled || !verified(review.checked))) {
+      guardMessage=review?.id===h.review && review.ok && !review.settled && verified(review.checked) ?
+        'Holding · confirming stable wall match' : 'Holding · confirming correction against current walls';
       if (h.ready) invalidateRoute();
       h.ready=false;
       return [0,0];
     }
     if (!h.ready) {
       if (!(lidar.id>ref.scan && lidar.stamp>ref.laser && m.pose_stamp_ms>ref.stamp &&
-          m.wheel_stamp_ms>ref.wheel && m.id===mapId)) return [0,0];
+          m.wheel_stamp_ms>ref.wheel && (!h.epoch || drive.rpm_stamp_ms>ref.rpm) && m.id===mapId)) return [0,0];
       h.ready=true;
       invalidateRoute();
       planRoute();
       return [0,0];
     }
     if (m.id!==mapId || awaitingReplan || !Number.isFinite(plannedAt)) return [0,0];
+    if (h.epoch) {
+      if (planError || !legs.length || now()-plannedAt>1200) return [0,0];
+      wallEpoch=h.epoch;
+    }
     frameHold=null;
     guardMessage='';
+    return false;
+  }
+  function rollingPassage(target) {
+    const p=lastProgress, proof=p?.passage, t=now(), clock=wallClock();
+    const {mapping:m,drive:d,lidar:l}=sensorData;
+    if (!proof || proof.pending!==null || !passage || !constrained || rejoin || crossing || yielding ||
+        view || partial || correction || voiceMove || batteryHome || !grid?.free ||
+        grid.free.length!==grid.width*grid.height || !(grid.step>=.0099) || !Number.isFinite(grid.step) ||
+        usedDetail || (grid.id!==undefined && grid.id!==mapId) || proof.grid!==mapId ||
+        !Number.isSafeInteger(mapId) || proof.ticket!==m.reset?.ticket ||
+        awaitingReplan || holdReason || frameHold || pivotWait || bendWait || planError ||
+        transit.length<2 || !legs[0] || legs[0].length<2 || distance(legs[0][0],target)>1e-6 ||
+        distance(transit.at(-1),routeTargets()[nextGoal])>1e-6 ||
+        p.mode!=='driving' || p.goal!==nextGoal || distance(proof.target,target)>1e-6 ||
+        !(t-plannedAt>=0 && t-plannedAt<=450 && t-proof.at>=0 && t-proof.at<=75) ||
+        !freshCorrectionData() || !scanOdom(sensorData) || sensorData.ultrasonic_stop ||
+        !d.rpm.every(r=>r>0) || Math.abs(d.rpm[0]-d.rpm[1])>1 ||
+        !(Math.abs(clock-d.rpm_stamp_ms)<=200 && Math.abs(clock-m.wheel_stamp_ms)<=200 &&
+          Math.abs(clock-l.stamp*1000)<=200 && m.odom_stamp_ms>=proof.stamp &&
+          m.pose_stamp_ms>=p.poseStamp && distance(proof.odom,m.odom_pose)<=.02)) return false;
+    const drift=frameShift(proof,m.odom_pose);
+    return drift.meters<=.01 && drift.radians<=.01 && forwardDelta(proof.odom,m.odom_pose)>=0 &&
+      Math.abs(angleDiff(m.odom_pose[2],proof.odom[2]))<=.01;
+  }
+  function canJoinBend(ahead) {
+    const leg=ahead.legs?.[0], first=leg?.[0], target=transit?.[0];
+    if (!target || !first || !bendRequested || !rollingPassage(target) || passageShift(target) ||
+        ahead.error || ahead.partial || ahead.pendingReturn || ahead.usedDetail || ahead.adjusted?.length ||
+        ahead.passage || ahead.exitOnly || ahead.correction || !ahead.pivotOrigin ||
+        !(distance(pose,ahead.pivotOrigin)<=.03 && distance(pose,first)>=minBendLength &&
+          distance(leg.at(-1),routeTargets()[nextGoal])<=1e-6 && now()-planningAt<=350)) return false;
+    const angle=angleDiff(Math.atan2(first[1]-pose[1],first[0]-pose[0]),pose[2]);
+    // Only blend into a forward curve. A pivot or a sharp turn still
+    // requires the ordinary end-of-passage check at the actual bend.
+    return Math.abs(angle)<=(ahead.straight?.[0] ? .05 : shallowAngle) && openBend(target);
+  }
+  function openBend(target) {
+    if (!grid?.free || !(forwardDelta(pose,target)>.065)) return false;
+    const footprint=layout.footprint, radius=Math.max(...footprint.map(p=>Math.hypot(...p)))+.055;
+    const remembered=Array.from(detourHits.values(),h=>h.point);
+    const live=bodyHits.map(([x,y])=>robotPoint(x,y,pose)).concat(obstacles);
+    const q={pose,goals:[target],footprint,radius,obstacles:live,remembered};
+    verifier.prepare(grid,true);
+    // Enclose all axle positions in a forward cone through the braking
+    // horizon. Sweep the whole padded disk on its edges. Its radius exceeds
+    // the cone width, so this also covers the interior without charging
+    // the lateral excursion at the far end to a point behind the axle.
+    const reach=bendLookahead, track=layout.wheel_track_m;
+    const gain=Math.max(1,Math.abs(layout.turn_gain ?? followResponse.turnGain));
+    const minForward=Math.min(cruiseLimit,minBendLength*approachGain);
+    const heading=reach*2*gain*steeringGain*shallowAngle/(minForward*track);
+    if (!(heading>0 && heading<=.30) || !verifier.checkPassage(q) || !verifier.checkPivot(q))
+      return false;
+    const side=reach*Math.tan(heading), a=robotPoint(reach,side,pose), b=robotPoint(reach,-side,pose);
+    return verifier.arcClear(pose,a,radius+.03,live,remembered) &&
+      verifier.arcClear(pose,b,radius+.03,live,remembered) &&
+      verifier.arcClear(a,b,radius+.03,live,remembered);
+  }
+  function lateralDelta(a,b) {
+    return (b[1]-a[1])*Math.cos(a[2])-(b[0]-a[0])*Math.sin(a[2]);
+  }
+  function passageShift(target) {
+    const forward=forwardDelta(pose,target);
+    return Math.abs(lateralDelta(pose,target))>.03 && forward>.065 && forward<=localLidarRange;
+  }
+  // A small map correction can put a temporary bend off the straight
+  // line the wheels are already following. Keep the physical heading and
+  // at most the remaining authorized travel. Never move the operator pin,
+  // renew plan freshness, or chain projections to follow a drifting pose.
+  function realignPassage(target,forward,lateral) {
+    if (!rollingPassage(target) || lastProgress.passage.realigned ||
+        forward/grid.step>256 || Math.abs(lateral)>passageSideGap/2) return false;
+    const p=lastProgress, proof=p.passage, t=now(), {mapping:m,lidar:l}=sensorData;
+    const travel=forwardDelta(proof.odom,m.odom_pose);
+    const prior=forwardDelta(proof.pose,proof.target), remaining=Math.min(forward,prior-travel);
+    if (!(remaining>=bendLookahead)) return false;
+    const end=robotPoint(remaining,0,pose), footprint=layout.footprint;
+    const q={pose,goals:[end],footprint,radius:Math.max(...footprint.map(p=>Math.hypot(...p)))+.055,
+      obstacles,remembered:Array.from(detourHits.values(),h=>h.point)};
+    verifier.prepare(grid,true);
+    if (!verifier.checkPassage(q) ||
+        !verifier.checkPassage({...q,pose:proof.pose,goals:[robotPoint(prior,0,proof.pose)]})) return false;
+    // Invalidate outstanding replies for the old bend, keeping only the
+    // checked, zero-yaw lane. The usual per-command sweep still runs below.
+    generation++;
+    pending=false;
+    planningAt=-Infinity;
+    pivotOrigin=null;
+    transit=[end,...transit.slice(1)];
+    legs=[transit,...legs.slice(1)];
+    p.passage={...proof,target:end,realigned:true};
+    passageLog={trigger:'alignment',reason:'verified rolling passage',oldTarget:target,target:end,
+      lateral,forward:remaining,revision:mapId,scan:l.id,pivot:false,ageMs:t-plannedAt};
+    return true;
+  }
+  function checkTransit() {
+    const m=sensorData.mapping, d=sensorData.drive, l=sensorData.lidar;
+    const t=now(), clock=wallClock(), target=transit[0];
+    const forward=forwardDelta(pose,target);
+    const lateral=lateralDelta(pose,target);
+    const shifted=passageShift(target);
+    const fresh=(stamp,limit=300)=>Number.isFinite(stamp) && clock-stamp>=-30 && clock-stamp<=limit;
+    const fail=reason=>{
+      check=reason;
+      guardMessage='Holding · '+reason;
+      passageLog={...passageLog,reason,target,forward,lateral,revision:mapId,scan:l.id};
+      return pauseForExitCheck();
+    };
+    if (passageWatch && m.odom_pose && fresh(m.wheel_stamp_ms) &&
+        forwardDelta(passageWatch.odom,m.odom_pose)>.03) passageWatch=null;
+    // The old endpoint can also lose its pivot disk while we brake.
+    // Reacquire a lane only if a fresh local check rules out pivoting.
+    let lostDisk=false;
+    if (!rejoin && !shifted && forward<=.065 && forward>=-.065 &&
+        m.id===mapId && grid?.free && !pivotOrigin) {
+      verifier.prepare(grid,true);
+      lostDisk=!verifier.checkPivot({pose,goals:[pose],obstacles,
+        remembered:Array.from(detourHits.values(),h=>h.point),
+        radius:Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055});
+    }
+    if (!rejoin && (shifted || lostDisk) && routeLevel===0 && !aligningStart && !exitRequired &&
+        !crossing && !yielding && !partial && !view && !correction) {
+      if (shifted && realignPassage(target,forward,lateral)) return false;
+      rejoin={wall:clock,ready:false};
+      passageLog={trigger:shifted?'alignment':'turning space changed',oldTarget:target,
+        brakeOffset:lateral,forward,lateral,brakeScan:l.id,revision:mapId};
+      // Preserve transit until a replacement is independently checked.
+      // Drop all outstanding worker replies, including the old steering plan.
+      invalidateRoute();
+    }
+    if (rejoin || passageWatch || !legs.length || sensorData.ultrasonic_stop ||
+        (passage && (now()-plannedAt>450 || forward<=.065))) {
+      if (!passageWatch && m.odom_pose) passageWatch={at:t,odom:m.odom_pose.slice(),attempts:0};
+      if (passageWatch && t-passageWatch.at>=6000) {
+        stopRoute('Route stopped · no progress through straight passage');
+        return null;
+      }
+    }
+    if (!rejoin) {
+      if (sensorData.ultrasonic_stop) return fail('ultrasonic stop');
+      return false;
+    }
+    const r=rejoin;
+    const revoke=reason=>{
+      if (r.ready || r.ref) invalidateRoute();
+      return fail(reason);
+    };
+    if (!grid?.free || m.id!==mapId || (grid.id!=null && grid.id!==mapId) ||
+        m.reset?.pending || m.reset?.ticket!==resetTicket || m.wall_check?.blocked ||
+        frameHold || holdReason || sensorData.ultrasonic_stop || !scanOdom(sensorData) ||
+        !freshCorrectionData() || !fresh(d.rpm_stamp_ms,800) || !fresh(m.wheel_stamp_ms,800) ||
+        !d.rpm.every(v=>v===0) || d.rpm_stamp_ms<=r.wall || m.wheel_stamp_ms<=r.wall ||
+        l.stamp*1000<=r.wall) return revoke('confirming stopped passage');
+    const ref=r.ref;
+    if (ref && (distance(pose,ref.pose)>.01 || distance(m.odom_pose,ref.odom)>.01 ||
+        Math.abs(angleDiff(pose[2],ref.pose[2]))>.02 ||
+        Math.abs(angleDiff(m.odom_pose[2],ref.odom[2]))>.02 ||
+        m.pose_stamp_ms<ref.stamp || l.id<ref.scan || l.stamp<ref.laser))
+      return revoke('passage pose changed');
+    if (r.ready && t-planningAt>450) return revoke('passage plan expired');
+    if (!fresh(d.rpm_stamp_ms) || !fresh(m.wheel_stamp_ms)) return fail('waiting for wheel feedback');
+    if (!ref) {
+      r.ref={pose:pose.slice(),odom:m.odom_pose.slice(),stamp:m.pose_stamp_ms,scan:l.id,
+        laser:l.stamp,wheel:m.wheel_stamp_ms,rpm:d.rpm_stamp_ms};
+      return fail('confirming stopped passage');
+    }
+    if (!r.ready) {
+      if (!(l.id>ref.scan && l.stamp>ref.laser && m.pose_stamp_ms>ref.stamp &&
+          d.rpm_stamp_ms>ref.rpm && m.wheel_stamp_ms>ref.wheel &&
+          t>=(passageWatch?.retryAt??-Infinity))) return fail('confirming stopped passage');
+      r.ready=true;
+      passageWatch.attempts++;
+      planRoute();
+    }
+    const data=r.reply;
+    if (!data) return fail('replanning straight passage');
+    const leg=data.legs?.[0], end=leg?.[0], goal=routeTargets()[nextGoal];
+    const q={pose,goals:[end],footprint:layout.footprint,obstacles,
+      remembered:Array.from(detourHits.values(),hit=>hit.point),
+      radius:Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055};
+    verifier.prepare(grid,true);
+    const pivot=data.pivotOrigin && distance(pose,data.pivotOrigin)<=.03 && verifier.checkPivot(q);
+    const straight=data.constrained && data.passage && !data.straight?.[0] && !data.pivotOrigin &&
+      end && verifier.checkPassage(q);
+    // A checked exit stops at the first turning space, without crediting
+    // the waypoint. Confirm both earliest and nominal stopping disks again.
+    const exit=data.exitOnly && data.straight?.[0] && !data.pivotOrigin &&
+      leg?.length===1 && end && recheckExit(end) && verifier.checkPassage(q);
+    const complete=goal && leg?.length && !data.adjusted?.length &&
+      distance(leg.at(-1),goal)<=1e-6 && (straight || pivot);
+    if (data.generation!==generation || data.mapId!==mapId || data.error ||
+        data.partial || data.correction || data.usedDetail || !(exit || complete)) {
+      passageWatch.retryAt=t+Math.min(1000,200*passageWatch.attempts);
+      return revoke('no verified replacement passage');
+    }
+    passageLog={...passageLog,reason:exit?'straight to turning space':straight?'new straight target':'verified pivot',
+      target:end,pivot:!!pivot,attempts:passageWatch.attempts,ageMs:t-planningAt,revision:mapId};
+    rejoin=null;
+    if (straight) transit=leg;
+    if (exit) transit=null; // acceptPlan installs the separate zero-yaw exit latch.
+    if (!acceptPlan(data)) return fail('checking replacement route');
     return false;
   }
   function pauseForExitCheck() {
@@ -3053,6 +3822,82 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     return false;
   }
 
+  // One brief look toward an active waypoint can expose a return at a wheel
+  // mask. This state has no linear command and cannot erase obstacle memory.
+  function observeView() {
+    const {drive:d,mapping:m,lidar:s}=sensorData, tick=now(), stamp=wallClock();
+    const idle=d.rpm?.length===2 && d.rpm.every(r=>r===0);
+    const fresh=freshCorrectionData() && scanOdom(sensorData) && !sensorData.ultrasonic_stop &&
+      !m.reset?.pending && !awaitingReplan && grid?.free?.length===grid?.width*grid?.height &&
+      m.odom_stamp_ms===m.pose_stamp_ms && [s.stamp*1000,d.rpm_stamp_ms,m.odom_stamp_ms,m.wheel_stamp_ms]
+        .every(t=>Number.isFinite(t) && stamp>=t && stamp-t<220);
+    function brake() {
+      if (view?.active) view={brake:tick};
+      else if (!view?.brake) view=null;
+      guardMessage='Holding · rechecking turning space';
+      lastProgress=null;
+      return [0,0];
+    }
+    if (view?.brake) {
+      // Obstacle memory may already be empty; its scan history then stops
+      // accumulating. Prove settlement independently of remembered hits.
+      if (!fresh || !idle) view.still=null;
+      else view.still ??= {at:tick,scan:s.id,rpm:d.rpm_stamp_ms};
+      if (view.still && tick-view.still.at>=350 && s.id>view.still.scan &&
+          d.rpm_stamp_ms>view.still.rpm && s.stamp*1000>d.rpm_stamp_ms-220) {
+        view=null; invalidateRoute(); planRoute();
+      }
+      return brake();
+    }
+    if (!fresh || !viewRequested || directOnly || voiceMove || routeLevel!==0 ||
+        nextGoal>=goals.length || drivenGoal!==nextGoal || exitRequired || crossing ||
+        passage || transit || legs.length || tick-plannedAt>350 || tick-updatedAt>100 ||
+        (view && (view.grid!==mapId || tick-view.last>150 || view.observation===observation)))
+      return brake();
+    const body=layout.footprint, radius=Math.max(...body.map(p=>Math.hypot(...p)))+.055;
+    const laser=layout.lidar, pad=memoryCell/Math.SQRT2+.025, degree=Math.PI/180;
+    const q={pose,footprint:body,radius,goals:[pose],obstacles,remembered:[]};
+    verifier.prepare(grid,true);
+    if (!verifier.checkPivot(q) || bodyHits.some(p=>Math.hypot(...p)<=radius+.03)) return brake();
+    const goal=goals[nextGoal], bearing=angleDiff(Math.atan2(goal[1]-pose[1],goal[0]-pose[0]),pose[2]);
+    const dir=view?.dir ?? Math.sign(bearing);
+    let blocked=0;
+    for (const {point,stamp:seen} of detourHits.values()) {
+      const [x,y,r=0]=point;
+      q.remembered.push([x,y,r+pad]);
+      if (distance(pose,point)>radius+.03+r) continue;
+      if (r || point[3]!=='LiDAR' || !(s.stamp-seen>2)) return brake();
+      blocked++;
+      if (view?.active) continue;
+      // Only if the target side of the bounded turn unmasks the whole fan.
+      function masked(h) {
+        const [a,b]=robotPoint(laser.x,laser.y,[pose[0],pose[1],h]);
+        const span=Math.asin(pad/Math.hypot(x-a,y-b))/degree;
+        const theta=(laser.yaw_deg+(h-Math.atan2(y-b,x-a))/degree+720)%360;
+        return !Number.isFinite(span) || laser.wheel_masks_deg.some(([lo,hi])=>theta+span>=lo && theta-span<=hi);
+      }
+      if (!masked(pose[2]) || masked(pose[2]+dir*9*degree)) return brake();
+    }
+    if (!blocked || bearing*dir<2*degree) return brake();
+    if (!view?.active) {
+      if (!idle || !lastMemoryScan?.stationaryRun || bearing*dir<12*degree ||
+          viewedGoal===nextGoal) return brake();
+      view ??= {since:tick,scan:s.id,grid:mapId,dir,pose:pose.slice(),odom:m.odom_pose.slice()};
+    }
+    view.last=tick; view.observation=observation;
+    const yaw=dir*angleDiff(m.odom_pose[2],view.odom[2]);
+    const mapped=dir*angleDiff(pose[2],view.pose[2]);
+    if (yaw<-.005 || Math.max(yaw,mapped)>=10*degree || Math.abs(yaw-mapped)>.025 ||
+        distance(view.pose,pose)>.015 || distance(view.odom,m.odom_pose)>.01 ||
+        (view.active && (tick-view.at>2800 || dir*(d.rpm[1]-d.rpm[0])<0))) return brake();
+    if (!view.active && (tick-view.since<400 || s.id<=view.scan)) return [0,0];
+    if (!verifier.checkViewSweep(q,dir*(11*degree-Math.min(yaw,mapped)))) return brake();
+    if (!view.active) {view.active=true; view.at=tick; viewedGoal=nextGoal;}
+    guardMessage='Checking side clearance';
+    check='verified observation sweep';
+    return checkedMotion(0,-dir*.19);
+  }
+
   function decide(intent) {
     check = '';
     correctionAngle = null;
@@ -3064,6 +3909,12 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return null;
     }
     const issue = sensingIssue();
+    if (view && (issue || frameHold || holdReason)) {
+      view=view.active ? {brake:now()} : view.brake ? view : null;
+    }
+    // Latch a supervisor brake even when telemetry cannot yet prove a stop.
+    watchWaypointFrame(issue);
+    if (!running) return null;
     const sinceHealthy = now() - lastHealthyAt;
     // A fresh pose can arrive on the timeout tick. While already holding for
     // localization, allow 300 ms to confirm the next distinct pose and scan.
@@ -3110,10 +3961,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       planRoute();
     }
     lastHealthyAt = now();
-    const frameId=sensorData.mapping?.frame_review?.id;
-    const newReview=frameId!=null && frameId!==lastFrameReview;
-    if (frameId!=null) lastFrameReview=frameId;
-    if (!directOnly && !voiceMove && (frameHold || (newReview && lastProgress) || waypointFrameChanged())) {
+    if (frameHold) {
       const hold=recoverWaypointFrame();
       if (hold!==false) return hold;
     }
@@ -3133,6 +3981,26 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       return followCommand(intent);
     }
     if (side) return sideCommand();
+    if (passageAhead) {
+      const {ahead,...lane}=passageAhead;
+      passageAhead=null;
+      if (pending && lane.generation===generation && lane.mapId===mapId) {
+        const join=canJoinBend(ahead);
+        acceptPlan(join ? {...ahead,generation,mapId} : lane);
+      }
+    }
+    if (transit && !voiceMove && !batteryHome) {
+      const hold=checkTransit();
+      if (hold!==false) return hold;
+    }
+    if (yielding) {
+      guardMessage='Yielding to moving obstacle';
+      guardBlocker=describeBlocker(pose,[yielding.x,yielding.y],'moving');
+      check='motion track '+yielding.id;
+      return pauseForExitCheck();
+    }
+    if (view || (viewRequested && viewedGoal!==nextGoal && drivenGoal===nextGoal &&
+        routeLevel===0 && !voiceMove && nextGoal<goals.length && !crossing)) return observeView();
     if (batteryHome) {
       if (sensorData.mapping.id !== mapId || awaitingReplan || !legs.length || now()-plannedAt > 1200) {
         if (arrival) arrival.inside = null;
@@ -3252,6 +4120,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     if (!partial && (returning ? atStart && headingReady : destination && distance(pose, destination) < (voiceMove ? .045 : .15))) {
       nextGoal++;
+      rejoin=passageWatch=passageLog=null;
       transit=null;
       lastProgress = pausedProgress = null;
       invalidateRoute();
@@ -3292,6 +4161,26 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     const corner=legs[0][cornerIndex];
     if (!corner) { guardMessage = 'Holding · route has no next point'; return [0, 0]; }
     const angle = closing ? 0 : aligningStart ? headingError : angleDiff(Math.atan2(corner[1] - pose[1], corner[0] - pose[0]), pose[2]);
+    // A temporary straight prefix may sustain existing forward motion only.
+    // Re-test the actual swept corridor on every command, including a scan
+    // arriving after acceptance. A brake revokes this prefix immediately.
+    if (partial?.provisional) {
+      const d=sensorData.drive, age=wallClock()-d.rpm_stamp_ms;
+      const rolling=lastProgress?.mode==='driving' && lastProgress.goal===nextGoal &&
+        now()-lastProgress.at<100 && d.rpm?.length===2 && d.rpm.every(v=>v>0);
+      const fresh=rolling && !lastProgress.arc && !awaitingReplan && !pivotWait && !bendWait &&
+        !sensorData.ultrasonic_stop && now()-plannedAt<=350 && age>=0 && age<220 &&
+        freshCorrectionData() && scanOdom(sensorData) && Math.abs(angle)<=.025 &&
+        straightLeg && legs[0].length===1 && distance(pose,corner)>.35;
+      const radius=Math.max(...layout.footprint.map(p=>Math.hypot(...p)))+.055;
+      const memory=Array.from(detourHits.values(),h=>h.point);
+      if (fresh) verifier.prepare(grid,true);
+      if (!fresh || !verifier.arcClear(pose,corner,radius+.03,obstacles,memory) ||
+          !verifier.checkStraight({pose,goals:[corner],radius,footprint:layout.footprint,obstacles,remembered:memory})) {
+        guardMessage='Holding · checking for a crossing';
+        return pauseForExitCheck();
+      }
+    }
     let turn = aligningStart || Math.abs(angle) > (straightLeg ? .05 : .30);
     if (bendWait && !bendClear(corner,turn)) {
       guardMessage='Holding · waiting for a fresh route';
@@ -3312,9 +4201,19 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       if (!ready || distance(pose,corner)<=.065 ||
           (turn && (!matched || !pivotOrigin || !verifier.checkPivot(q))) ||
           (!turn && constrained && !laneClear)) {
+        check=!ready ? (matched?'passage plan expired':'passage grid changed') :
+          forwardDelta(pose,corner)<=.065?'passage end':turn?'pivot blocked':'straight sweep blocked';
+        passageLog={...passageLog,target:corner,reason:check,ageMs:now()-plannedAt,revision:mapId,
+          pivot:!!pivotOrigin,scan:sensorData.lidar.id};
         guardMessage='Holding · checking passage clearance';
         return pauseForExitCheck();
       }
+    }
+    // A transition to ordinary waypoint steering must not drop a live
+    // stop just because the passage latch was released.
+    if ((exit || passage || (!directOnly && !voiceMove)) && sensorData.ultrasonic_stop) {
+      guardMessage='Holding · ultrasonic stop';
+      return pauseForExitCheck();
     }
     if (pivotWait && (!turn || !freshPivot(angle))) {
       guardMessage='Holding · waiting for verified turning space';
@@ -3456,13 +4355,17 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
     }
     if (turn) return checkedMotion(0, steering / speedRatio);
     if (constrained) {
+      if (!transit) bendRequested=false;
       transit=legs[0];
-      const v=Math.min(.40,distance(pose,corner)*1.75,transfer?.speed ?? Infinity)/speedRatio;
+      const prior=lastProgress?.passage;
+      const realigned=!!prior?.realigned && distance(prior.target,corner)<1e-6;
+      const v=Math.min(.40,distance(pose,corner)*1.75,transfer?.speed ?? Infinity,
+        realigned ? prior.speed : Infinity)/speedRatio;
       const cmd=checkedMotion(v,0), m=sensorData.mapping;
       if (cmd && lastProgress && scanOdom(sensorData) && freshCorrectionData(false)) {
         lastProgress.passage=transfer ? {...transfer,speed:v} : {
           at:now(),speed:v,target:corner.slice(),pose:pose.slice(),odom:m.odom_pose.slice(),
-          stamp:m.odom_stamp_ms,grid:mapId,ticket:m.reset.ticket,pending:null
+          stamp:m.odom_stamp_ms,grid:mapId,ticket:m.reset.ticket,pending:null,realigned
         };
       }
       return cmd;
@@ -3471,13 +4374,13 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       exitWaitSince = null;
       return checkedMotion(Math.min(.40, distance(pose, corner)*1.75) / speedRatio, 0);
     }
-    const approach = Math.max(0.22, distance(pose, corner) * 1.9) / speedRatio;
-    const forward = Math.abs(angle) > 0.16 ? Math.min(approach, 0.22 / speedRatio) : approach;
+    const approach = Math.max(0.22, distance(pose, corner) * approachGain) / speedRatio;
+    const forward = Math.abs(angle) > shallowAngle ? Math.min(approach, 0.22 / speedRatio) : approach;
     // Ease into a narrow passage if live returns flank the next stretch.
     // Scale both wheels together to preserve the approved curvature. The
     // obstacle stop above always wins, including on a newly arrived scan.
-    let speed = Math.min(.58, forward);
-    let yaw = -angle * .75 / speedRatio;
+    let speed = Math.min(cruiseLimit, forward);
+    let yaw = partial?.provisional ? 0 : -angle * steeringGain / speedRatio;
     if (!voiceMove && !directOnly && steeringEstimate && lastProgress?.mode==='driving' &&
         !straightLeg && !exitRequired && distance(pose,corner)>.30) {
       const p=steeringEstimate.pose;
@@ -3497,7 +4400,7 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
         const space = Math.max(0,(gap-.031)/(preferredSideGap-.031));
         scale = Math.min(scale,Math.max(ahead,space));
       }
-      const cap = .22 / speedRatio + (.58 - .22 / speedRatio)*scale;
+      const cap = .22 / speedRatio + (cruiseLimit - .22 / speedRatio)*scale;
       if (speed > cap) {
         yaw *= cap / speed;
         speed = cap;
@@ -3509,7 +4412,16 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       yaw=yaw*cap.yaw>0 ? Math.sign(yaw)*Math.min(Math.abs(yaw),Math.abs(cap.yaw)) : 0;
       check='verified local approach';
     }
+    // Limit only the increase on the way out of a straight crossing.
+    // Preserve the requested curvature. Reductions and stops are immediate.
+    const previous=lastProgress?.passage?.speed ?? lastProgress?.passageRamp;
+    const ramp=previous!==undefined && routeLevel===0 && !voiceMove && !directOnly &&
+      lastProgress.goal===nextGoal && lastProgress.mode==='driving' && !partial && !transit;
+    const cap=ramp ? previous+Math.min(.05,Math.max(0,now()-lastProgress.at)/1000) : Infinity;
+    const limited=speed>cap;
+    if (limited) { yaw*=cap/speed; speed=cap; }
     const cmd=checkedMotion(speed, yaw);
+    if (cmd && lastProgress && limited) lastProgress.passageRamp=speed;
     if (cmd && lastProgress && !voiceMove && !directOnly && !straightLeg && !partial &&
         !passage && !transit && cornerIndex===0 && legs[0].length>1 &&
         !aligningStart && !recapturingStart && freshCorrectionData(false) && scanOdom(sensorData))
@@ -3532,8 +4444,12 @@ function createRouteController({requestPlan, directOnly = false, now = () => per
       remembered:Array.from(detourHits.values(),hit=>pack(hit.point))};
   }
   return {occupancy, start, beginFollowSession, retarget, returnHome, update, followOutput, confirmFollowOutput, pauseFollowMotion, stoppedAfterMotion, setGridId, acceptPlan, command, stop: stopRoute, nearbyReturns, sensingIssue, status: () => ({
+    ...(wallEpoch ? {wallEpoch} : {}),
     ...(batteryHome ? {batteryHome:true} : {}),
-    running, check, correctionAngle, maneuver:followStep?.kind, reason: guardMessage || planMessage, nextGoal, legs, goals, loopToStart, startPose,
+    ...(passageLog && (passage || transit || exitRequired || rejoin || passageLog.scan===sensorData?.lidar?.id) ?
+      {passageCheck:{...passageLog, generation, resetTicket,
+      waiting:!!rejoin,attempts:passageWatch?.attempts??passageLog.attempts??0}} : {}),
+    running, yielding:!!yielding, check, correctionAngle, maneuver:followStep?.kind, reason: guardMessage || planMessage, nextGoal, legs, goals, loopToStart, startPose,
     detour:followStep?.detour, blocker:guardBlocker??plannedBlocker, stepMeters:followStep?.d, shortCurve:!!followStep?.shortCurve,
     rpmStampMs: sensorData?.drive?.rpm_stamp_ms ?? null,
     rpmSampleId: sensorData?.drive?.rpm_sample_id ?? null,
@@ -3680,13 +4596,20 @@ function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
             a.odom[2] + f * angleDiff(b.odom[2], a.odom[2])];
   }
   const bin = (x, y) => (Math.round(Math.atan2(y, x) * 360 / Math.PI) + 720) % 720;
-  function updateCells(hits, x, y, stamp) {
+  function updateCells(hits, x, y, stamp, moving) {
     for (const [key, cell] of cells) {
       if (stamp - cell.seen > (cell.confirmed ? unseenMs : maxGapMs)) cells.delete(key);
     }
     for (const [px, py] of hits) {
       const key = Math.round(px / cellSize) + ',' + Math.round(py / cellSize);
       let cell = cells.get(key);
+      // Suppress only new background votes under a measured moving cluster.
+      // Never clear a confirmed object, a ray or a remembered guard this way.
+      if (moving?.some(t=>!t.predicted && (px-t.x)**2+(py-t.y)**2<=(t.radius+.02)**2)) {
+        if (cell?.confirmed) { cell.seen=stamp; cell.clear=0; }
+        else if (cell) cells.delete(key);
+        continue;
+      }
       if (!cell) {
         cell = {first:stamp, seen:-Infinity, votes:0, x:px, y:py, clear:0, confirmed:false};
         cells.set(key, cell);
@@ -3710,7 +4633,7 @@ function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
       if (cell.clear >= 2) cells.delete(key);
     }
   }
-  function addScan(points, mount, at, stamp) {
+  function addScan(points, mount, at, stamp, moving) {
     const [x, y] = robotPoint(mount.x, mount.y, at);
     const hits = [];
     rays.fill(Infinity);
@@ -3730,12 +4653,12 @@ function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
         return !Number.isFinite(r) || r <= Math.hypot(dx, dy) + .08;
       });
     }
-    if (trackCells) updateCells(hits, x, y, stamp);
+    if (trackCells) updateCells(hits, x, y, stamp, moving);
     const sectors = observedFloor(scans.at(-1), rays, x, y, stamp);
     scans.push({stamp, hits, x, y, sectors, rays:rays.slice()});
     lastScan = stamp;
   }
-  function update(data, points, mount, received, networkAge = 0) {
+  function update(data, points, mount, received, networkAge = 0, moving = null) {
     const m = data.mapping, t = m?.pose_stamp_ms, odom = m?.odom_pose, raw = m?.pose;
     const ticket = m?.reset?.ticket, clock = data.clock_ms + networkAge;
     const valid = p => p?.length === 3 && p.every(Number.isFinite);
@@ -3779,7 +4702,7 @@ function createMapDisplay({trackCells = true, scanWorker = false} = {}) {
         (id == null || lastId == null || id > lastId)) {
       const at = scanOdom(data) ?? scanPose(stamp);
       if (at) {
-        addScan(points, mount, at, stamp);
+        addScan(points, mount, at, stamp, moving);
         lastId = id;
       }
     }
@@ -4709,6 +5632,24 @@ if (typeof module !== 'undefined' && module.exports) {
             ctx.stroke();
           }
         }
+      }
+      // A short amber arrow indicates a measured moving cluster. This
+      // overlay is separate from camera person IDs and verified clearance.
+      const frame=movingFrame(sensorData,sensorData?.mapping?.pose,
+        sensorData?.clock_ms+now()-telemetryAt);
+      if (frame?.items.length) {
+        ctx.save();
+        ctx.globalAlpha=.95; ctx.strokeStyle='#d47900'; ctx.lineWidth=2.2; ctx.lineCap='round';
+        for(const t of frame.items) {
+          if(t.predicted) continue;
+          const [x,y]=screen(t.x,t.y,width,height),[u,v]=screen(t.x+t.vx*.35,t.y+t.vy*.35,width,height);
+          const a=Math.atan2(v-y,u-x),len=Math.min(36,Math.max(11,Math.hypot(u-x,v-y)));
+          ctx.save();ctx.translate(x,y);ctx.rotate(a);
+          ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(len,0);
+          ctx.moveTo(len-5,-4);ctx.lineTo(len,0);ctx.lineTo(len-5,4);ctx.stroke();
+          ctx.restore();
+        }
+        ctx.restore();
       }
       ctx.globalAlpha = 1;
     }

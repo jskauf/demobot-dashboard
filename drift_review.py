@@ -11,7 +11,7 @@ import statistics
 from map_library import nearby, valid_pose
 from map_matching import match_scan
 from lidar_motion import midpoint_odom, motion_window
-from wall_check import wall_check
+from wall_check import foreground_evidence, wall_check
 
 
 def project(fix, old, new):
@@ -113,6 +113,7 @@ def residual_conflict(result):
 class DriftReview:
     """Single-owner fast path. A new epoch invalidates any in-flight search."""
     def __init__(self):
+        self.background = deque(maxlen=2)
         self.recent = deque(maxlen=5)
         self.drift = False
         self.good = 0
@@ -125,12 +126,43 @@ class DriftReview:
         self.checks = []
 
     def interrupt(self):
+        self.background.clear()
         self.recent.clear()
         self.good = 0
         self.cancel_search()
         return dict(state='unavailable', drift=self.drift, confirmed=False,
                     rays=0, known=0, hits=0, sectors=0, support=None, median=None,
                     pose=None, odom=None, stamp=None, scan_id=None)
+
+    def _foreground(self, grid, frame, result):
+        # Use independently observed background at this stopped pose only.
+        # Do not transfer evidence across a map reload, translation or turn.
+        history = self.background
+        if history:
+            prior, reference, _ = history[0]
+            if (reference is not grid or frame.stamp-prior.stamp > 1.5
+                    or not nearby(prior.odom, frame.odom, .015, .015)
+                    or not nearby(prior.pose, frame.pose, .025, .02)):
+                history.clear()
+        support = result.get('support')
+        if (support is None or result.get('known', 0) < 60 or result.get('sectors', 0) < 3
+                or self.drift):
+            history.clear()
+            return
+        if len(history) == 2 and support < min(h[2] for h in history)-.08:
+            info = foreground_evidence(grid, frame.scan, frame.geometry, frame.pose,
+                                       [h[0].scan for h in history])
+            if info:
+                result.update(info)
+                # Only suppress a new disagreement vote when enough distinct
+                # unoccluded walls independently agree. A real shift, sparse
+                # view or persistent obstruction keeps its normal handling.
+                if (result['state'] == 'disagree' and info['visible_state'] == 'agree'
+                        and info['matching_sectors'] >= 3):
+                    result.update(raw_state='disagree', state='uncertain')
+                return
+        if support >= .55 and result['state'] in ('agree', 'uncertain'):
+            history.append((frame, grid, support))
 
     def observe(self, grid, frame):
         if frame is None:
@@ -148,6 +180,7 @@ class DriftReview:
                 self.interrupt()
         self.last = frame
         result = wall_check(grid, frame.scan, frame.geometry, frame.pose)
+        self._foreground(grid, frame, result)
         state = result['state']
         # Only a full sequence of strict disagreements may latch drift.
         # A partial SLAM correction may improve the median to 12–15 cm

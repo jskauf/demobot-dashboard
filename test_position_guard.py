@@ -57,7 +57,8 @@ class CorrectionTest(unittest.TestCase):
         obs=dict(self.data,confirmed=False,known=125,hits=21,median=.385)
         with patch('position_guard.time.monotonic',side_effect=[10,10,17]):
             self.guard.report(self.key,obs)
-            self.assertFalse(self.lib.wall_conflict)
+            self.assertTrue(self.lib.wall_conflict)
+            self.assertFalse(self.lib.position_status['ambiguous'])
             self.guard.report(self.key,obs)
         self.assertTrue(self.lib.status()['navigationBlocked'])
         self.assertEqual(self.lib.position_status['hits'],21)

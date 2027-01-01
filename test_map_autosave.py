@@ -19,7 +19,7 @@ class TestAuto(unittest.TestCase):
         self.packet=dict(clock_ms=1200000,ros={'online':True},lidar={'stamp':1200},
                          mapping=dict(id=701,pose=[1,2,0],pose_stamp_ms=1199900,
                                       wheels_online=True,reset={'ticket':12,'pending':False}),
-                         drive=dict(online=True,rpm_stamp_ms=1199900,rpm=[0,0]))
+                         drive=dict(online=True,armed=False,rpm_stamp_ms=1199900,rpm=[0,0]))
         self.tile=dict(id=701,width=1,height=1,resolution=.01,origin=[0,0,0],png='changed')
         self.busy=dict(running=False,enabled=False,active=False)
         self.posts=[]
@@ -71,10 +71,36 @@ class TestAuto(unittest.TestCase):
         self.watch.tick(70);self.watch.tick(80)
         self.assertEqual(len(self.posts),1)
 
+    def test_armed_at_zero_rpm_resets_quiet_window(self):
+        drive=self.packet['drive']
+        self.watch.tick(0)
+        drive['armed']=True
+        self.watch.tick(9)
+        self.watch.tick(20)
+        drive['armed']=False
+        self.watch.tick(21)
+        self.assertFalse(self.posts)
+        self.assertEqual(self.watch.tick(30),self.new)
+
+    def test_arm_during_fingerprint_rejects_last_check(self):
+        self.watch.tick(0)
+        def arm_during_api(path,body=None):
+            if path=='map':
+                self.packet['drive']['armed']=True
+            return self.api(path,body)
+        self.watch.api=arm_during_api
+        self.watch.tick(10)
+        self.assertFalse(self.posts)
+
+    def test_missing_armed_does_not_confirm_park(self):
+        del self.packet['drive']['armed']
+        self.assertIsNone(candidate(self.maps,self.packet))
+
     def test_unverified_motion_lost_driver_stale_drift_do_not_save(self):
         for doc,key,value in [(self.maps,'navigationBlocked',True),(self.maps,'driftConfirmed',True),
             (self.maps,'activeId',None),(self.maps,'operation',{'state':'working'}),
             (self.maps,'localization',dict(drift=True)),(self.maps,'localization',dict(ambiguous=True)),
+            (self.packet['drive'],'armed',None),(self.packet['drive'],'follow_active',True),
             (self.packet['drive'],'rpm',[1,1]),(self.packet['drive'],'driver','web:owner'),
             (self.packet['drive'],'rpm_stamp_ms',100),(self.packet['mapping'],'wheels_online',False),
             (self.packet['mapping'],'pose_stamp_ms',0),(self.packet['lidar'],'stamp',800)]:

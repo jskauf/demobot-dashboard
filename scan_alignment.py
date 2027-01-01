@@ -12,7 +12,7 @@ from drift_review import project
 from map_alignment import rotation, wall_distances
 from map_matching import scan_points
 from travel_model import MAX_BIAS
-from wall_check import ray_evidence
+from wall_check import ray_evidence, summarize
 
 
 @dataclass
@@ -155,6 +155,24 @@ def growing(checks):
                 statistics.median(x.gain for x in recent)>.08)
 
 
+def persistent_offset(checks):
+    """Evidence for deferring floor edits only. Never grant a pose correction."""
+    # Each candidate was checked against five subsequent, unseen sweeps.
+    # Waiting for 1.25 m of growth can miss drift that then enters a bend.
+    if len(checks) < 6:
+        return False
+    recent = list(checks)[-6:]
+    if not all(q.valid for q in recent):
+        return False
+    sides = [q.side for q in recent]
+    if min(sides)*max(sides) <= 0 or max(sides)-min(sides) > .045:
+        return False
+    motion = project([0,0,0], recent[0].odom, recent[-1].odom)
+    return (motion[0] >= .20 and abs(motion[2]) < .10
+            and abs(statistics.median(sides)) > .065
+            and statistics.median(q.gain for q in recent) > .16)
+
+
 def verify(grid, rows, proposal, origin):
     gains, known = [], []
     for sample in rows:
@@ -175,6 +193,7 @@ class Alignment:
         self.samples = deque(maxlen=7)
         self.updated = None
         self.last = None
+        self.defer_edits = False
         self.break_chain()
 
     def break_chain(self):
@@ -182,6 +201,25 @@ class Alignment:
         self.checks = deque(maxlen=60)
         self.previous = self.candidate = self.reference = None
         self.warn_count = 0
+        self.recovered = 0
+
+    def check_edits(self, grid, item):
+        if not self.defer_edits and not persistent_offset(self.checks):
+            return
+        # Check the uncorrected pose against known walls. A better local fit
+        # alone is insufficient, especially near repeated structure.
+        points = item.points
+        walls = summarize(points, *ray_evidence(grid, points, item.frame.pose))
+        if not self.defer_edits:
+            self.defer_edits = walls['state'] != 'unknown' and walls['median'] > .04
+        else:
+            # A turn can end the fitting window without resolving the drift.
+            # Require two independent batches back in good agreement.
+            good = walls['state'] == 'agree' and walls['median'] <= .03
+            self.recovered = self.recovered+1 if good else 0
+            if self.recovered >= 2:
+                self.defer_edits = False
+                self.recovered = 0
 
     def estimate(self, stamp):
         values = [v for t,v in self.samples if 0 <= stamp-t <= 300]
@@ -243,10 +281,9 @@ class Alignment:
                 self.warn_count = 0
         self.previous = frame
         estimate = self.estimate(frame.stamp)
-        # Retain mild growth for diagnostics. Only repeated offsets beyond
-        # twice the 5 cm arrival radius should suspend persistent floor edits.
+        self.check_edits(grid, item)
         protect = self.warn_count >= 2 and all(abs(q.side)>.10 for q in list(self.checks)[-2:])
         return dict(stamp=frame.stamp, pairs=len(self.samples), updated=self.updated,
                     travelDeg=None if estimate is None else round(math.degrees(estimate),3),
                     lateralCm=round(self.checks[-1].side*100,2) if self.checks else None,
-                    growing=self.warn_count>=2, protectMap=protect)
+                    growing=self.warn_count>=2, protectMap=protect or self.defer_edits)
